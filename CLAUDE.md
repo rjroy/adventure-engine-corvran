@@ -5,12 +5,10 @@ Monorepo with three packages: `packages/shared`, `packages/backend`, `packages/w
 ## Architecture
 
 - Daemon-first: the backend is the application, web is just a client
-- AI interaction goes through `@earendil-works/pi-coding-agent` for both the streaming GM loop and out-of-loop summarization. Summarization builds a fresh bound session per call so extension hooks (e.g. `pi-fallback-provider`'s `streamSimple`) apply.
-- Route/service split with DI factories (see `.lore/reference/architecture-pattern.md`)
-- The `SessionRunner` interface is event-callback shaped (`onTextDelta`/`onToolUse`/`onDone`/`onError`), not iterator-shaped — see `services/session-runner.ts`. Tests inject `createMockSessionRunner(script)`.
-- The compaction service depends on a `SummarizeFn` (text in, text out), not on any agent loop. Tests inject a stub directly.
-- Shared Zod schemas in `@corvran/shared`, imported by both backend and web. Custom tool input schemas live in pi-agent's `typebox`.
-- Model selection is deferred to `session.modelRegistry.find` after `bindExtensions` so extension-registered providers are visible. Configure via `MODEL=provider/modelId` and `COMPACTION_MODEL=provider/modelId`; omit either to use pi's settings default (`~/.pi/agent/settings.json`).
+- The [Table daemon](packages/backend/src/table-daemon.ts) owns the game. See [Table internals](docs/table.md) for the runtime, OpenCode service requirements, and player transport.
+- The [player API factory](packages/backend/src/player-api/index.ts) takes a game dependency. The [Next.js player proxy](packages/web/app/api/player/forward.ts) forwards the allowlisted routes over the Table socket.
+- [OpenCode service discovery and model selection](packages/backend/src/launcher/opencode-service.ts) are separate from [role execution](packages/backend/src/agents/role-service.ts).
+- [Shared Zod schemas](packages/shared/src/player.ts) in `@corvran/shared` define the player API for both backend and web. [Table tool schemas](packages/backend/src/table/protocol.ts) are separate.
 
 ## Testing
 
@@ -21,26 +19,19 @@ Monorepo with three packages: `packages/shared`, `packages/backend`, `packages/w
 
 ## Runtime Data
 
-The daemon stores runtime data in `~/.corvran/` (override with `CORVRAN_HOME`):
-- `~/.corvran/corvran.sock` — Unix socket for daemon communication
-- `~/.corvran/adventures/` — adventure definitions
-
-Both backend and web proxy derive paths from `CORVRAN_HOME`. Individual paths can be overridden:
-- `DAEMON_SOCKET` — backend socket path (default: `$CORVRAN_HOME/corvran.sock`)
-- `DAEMON_SOCKET_PATH` — web proxy socket path (default: `$CORVRAN_HOME/corvran.sock`)
-- `ADVENTURES_PATH` — adventure directory (default: `$CORVRAN_HOME/adventures`)
+See [Table save location](docs/table.md#save-location) for the persistent profile. The launch scripts manage the private Unix socket.
 
 Plugins remain in the repo (`plugins/`) since they're application code, not user data.
 
 ## Development
 
-- `bun run dev` — starts daemon + Next.js dev server
-- `bun run build` — typechecks, then builds web for production
-- `bun run start` — starts daemon + built web app
+- Follow the [launch guide](docs/USAGE.md) and invoke `./play` directly.
+- Root `bun run dev` and `bun run start` are compatibility aliases for `./play`. Both launch the production Table, not a Next.js dev server.
+- `bun run build` typechecks, then builds web for production.
 
 ## Building
 
-- `tsc --build` from root compiles all packages via project references
+- `bun run typecheck` from root generates Next.js route types and builds the TypeScript project references.
 - `bun install` from root wires up workspace dependencies
 
 ## Packages

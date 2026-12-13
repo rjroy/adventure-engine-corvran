@@ -1,67 +1,110 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { inheritedCanary, projectCanary, type traceStageZero } from "./opencode-role-fixture";
+import {
+  inheritedCanary, projectCanary, type traceRoleService, type traceStalledCancellation,
+} from "./opencode-role-fixture";
 
-let trace: Awaited<ReturnType<typeof traceStageZero>>["roles"];
-let cancellation: Awaited<ReturnType<typeof traceStageZero>>["cancellation"];
-let retainedWorkerRoots: string[];
+let trace: Awaited<ReturnType<typeof traceRoleService>>["roles"];
+let cancellation: Awaited<ReturnType<typeof traceRoleService>>["cancellation"];
 
-describe("OpenCode Table role isolation (pinned stage 0 probe)", () => {
-  beforeAll(async () => {
-    const root = await mkdtemp(join(tmpdir(), "corvran-role-fixture-"));
+async function runRoleFixture(timeoutMs: number, ...args: string[]) {
+  const root = await mkdtemp(join(tmpdir(), "corvran-role-fixture-"));
+  try {
+    const cwd = join(root, "caller");
+    const sibling = join(root, "sibling");
+    const configHome = join(root, "config");
+    const config = join(configHome, "opencode");
+    const home = join(root, "home");
+    await Promise.all([
+      mkdir(cwd), mkdir(sibling), mkdir(home), mkdir(join(root, "cancellation")),
+      mkdir(config, { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(join(config, "AGENTS.md"), inheritedCanary),
+      writeFile(join(cwd, "AGENTS.md"), projectCanary),
+      writeFile(join(sibling, "AGENTS.md"), projectCanary),
+    ]);
+
+    // The adapter and service see only the fixture's synthetic configuration.
+    const worker = Bun.spawn([
+      process.execPath,
+      "--no-install",
+      "--no-env-file",
+      fileURLToPath(new URL("./opencode-role-fixture.ts", import.meta.url)),
+      ...args,
+    ], {
+      cwd,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: configHome,
+        XDG_DATA_HOME: join(root, "data"),
+        XDG_CACHE_HOME: join(root, "cache"),
+        XDG_STATE_HOME: join(root, "state"),
+        TMPDIR: root,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      worker.kill("SIGKILL");
+    }, timeoutMs);
     try {
-      const cwd = join(root, "caller");
-      const configHome = join(root, "config");
-      const config = join(configHome, "opencode");
-      const inherited = join(root, "inherited.md");
-      await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
-      await Promise.all([
-        writeFile(inherited, inheritedCanary),
-        writeFile(join(config, "opencode.json"), JSON.stringify({ instructions: [inherited] })),
-        writeFile(join(cwd, "AGENTS.md"), projectCanary),
+      const [code, stdout, stderr] = await Promise.all([
+        worker.exited, new Response(worker.stdout).text(), new Response(worker.stderr).text(),
       ]);
-
-      // Run the caller with synthetic global and project configuration instead
-      // of the test runner's credentials or checkout.
-      const worker = Bun.spawn([
-        process.execPath,
-        "--no-install",
-        "--no-env-file",
-        fileURLToPath(new URL("./opencode-role-fixture.ts", import.meta.url)),
-      ], {
-        cwd,
-        env: {
-          PATH: process.env.PATH,
-          HOME: join(root, "home"),
-          XDG_CONFIG_HOME: configHome,
-          XDG_DATA_HOME: join(root, "data"),
-          XDG_CACHE_HOME: join(root, "cache"),
-          XDG_STATE_HOME: join(root, "state"),
-          TMPDIR: root,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const timeout = setTimeout(() => worker.kill("SIGKILL"), 45_000);
-      try {
-        const [code, stdout, stderr] = await Promise.all([
-          worker.exited, new Response(worker.stdout).text(), new Response(worker.stderr).text(),
-        ]);
-        if (code !== 0) throw new Error(`OpenCode fixture exited ${code}: ${stderr}`);
-        const observed = JSON.parse(stdout) as Awaited<ReturnType<typeof traceStageZero>>;
-        trace = observed.roles;
-        cancellation = observed.cancellation;
-        retainedWorkerRoots = (await readdir(root)).filter((entry) => entry.startsWith("corvran-role-"));
-      } finally {
-        clearTimeout(timeout);
-      }
+      if (timedOut) throw new Error(`OpenCode fixture did not exit within ${timeoutMs}ms: ${stderr}`);
+      if (code !== 0) throw new Error(`OpenCode fixture exited ${code}: ${stderr}`);
+      return stdout;
     } finally {
-      await rm(root, { recursive: true, force: true });
+      if (worker.exitCode === null && worker.signalCode === null && !timedOut) worker.kill("SIGKILL");
+      await worker.exited;
+      clearTimeout(timeout);
     }
-  }, 50_000);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+describe("OpenCode Table role isolation in a shared service", () => {
+  beforeAll(async () => {
+    const observed = JSON.parse(await runRoleFixture(55_000)) as Awaited<ReturnType<typeof traceRoleService>>;
+    trace = observed.roles;
+    cancellation = observed.cancellation;
+  }, 60_000);
+
+  test("the native Location plugin executes against the service's shared root sessions", () => {
+    expect(trace.sharedHostCalls).toBe(trace.receipts.length);
+    expect(trace.sharedRoots.toSorted((a, b) => a.sessionID.localeCompare(b.sessionID)))
+      .toEqual(trace.receipts.map(({ sessionID }) => ({
+        sessionID, roleLocation: true, isRoot: true,
+      })).toSorted((a, b) => a.sessionID.localeCompare(b.sessionID)));
+    expect(trace.plugins.map(({ id, ...plugin }) => ({ ...plugin, idType: typeof id }))).toEqual([{
+      idType: "string", source: "local", activeServer: true, directorySource: true,
+    }]);
+    expect(trace.nativeDispatches).toEqual(trace.dispatches.map(({ sessionID, name, callID }) => ({
+      sessionID, name, callID, recorded: true,
+    })));
+  });
+
+  test("the sibling coding Location keeps its own instructions and tools after the adapter closes", () => {
+    expect(trace.sibling.usedSameHost).toBe(true);
+    expect(trace.sibling.localPlugins).toEqual([]);
+    expect(trace.sibling.calls).toHaveLength(2);
+    expect(trace.sibling.calls[1]).toEqual(trace.sibling.calls[0]);
+    expect(trace.sibling.calls[1]).toMatchObject({
+      codingHarness: true, inheritedInstructions: true, projectInstructions: true, roleContext: false,
+    });
+    expect(trace.sibling.calls[1].tools.length).toBeGreaterThan(0);
+    expect(trace.sibling.calls[1].tools).not.toContain("ask_gm");
+    expect(trace.sibling.calls[1].tools).not.toContain("yield_turn");
+    expect(trace.sibling.calls[1].tools).not.toContain("answer_question");
+  });
 
   test("captures real provider calls in fresh root sessions with addressed context only", () => {
     expect(trace.receipts).toHaveLength(6);
@@ -87,8 +130,6 @@ describe("OpenCode Table role isolation (pinned stage 0 probe)", () => {
         expect(call.canaries.filter((name) => !expected[index].allowed.includes(name))).toEqual([]);
       }
     }
-    expect(trace.safeTransport).toBe(true);
-    expect(retainedWorkerRoots).toEqual([]);
   });
 
   test("ever sends only the granted tools and the daemon's role instructions to the provider", () => {
@@ -148,3 +189,18 @@ describe("OpenCode Table role isolation (pinned stage 0 probe)", () => {
     });
   });
 });
+
+test("a provider that never finishes cancelling cannot wedge the shared OpenCode host", async () => {
+  // The child emits the trace only after host.close() returns. The worker
+  // watchdog also requires a normal process exit, not just a written trace.
+  const observed = JSON.parse(await runRoleFixture(25_000, "stalled-cancellation")) as
+    Awaited<ReturnType<typeof traceStalledCancellation>>;
+  expect(observed).toMatchObject({
+    abortedWithReason: true,
+    cancelledBody: true,
+    providerCalls: 2,
+    recoveryContextIsolated: true,
+    recoveryOutcome: "dispatched",
+    dispatched: [{ activationID: "after-cancel", participantID: "caldris", name: "yield_turn" }],
+  });
+}, 30_000);

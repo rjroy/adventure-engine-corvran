@@ -4,14 +4,13 @@ import type { OpenCodeProvider } from "../agents/opencode";
 import type { Store } from "../storage";
 import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
 import { openCast } from "./cast";
-import { loadGame, publish, type Continuity, type GameRecord } from "./checkpoint";
+import { loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
 import { humanView, playerFeed } from "./player";
 
 export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll"> & {
   adventureID: string;
   store: Store;
-  provider: OpenCodeProvider;
-};
+} & ({ provider: OpenCodeProvider; offline?: never } | { offline: true; provider?: never });
 
 export interface GameTable extends Pick<Table, "inspect" | "humanView" | "systemView" | "step"> {
   submit(input: unknown): Promise<Receipt>;
@@ -28,7 +27,7 @@ export async function openGame(options: OpenGameOptions) {
   if (!adventureID.trim()) throw new Error("Missing adventure identity");
   const shutdown = new AbortController();
   let committed: GameRecord;
-  let staged: Continuity | undefined;
+  let staged: TurnProgress | undefined;
   let activation: Parameters<NonNullable<OpenTableOptions["onActivation"]>>[0] | undefined;
   let active: Promise<string | null> | undefined;
   let writes = Promise.resolve();
@@ -46,11 +45,9 @@ export async function openGame(options: OpenGameOptions) {
     });
     return result;
   }
-  const cast = openCast(provider, adventureID, () => committed, (note) => { staged = note; });
+  const cast = provider && openCast(provider, adventureID, () => committed, (progress) => { staged = progress; });
   const runtime = {
-    runAgent(turn: Activation): Promise<void> {
-      return cast.runAgent(turn, live);
-    },
+    runAgent: cast && ((turn: Activation): Promise<void> => cast.runAgent(turn, live)),
     packageDirectories: options.packageDirectories,
     random: options.random,
     activationBudget: options.activationBudget,
@@ -59,7 +56,9 @@ export async function openGame(options: OpenGameOptions) {
     tokenBudget: options.tokenBudget,
     onActivation(event: NonNullable<typeof activation>) {
       activation = event;
-      if (event.outcome !== "committed") staged = undefined;
+      // A time limit can win the race with a still-unwinding SDK call.
+      // Snapshot only the complete work at this boundary.
+      if (event.budgetPause) staged = structuredClone(staged);
     },
     async durableRoll(requestId: string, checkId: string, produce: () => number[]) {
       const result = await serialize(async () => {
@@ -147,7 +146,7 @@ export async function openGame(options: OpenGameOptions) {
       if (active) return conflict;
       if (intent.kind !== "remember" && intent.kind !== "recall"
         && intent.kind !== "continue" && intent.kind !== "skip_narration"
-        && !cast.canReceive(live, humanId, intent)) return conflict;
+        && cast && !cast.canReceive(live, humanId, intent)) return conflict;
       const result = live.submit(input);
       if (result.ok) await save({ ...committed, state: live.inspect() });
       return result;
@@ -165,11 +164,18 @@ export async function openGame(options: OpenGameOptions) {
     const actor = await run.result;
     return serialize(async () => {
       const state = live.inspect();
-      const note = staged;
-      const continuity = note
-        ? [...committed.continuity.filter((other) => other.owner !== note.owner), note]
-        : committed.continuity;
-      await save({ ...committed, state, continuity });
+      const next = { ...committed, state };
+      if (activation?.outcome === "committed") {
+        delete next.progress;
+        const note = staged?.note;
+        if (note) next.continuity = [...committed.continuity.filter((other) => other.owner !== note.owner), note];
+      } else if (activation?.budgetPause && staged && (staged.note || staged.fragment || staged.reads.length)) {
+        // Only a budget boundary checkpoints validated intermediate work.
+        // Provider errors and ordinary interruptions keep the previous
+        // checkpoint, not a tentative note or partially executed batch.
+        next.progress = staged;
+      }
+      await save(next);
       if (activation) {
         try {
           options.onActivation?.(activation);
@@ -195,10 +201,14 @@ export async function openGame(options: OpenGameOptions) {
   async function close() {
     shutdown.abort();
     try {
-      await active;
+      // Abort an in-flight role before releasing its Location and storage.
+      await cast?.close();
     } finally {
-      await writes;
-      await cast.close();
+      try {
+        await active;
+      } finally {
+        await writes;
+      }
     }
   }
   const table: GameTable = {

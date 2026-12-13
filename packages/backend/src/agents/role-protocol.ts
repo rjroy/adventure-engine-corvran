@@ -52,36 +52,39 @@ export function validInput(name: RoleTool, input: unknown): boolean {
     });
 }
 
-// Neither daemon identities nor provider credentials enter the SDK process.
-export type RolePrompt = {
-  instructions: string;
-  context: string;
-  grants: readonly RoleTool[];
-  model: string;
-  contextTokens: number;
-  outputTokens: number;
-};
+// Daemon identities and credentials are not part of the role protocol.
+export const rolePrompt = z.strictObject({
+  instructions: z.string().min(1),
+  context: z.string().min(1),
+  grants: z.array(roleTool).max(Object.keys(roleTools).length).readonly(),
+  model: z.string().min(1),
+  contextTokens: z.number().int().positive().safe(),
+  outputTokens: z.number().int().positive().safe(),
+});
+export type RolePrompt = z.infer<typeof rolePrompt>;
 
 export type WorkerInput =
   | { type: "start"; prompt: RolePrompt }
   | { type: "response"; body: string }
   | { type: "cancel" };
 
+export const roleResult = z.strictObject({
+  type: z.literal("result"),
+  sessionID: z.string().min(1),
+  parentID: z.null().optional(),
+  outcome: z.enum(["proposed", "denied", "no-call"]),
+  proposal: z.strictObject({
+    sessionID: z.string().min(1),
+    callID: z.string().regex(/^\S+$/),
+    name: roleTool,
+    input: z.unknown(),
+  }).optional(),
+});
+
 export const workerMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready") }),
   z.object({ type: z.literal("request"), sessionID: z.string().min(1), body: z.string() }),
-  z.object({
-    type: z.literal("result"),
-    sessionID: z.string().min(1),
-    parentID: z.null().optional(),
-    outcome: z.enum(["proposed", "denied", "no-call"]),
-    proposal: z.object({
-      sessionID: z.string().min(1),
-      callID: z.string().regex(/^\S+$/),
-      name: roleTool,
-      input: z.unknown(),
-    }).optional(),
-  }),
+  roleResult,
   z.object({
     type: z.literal("failure"),
     phase: z.enum(["startup", "session", "prompt", "generation", "shutdown"]),

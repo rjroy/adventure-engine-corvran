@@ -103,6 +103,91 @@ async function acceptedCheck(game: Game, cast: Cast) {
 
 const refusal = "The owner withdraws permission before the roll.";
 
+linuxTest("CROSS-01: large model context cannot strand a turn on metered private history", () => adventure(async (root) => {
+  const exchangeLimit = 32_000;
+  const cast = scriptedProvider({ contextTokens: 500_512, outputTokens: 512 });
+  const facts = [
+    ["🧭", "The archivist kept a basil seal."],
+    ["🔑", "The cedar key is under the lectern."],
+    ["🕯", "The lantern goes out at midnight."],
+  ] as const;
+  const filler = " Unsorted minutes from the archives.";
+  const section = filler.repeat(Math.ceil(exchangeLimit * 2 / filler.length));
+  const privateHistory = facts.map(([marker, fact]) => `${marker} ${fact}`).join(section);
+  const notes = { kind: "gm-notes" } as const;
+  const scope = { role: "gm" } as const;
+  const earlierObservation = "The archivist points toward the eastern gallery.";
+  await play(root, cast.provider, async ({ table }) => {
+    const id = await request(table, "approach-archivist", { kind: "perform_action", text: "I approach the archivist." });
+    await cast.batch(table, "gm_turn", [{
+      name: "adjudicate", request: id, observations: [{ to: "kael", text: earlierObservation }],
+    }]);
+  });
+  // Seed optional GM context without dozens of setup turns or an unrealistically
+  // long SDK completion. An owner can edit this continuity between sessions.
+  await writeFile(join(root, "gm", "notes.md"), privateHistory);
+
+  const key = "ask-for-the-lectern";
+  const intent = { kind: "say", text: "I approach the lectern." } as const;
+  const observation = "You reach the lectern.";
+  const setup = await play(root, cast.provider, async ({ table, player, store }) => {
+    const snapshot = await player.snapshot();
+    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [earlierObservation]);
+    const checkpoint = await store.restoreCheckpoint();
+    const receipt = await submit(table, key, intent);
+    if (!receipt.ok) {
+      assert.deepEqual(await player.snapshot(), snapshot, "rejection must not publish or block the human floor");
+      assert.deepEqual(await store.restoreCheckpoint(), checkpoint, "an unserviceable turn must not be durably accepted");
+      assert.deepEqual(await store.pending(), []);
+      assert.equal(await store.readMarkdown(notes, scope), privateHistory);
+      return undefined;
+    }
+    assert.ok(receipt.id);
+    return { id: receipt.id, snapshot };
+  });
+  if (!setup) return;
+
+  const measured: { tool: string; tokens: number }[] = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const completed = await play(root, cast.provider, async ({ table, player, store }) => {
+      if (table.humanView().floor === "paused") await table.resume();
+      await cast.turn(table, "gm", (tool, input, bytes) => {
+        // Model metered usage, not the SDK's fallback for missing usage.
+        const usage = { promptTokens: Math.ceil(bytes / 4), completionTokens: 87 };
+        measured.push({ tool, tokens: usage.promptTokens + usage.completionTokens });
+        const visibleFacts = facts.filter(([marker, fact]) => input.includes(marker) || input.includes(fact))
+          .map(([, fact]) => fact);
+        if (tool === "save_continuity") {
+          return completion(tool, visibleFacts.join(" ") || "Archived minutes reviewed.", { usage });
+        }
+        assert.equal(tool, "gm_turn");
+        assert.ok(input.includes(intent.text));
+        assert.deepEqual(visibleFacts, facts.map(([, fact]) => fact), "adjudication needs the granted facts across all history sections");
+        return completion(tool, [{
+          name: "adjudicate", request: setup.id, observations: [{ to: "kael", text: observation }],
+        }], { usage });
+      });
+      const snapshot = await player.snapshot();
+      if (snapshot.floor === "paused") {
+        assert.deepEqual(snapshot.transcript, setup.snapshot.transcript);
+        assert.deepEqual((await store.pending()).map(({ id }) => id), [setup.id]);
+        return false;
+      }
+      assert.equal(snapshot.floor, "human");
+      assert.deepEqual(snapshot.transcript.map(({ text }) => text), [earlierObservation, observation]);
+      assert.deepEqual(await store.pending(), []);
+      assert.ok(!facts.some(([, fact]) => JSON.stringify(snapshot).includes(fact)), "private GM history must stay private");
+      return true;
+    });
+    if (completed) {
+      assert.ok(measured.filter(({ tool }) => tool === "save_continuity").every(({ tokens }) => tokens <= exchangeLimit),
+        "reflection requests must also fit the Table exchange budget");
+      return;
+    }
+  }
+  assert.fail(`reopen/resume did not finish the admitted turn; metered provider calls: ${JSON.stringify(measured)}`);
+}), timeout);
+
 linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawing dice", () => adventure(async (root) => {
   let draws = 0;
   const system = await diceSystem(root, () => { draws++; return 0.5; }, [{ label: "amber", sides: 8 }]);

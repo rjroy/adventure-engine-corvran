@@ -2,19 +2,26 @@ import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { nativeModel } from "./role-rpc";
+import { nativeTurn, type RoleService } from "./role-service";
 import {
   roleTools, validInput, workerMessage, type RolePrompt, type RoleResult,
   type RoleTool, type WorkerInput,
 } from "./role-protocol";
 
-export type OpenCodeProvider = {
-  baseURL: string;
-  apiKey: string;
+type Budget = {
   model: string;
   contextTokens?: number;
   outputTokens?: number;
-  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 };
+
+type ControlledProvider = Budget & {
+  baseURL: string;
+  apiKey: string;
+  fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+};
+
+export type OpenCodeProvider = ControlledProvider | (Budget & { service: RoleService });
 
 type Identity<Participant extends string> = {
   activationID: string;
@@ -86,12 +93,12 @@ function providerBody(body: string, prompt: RolePrompt) {
 }
 
 async function complete(
-  provider: OpenCodeProvider, prompt: RolePrompt, body: string, signal: AbortSignal,
+  provider: ControlledProvider, prompt: RolePrompt, body: string, signal: AbortSignal,
 ): Promise<string> {
   signal.throwIfAborted();
   const payload = providerBody(body, prompt);
   try {
-    const res = await (provider.fetch ?? fetch)(`${provider.baseURL}/chat/completions`, {
+    const res = await provider.fetch(`${provider.baseURL}/chat/completions`, {
       method: "POST", redirect: "error", signal,
       headers: { authorization: `Bearer ${provider.apiKey}`, "content-type": "application/json" },
       body: payload,
@@ -134,7 +141,7 @@ function completionTokens(stream: string, estimate: number) {
 }
 
 async function runWorker(
-  directory: string, prompt: RolePrompt, provider: OpenCodeProvider, signal: AbortSignal,
+  directory: string, prompt: RolePrompt, provider: ControlledProvider, signal: AbortSignal,
   reportTokens?: RoleActivation["reportTokens"],
 ): Promise<RoleResult> {
   const result = Promise.withResolvers<RoleResult>();
@@ -217,7 +224,7 @@ async function runWorker(
 }
 
 async function isolatedTurn(
-  prompt: RolePrompt, provider: OpenCodeProvider, signal: AbortSignal, reportTokens?: RoleActivation["reportTokens"],
+  prompt: RolePrompt, provider: ControlledProvider, signal: AbortSignal, reportTokens?: RoleActivation["reportTokens"],
 ) {
   // SDK 2.5.1 checks system policy even with project:false and clean XDG roots.
   // Do not start the host where we cannot rule out machine-wide plugins.
@@ -235,16 +242,26 @@ async function isolatedTurn(
   }
 }
 
+function controlled(config: ControlledProvider) {
+  const provider = { ...config, baseURL: config.baseURL.replace(/\/+$/, "") };
+  const url = new URL(provider.baseURL);
+  if (typeof provider.fetch !== "function"
+    || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+    || !provider.apiKey || !/^[\w.:-]+(?:\/[\w.:-]+)*$/.test(provider.model)) {
+    throw new Error("Invalid controlled Table provider settings");
+  }
+  return provider;
+}
+
 export function openOpenCode<Participant extends string = string>(
   config: OpenCodeProvider,
   dispatch: (call: RoleDispatch<Participant>) => string,
 ) {
-  const provider = { ...config, baseURL: config.baseURL.replace(/\/+$/, "") };
-  const url = new URL(provider.baseURL);
-  const { model, contextTokens = 8192, outputTokens = 512 } = provider;
-  if ((!config.fetch && url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-    || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
-    || !provider.apiKey || !/^[\w.:-]+(?:\/[\w.:-]+)*$/.test(model)
+  const { model, contextTokens = 8192, outputTokens = 512 } = config;
+  const provider = "service" in config
+    ? { service: { client: config.service.client, location: { ...config.service.location } } }
+    : controlled(config);
+  if (("service" in provider && !nativeModel.test(model))
     || !Number.isSafeInteger(contextTokens) || !Number.isSafeInteger(outputTokens)
     || outputTokens <= 0 || contextTokens <= outputTokens) {
     throw new Error("Invalid Table provider settings");
@@ -268,11 +285,13 @@ export function openOpenCode<Participant extends string = string>(
       const prompt = { instructions, context, grants, model, contextTokens, outputTokens };
       checkBudget(instructions + context, prompt);
       consumed.add(key);
-      running = isolatedTurn(prompt, provider, signal, input.reportTokens);
+      running = "service" in provider
+        ? nativeTurn(provider.service, prompt, signal, input.reportTokens)
+        : isolatedTurn(prompt, provider, signal, input.reportTokens);
       try {
         const { sessionID, parentID, proposal, outcome } = await running;
         signal.throwIfAborted();
-        // Commit at most one outward effect, after the SDK is gone. A provider
+        // Commit at most one outward effect, after the root is idle. A provider
         // call ID is meaningful only within this immutable daemon-issued root.
         if (proposal) {
           if (outcome !== "proposed" || proposal.sessionID !== sessionID
@@ -284,6 +303,9 @@ export function openOpenCode<Participant extends string = string>(
         }
         if (outcome === "proposed") throw new Error("Missing Table proposal");
         return { sessionID, parentID, outcome };
+      } catch (error) {
+        signal.throwIfAborted();
+        throw error;
       } finally {
         running = undefined;
       }

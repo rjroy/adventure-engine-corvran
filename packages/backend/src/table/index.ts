@@ -30,6 +30,9 @@ export interface Activation {
   readonly tools: readonly ToolName[];
   readonly signal: AbortSignal;
   call(tool: unknown): Promise<ToolResult>;
+  readonly remainingTokens: number;
+  /** Pause if a generation cannot fit. Only reportTokens charges usage. */
+  preflightTokens(estimate: number): boolean;
   /** Report newly used tokens, not a cumulative count. False means stop. */
   reportTokens(tokens: number): boolean;
 }
@@ -49,6 +52,7 @@ export interface RuntimeOptions {
   onActivation?: (event: Readonly<{
     actor: string; trigger: "request" | "invitation" | "reply" | "narration";
     requestId?: string;
+    budgetPause?: "tokens" | "time";
     outcome: "committed" | "paused"; elapsedMs: number; calls: number; tokens: number;
   }>) => void;
 }
@@ -85,6 +89,10 @@ export class Table {
   /** Private daemon state for inspection and future storage, never a player view. */
   inspect(): TableState {
     return structuredClone(this.state);
+  }
+
+  get tokenBudget() {
+    return this.limits.tokens;
   }
 
   humanView() {
@@ -261,6 +269,8 @@ export class Table {
     this.busy = false;
 
     if (result.reason) {
+      // Roll back the draft's game effects, not the work already charged.
+      this.state.budget = { ...draft.budget };
       if (!this.state.pausedFrom) this.pause(result.reason);
     } else {
       if (request) draft.pending.shift();
@@ -279,6 +289,7 @@ export class Table {
       actor: participant.id, trigger: request ? "request" : narrating ? "narration" : wake ? "reply" : "invitation",
       requestId: request?.id ?? resumedBy?.request ?? activationData.narration?.observations[0]?.request,
       outcome: result.reason ? "paused" : "committed", elapsedMs: result.elapsedMs,
+      ...(result.budgetPause && { budgetPause: result.budgetPause }),
       calls: result.calls, tokens: result.tokens,
     });
     return participant.id;
@@ -293,15 +304,17 @@ export class Table {
 
   private async runActivation(
     draft: TableState, agent: Agent, dispatch: RoleDispatch,
-    data: Omit<Activation, "call" | "reportTokens" | "signal">,
+    data: Omit<Activation, "call" | "reportTokens" | "signal" | "remainingTokens" | "preflightTokens">,
   ) {
     const started = performance.now();
     const controller = new AbortController();
     const budget = draft.budget;
     const initialCalls = budget.calls;
     const initialTokens = budget.tokens;
+    const tokenLimit = this.limits.tokens;
     const remainingMs = this.limits.elapsedMs - budget.elapsedMs;
     let reason: string | undefined;
+    let budgetPause: "tokens" | "time" | undefined;
     let active = true;
     let acceptingCalls = true;
     let stop: (() => void) | undefined;
@@ -314,9 +327,13 @@ export class Table {
       controller.abort();
       stop?.();
     };
+    const pauseForBudget = (limit: "tokens" | "time") => {
+      if (!reason) budgetPause = limit;
+      halt(limit === "tokens" ? "Exchange token budget reached" : "Exchange time budget reached");
+    };
     const callTool = async (tool: unknown): Promise<ToolResult> => {
       if (!active || reason || dispatch.ended) return rejected("Activation is no longer accepting tools");
-      if (performance.now() - started >= remainingMs) halt("Exchange time budget reached");
+      if (performance.now() - started >= remainingMs) pauseForBudget("time");
       if (reason) return rejected(reason);
       try {
         return await dispatch.call(tool, () => active && !reason && performance.now() - started < remainingMs);
@@ -342,6 +359,13 @@ export class Table {
         toolQueue = result.then(() => undefined);
         return Promise.race([result, cancelledTool]);
       },
+      get remainingTokens() { return tokenLimit - budget.tokens; },
+      preflightTokens: (estimate) => {
+        if (!active || reason) return false;
+        if (!Number.isSafeInteger(estimate) || estimate < 0) halt("Agent reported invalid token estimate");
+        else if (estimate > tokenLimit - budget.tokens) pauseForBudget("tokens");
+        return !reason;
+      },
       reportTokens: (tokens) => {
         if (!active || reason) return false;
         if (!Number.isSafeInteger(tokens) || tokens < 0) {
@@ -349,11 +373,11 @@ export class Table {
           return false;
         }
         budget.tokens += tokens;
-        if (budget.tokens > this.limits.tokens) halt("Exchange token budget reached");
+        if (budget.tokens > tokenLimit) pauseForBudget("tokens");
         return !reason;
       },
     };
-    const timer = setTimeout(() => halt("Exchange time budget reached"), remainingMs);
+    const timer = setTimeout(() => pauseForBudget("time"), remainingMs);
     const play = async () => {
       await agent(activation);
       acceptingCalls = false;
@@ -361,7 +385,7 @@ export class Table {
     };
     try {
       await Promise.race([Promise.resolve().then(play), stopped]);
-      if (performance.now() - started >= remainingMs) halt("Exchange time budget reached");
+      if (performance.now() - started >= remainingMs) pauseForBudget("time");
       reason ??= dispatch.finish();
     } catch {
       reason ??= "Agent activation failed";
@@ -372,7 +396,7 @@ export class Table {
     const elapsedMs = performance.now() - started;
     budget.activations++;
     budget.elapsedMs += elapsedMs;
-    return { reason, elapsedMs, calls: budget.calls - initialCalls, tokens: budget.tokens - initialTokens };
+    return { reason, budgetPause, elapsedMs, calls: budget.calls - initialCalls, tokens: budget.tokens - initialTokens };
   }
 }
 

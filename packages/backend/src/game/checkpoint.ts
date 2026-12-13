@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Document, Json, MarkdownEdit, Store } from "../storage";
-import type { TableState } from "../table";
+import type { TableState, Tool } from "../table";
 import { updates } from "./player";
 
 export interface Continuity {
@@ -12,6 +12,17 @@ export interface Continuity {
   outdated?: boolean;
 }
 
+/** Private scratch for the suspended scheduler head, never a Markdown note.
+ * A fragment still addresses the first record after the *complete* watermark
+ * (or the note itself). Its text alone must never stand in for that source. */
+export interface TurnProgress {
+  owner: string;
+  requestId?: string;
+  note?: Continuity;
+  fragment?: { kind: "prior" | "record"; offset: number; text: string };
+  reads: Tool[];
+}
+
 export interface GameRecord {
   version: 1;
   adventureID: string;
@@ -19,6 +30,7 @@ export interface GameRecord {
   state: TableState;
   controls: { key: string; kind: "pause" | "resume" }[];
   continuity: Continuity[];
+  progress?: TurnProgress;
 }
 
 // Only the daemon's exclusive store may supply this versioned private record.
@@ -92,6 +104,7 @@ export async function loadGame(store: Store, adventureID: string, system: string
       if (sheet !== (participant.sheet ?? "")) participant.sheet = sheet;
       const text = await read({ kind: "character-journal", owner });
       if (text !== journal(item.memory)) {
+        if (game.progress?.owner === owner) delete game.progress;
         item.memory = text ? [text] : [];
         if (note && note.memories) {
           // The owner may also replace the summary. Its old journal index
@@ -103,6 +116,7 @@ export async function loadGame(store: Store, adventureID: string, system: string
     }
     if (participant.controller === "agent") {
       const text = await read(privateDocument(owner, gm));
+      if (game.progress?.owner === owner && text !== (note?.text ?? "")) delete game.progress;
       if (note) {
         if (text !== note.text) note.outdated = false;
         note.text = text;

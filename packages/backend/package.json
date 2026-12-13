@@ -4,16 +4,10 @@
   "type": "module",
   "dependencies": {
     "@corvran/shared": "workspace:*",
-    "@earendil-works/pi-agent-core": "^0.75.1",
-    "@earendil-works/pi-ai": "^0.75.1",
-    "@earendil-works/pi-coding-agent": "^0.75.1",
+    "@opencode/client": "2.5.1",
     "@opencode/plugin": "2.5.1",
     "@opencode/sdk": "2.5.1",
-    "culori": "^4.0.2",
     "hono": "^4.6.0",
-    "pino": "^10.1.0",
-    "pngjs": "^7.0.0",
-    "typebox": "^1.1.38",
     "zod": "^3.25.0"
   },
   "scripts": {
@@ -21,7 +15,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
-    "@types/pngjs": "^6.0.5",
     "bun-types": "latest",
     "eslint": "^9.17.0",
     "prettier": "^3.4.2",

@@ -150,9 +150,10 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   const live = page.waitForResponse((response) =>
     isStream(response.url()) && response.status() === 200);
   void live.catch(() => {});
-  const navigation = await page.goto(`${origin}/table`);
-  assert.equal(navigation?.status(), 200, "Production /table navigation");
+  const navigation = await page.goto(`${origin}/`);
+  assert.equal(navigation?.status(), 200, "Production GET / must open the playable Table");
   assertPrivateFree(await navigation.text(), "production HTML");
+  await expect(page.getByRole("heading", { name: "The Table", level: 1 })).toBeVisible();
   await live;
   await expect(button("Wait")).toBeEnabled();
   const initial = await snapshot();
@@ -252,12 +253,17 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   assertPrivateFree(dom, "rendered DOM");
   assert.ok(!dom.includes(journal), "a closed journal is not rendered");
 
-  for (const path of ["/api/daemon/player/snapshot", "/api/daemon/adventures/council-library/history"]) {
-    const response = await page.request.get(`${origin}${path}`);
-    assert.ok(response.status() >= 400, "Legacy route unexpectedly served a response");
+  for (const path of [
+    "/adventure/council-library",
+    "/api/daemon/adventures",
+    "/api/daemon/adventures/council-library/history",
+    "/api/daemon/player/snapshot",
+  ]) {
+    const response = await page.request.get(`${origin}${path}`, { maxRedirects: 0 });
+    assert.equal(response.status(), 404, `GET ${path} must be unavailable without redirecting`);
     const body = await response.text();
-    assertPrivateFree(body, "legacy response");
-    assert.ok(!body.includes(journal), "legacy response leaked the human journal");
+    assertPrivateFree(body, path);
+    assert.ok(!body.includes(journal), `${path} leaked the human journal`);
   }
   for (const { body, url } of responses) assertPrivateFree(await body, url);
   provider.check();
@@ -327,9 +333,6 @@ try {
     ...localEnv,
     TABLE_SOCKET_PATH: socket,
     TABLE_BROWSER_ORIGIN: origin,
-    CORVRAN_HOME: join(dir, "no-legacy-home"),
-    DAEMON_SOCKET: join(dir, "no-legacy.sock"),
-    DAEMON_SOCKET_PATH: join(dir, "no-legacy.sock"),
   };
   const startDaemon = () => {
     const child = launch("Table daemon", bun, [
@@ -337,6 +340,7 @@ try {
     ], dir, {
       ...env,
       TABLE_CONFIG_PATH: configPath,
+      CORVRAN_TEST_PROVIDER: "1",
       CORVRAN_PROVIDER_BASE_URL: provider.url,
       CORVRAN_PROVIDER_API_KEY: dummyKey,
       CORVRAN_PROVIDER_MODEL: model,

@@ -12,7 +12,7 @@ export const wireRequest = z.object({
 
 type TurnTool = Extract<RoleTool, "gm_turn" | "character_turn">;
 
-type CompletionOptions = { usage?: boolean };
+type CompletionOptions = { usage?: boolean | { promptTokens: number; completionTokens: number } };
 
 export function completion(name: TurnTool, calls: readonly Tool[], options?: CompletionOptions): Response;
 export function completion(name: "save_continuity", text: string, options?: CompletionOptions): Response;
@@ -31,7 +31,11 @@ export function completion(name: TurnTool | "save_continuity", output: readonly 
     }] },
     { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
   ];
-  const usage = { ...envelope, choices: [], usage: { prompt_tokens: 64, completion_tokens: 32, total_tokens: 96 } };
+  const { promptTokens, completionTokens } = typeof options.usage === "object"
+    ? options.usage : { promptTokens: 64, completionTokens: 32 };
+  const usage = { ...envelope, choices: [], usage: {
+    prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens,
+  } };
   const frames = options.usage === false ? chunks : [...chunks, usage];
   return new Response(frames.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n", {
     headers: { "content-type": "text/event-stream" },

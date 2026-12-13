@@ -105,13 +105,11 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
 
   const playerResponse = (path) => page.waitForResponse(`${origin}/api/player/${path}`, { timeout: 15_000 });
   const firstSnapshot = playerResponse("snapshot");
-  // The baseline 404 is a more useful failure than a missing snapshot request.
+  // Diagnose a wrong landing page before waiting for the Table API.
   void firstSnapshot.catch(() => {});
-  // The baseline must navigate to the unmodified Next route, not a test HTML page.
-  const navigation = await page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" });
-  if (navigation?.status() !== 200) {
-    assert.fail(`GET /table returned ${navigation?.status()}; expected the playable Table page (200)`);
-  }
+  const navigation = await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+  assert.equal(navigation?.status(), 200, "GET / must open the playable Table");
+  await expect(page.getByRole("heading", { name: "The Table", level: 1 })).toBeVisible();
   const initial = await readPlayerResponse(await firstSnapshot, 200);
   assert.equal(initial.character.id, "kael");
   assert.equal(initial.cursor, 1);
@@ -236,18 +234,6 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await expect(page.getByText(scene.note, { exact: true })).toBeVisible();
   await expect(transcript).not.toContainText(scene.note);
 
-  // The legacy proxy must not discover or forward to the Table socket.
-  const legacy = await page.evaluate(async () => {
-    const paths = ["/api/daemon/player/snapshot", "/api/daemon/adventures/letter/history"];
-    return Promise.all(paths.map(async (path) => {
-      const response = await fetch(path);
-      return { status: response.status, body: await response.text() };
-    }));
-  });
-  for (const { status, body } of legacy) {
-    assert.ok(status >= 400, "Legacy proxy unexpectedly reached Table data");
-    assertPrivateFree(body, "legacy proxy response");
-  }
   assert.ok((await fixture.inspect()).requests.every((route) => [
     "GET /player/snapshot", "POST /player/commands", "GET /player/events",
   ].includes(route)), "The Table socket received a request outside the player allowlist");
@@ -350,6 +336,23 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await expect(useGmResponse).toHaveCount(0);
 }
 
+async function assertLegacyRoutesUnavailable(request, origin, fixture) {
+  const { requests: before } = await fixture.inspect();
+  for (const path of [
+    "/adventure/letter",
+    "/api/daemon/adventures",
+    "/api/daemon/adventures/letter/history",
+    "/api/daemon/player/snapshot",
+  ]) {
+    const response = await request.get(`${origin}${path}`, { maxRedirects: 0 });
+    assert.equal(response.status(), 404, `GET ${path} must be unavailable without redirecting`);
+    const body = await response.text();
+    assertPrivateFree(body, path);
+    for (const note of [scene.journal, scene.note]) assert.ok(!body.includes(note), `${path} leaked the player journal`);
+  }
+  assert.deepEqual((await fixture.inspect()).requests, before, "No legacy request may reach the Table socket");
+}
+
 const dir = await mkdtemp("/tmp/opencode/table-smoke-");
 let fixture;
 let child;
@@ -368,13 +371,18 @@ try {
       NEXT_TELEMETRY_DISABLED: "1",
       [process.env.TABLE_SMOKE_SOCKET_ENV ?? "TABLE_SOCKET_PATH"]: socket,
       [process.env.TABLE_SMOKE_ORIGIN_ENV ?? "TABLE_BROWSER_ORIGIN"]: origin,
-      DAEMON_SOCKET_PATH: join(dir, "no-legacy-daemon.sock"),
-      CORVRAN_HOME: dir,
+      // If the removed proxy is ever reintroduced, trap its requests in the
+      // existing fixture rather than letting it reach a local legacy daemon.
+      DAEMON_SOCKET_PATH: socket,
     },
   });
   await waitForNext(origin, child);
   browser = await chromium.launch({ executablePath: process.env.TABLE_CHROMIUM || "/usr/bin/chromium" });
-  await exerciseTable(await browser.newPage(), fixture, firstPid, origin, socket);
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await exerciseTable(page, fixture, firstPid, origin, socket);
+  await page.close(); // Isolate the socket log from the browser's live Table requests.
+  await assertLegacyRoutesUnavailable(context.request, origin, fixture);
   console.log("Table browser smoke passed.");
 } finally {
   await browser?.close();

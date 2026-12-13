@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if ! command -v node >/dev/null 2>&1; then
+  printf '%s\n' 'Play requires Node.js 20.9 or later on PATH. Then run ./setup.' >&2
+  exit 1
+fi
+CDPATH= cd -- "$(dirname -- "$0")"
+unset NODE_OPTIONS
+exec node scripts/table-play.mjs
