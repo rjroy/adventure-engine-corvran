@@ -1,7 +1,7 @@
 ---
 title: World Engine and Perspective Agents
 date: 2026-07-26
-status: completed
+status: archived
 tags: [ architecture, knowledge-boundaries, agents, narrator, npc, future-architecture ]
 modules: [ backend ]
 req-prefix: WEPA
@@ -17,6 +17,8 @@ related:
 ---
 
 # Spec: World Engine and Perspective Agents
+
+> Archived 2026-12-12. See [The Table](the-table.md) for the current specification. It clarifies the original intent: characters participate independently, including from the GM.
 
 ## Overview
 
