@@ -3,18 +3,18 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PlayerEvent } from "@corvran/shared";
+import type { PlayerEvent, PlayerSnapshot } from "@corvran/shared";
 import type { OpenCodeProvider } from "../../src/agents/opencode";
 import { openGame, type GameTable, type OpenGameOptions } from "../../src/game";
 import { openStore, type Store } from "../../src/storage";
-import { SYSTEM_MANIFEST, type HumanIntent } from "../../src/table";
+import { SYSTEM_MANIFEST, type HumanIntent, type Tool } from "../../src/table";
 import { completion, scriptedProvider } from "./provider-fixture";
 
 const linuxTest = test.skipIf(process.platform !== "linux");
 const timeout = 90_000;
 type Cast = ReturnType<typeof scriptedProvider>;
 type Game = Awaited<ReturnType<typeof openGame>> & { store: Store };
-type SystemOptions = Partial<Pick<OpenGameOptions, "system" | "packageDirectories" | "random">>;
+type FixtureOptions = Partial<Pick<OpenGameOptions, "system" | "packageDirectories" | "random" | "world">>;
 
 async function adventure<T>(run: (root: string) => Promise<T>) {
   const root = await mkdtemp(join(tmpdir(), "corvran-stage-three-"));
@@ -25,7 +25,7 @@ async function adventure<T>(run: (root: string) => Promise<T>) {
   }
 }
 
-async function play<T>(root: string, provider: OpenCodeProvider, run: (game: Game) => Promise<T>, system: SystemOptions = {}) {
+async function play<T>(root: string, provider: OpenCodeProvider, run: (game: Game) => Promise<T>, options: FixtureOptions = {}) {
   const result = await openStore(root);
   assert.ok(result.status === "ready");
   const { store } = result;
@@ -39,7 +39,7 @@ async function play<T>(root: string, provider: OpenCodeProvider, run: (game: Gam
         { id: "kael", name: "Kael", role: "character", controller: "human" },
         { id: "caldris", name: "Caldris", role: "character", controller: "agent" },
       ],
-      ...system,
+      ...options,
       store,
       provider,
     });
@@ -64,13 +64,14 @@ async function request(table: GameTable, key: string, intent: HumanIntent) {
 }
 
 async function invite(table: GameTable, cast: Cast, key = "wait-for-caldris") {
-  await request(table, key, { kind: "wait" });
+  const id = await request(table, key, { kind: "wait" });
   await cast.batch(table, "gm_turn", [{ name: "invite", character: "caldris" }]);
+  return id;
 }
 
 async function diceSystem(
   root: string, random: () => number, checkDice = [{ label: "amber", sides: 8 }, { label: "violet", sides: 6 }],
-): Promise<SystemOptions> {
+): Promise<FixtureOptions> {
   const directory = join(root, "fixture-system");
   await mkdir(directory);
   await Promise.all([
@@ -359,6 +360,160 @@ function unread(table: GameTable) {
   const record = table.inspect().participants.find(({ participant }) => participant.id === "caldris");
   assert.ok(record);
   return record.inbox.slice(record.read);
+}
+
+async function replayThrough(player: Game["player"], after: number, through: number) {
+  const events: PlayerEvent[] = [];
+  if (after === through) return events;
+  for await (const event of player.events(after, AbortSignal.timeout(5_000))) {
+    events.push(event);
+    if (event.cursor === through) break;
+  }
+  assert.equal(events.at(-1)?.cursor, through);
+  return events;
+}
+
+function briefFeedback(deliveries: PlayerSnapshot["transcript"], request: string) {
+  assert.equal(deliveries.length, 1, "the player needs exactly one visible result for this turn");
+  const [feedback] = deliveries;
+  assert.equal(feedback.kind, "observation");
+  assert.equal(feedback.request, request);
+  assert.ok(feedback.text.trim().length > 0 && feedback.text.length <= 200, "feedback should be brief and nonempty");
+  return feedback;
+}
+
+linuxTest("TURN-FEEDBACK: a redundant invite to the active guest cannot discard a valid GM answer", () => adventure(async (root) => {
+  const cast = scriptedProvider();
+  const question = "Do I recognize the engraving from my apprenticeship?";
+  const answer = "Yes. It is the private mark of the juniper guild.";
+  const { before, waitSnapshot } = await play(root, cast.provider, async ({ table, player, store }) => {
+    const before = (await player.snapshot()).cursor;
+    const wait = await invite(table, cast);
+    const waitSnapshot = await player.snapshot();
+    briefFeedback(waitSnapshot.transcript, wait);
+    await cast.batch(table, "character_turn", [{ name: "intent", intent: { kind: "ask_gm", text: question } }]);
+    const { pending, guest } = table.inspect();
+    assert.equal(guest, "caldris");
+    assert.equal(pending.length, 1);
+    const id = pending[0].id;
+
+    await cast.batch(table, "gm_turn", [
+      { name: "answer", request: id, text: answer },
+      { name: "invite", character: "caldris" },
+    ]);
+
+    const snapshot = await player.snapshot();
+    assert.equal(snapshot.floor, "table", "the answer should commit and wake Caldris, not pause the table");
+    assert.deepEqual(snapshot.transcript, waitSnapshot.transcript);
+    assert.deepEqual(await store.pending(), []);
+    assert.deepEqual(table.inspect().invitations, [], "Caldris must not get another invitation");
+    assert.deepEqual(unread(table).map(({ kind, request, text }) => ({ kind, request, text })), [
+      { kind: "answer", request: id, text: answer },
+    ]);
+    return { before, waitSnapshot };
+  });
+
+  await play(root, cast.provider, async ({ table, player }) => {
+    await cast.batch(table, "character_turn", [{ name: "intent", intent: { kind: "wait" } }], (input) => {
+      assert.ok(input.includes(question) && input.includes(answer), "the reply must wake its original requester after reopen");
+    });
+    const snapshot = await player.snapshot();
+    assert.equal(snapshot.floor, "human");
+    assert.deepEqual(snapshot.transcript, waitSnapshot.transcript, "only the human Wait belongs in the player's transcript");
+    const events = await replayThrough(player, before, snapshot.cursor);
+    const deliveries = events.filter((event) => event.kind === "delivery");
+    assert.deepEqual(deliveries.map(({ delivery }) => delivery), waitSnapshot.transcript);
+    assert.ok(deliveries.every(({ cursor }) => cursor <= waitSnapshot.cursor), "feedback must publish before the NPC exchange");
+    const projection = JSON.stringify({ snapshot, events });
+    assert.ok(!projection.includes(question) && !projection.includes(answer));
+  });
+}), timeout);
+
+const hiddenWorld = "Behind the cabinet, a mercury counterweight slips into a hidden catch.";
+const npcObservation = "Caldris recognizes the ivory cipher embroidered inside his cuff.";
+
+for (const kind of ["wait", "decline"] as const) {
+  linuxTest(`TURN-FEEDBACK: ${kind} with only a GM handoff gives durable neutral feedback`, () => adventure(async (root) => {
+    const cast = scriptedProvider();
+    let draws = 0;
+    const system = kind === "decline" ? await diceSystem(root, () => { draws++; return 0.5; }) : {};
+    const options = { ...system, world: hiddenWorld };
+    const { before, committed, feedback } = await play(root, cast.provider, async (game) => {
+      const { table, player, store } = game;
+      const check = kind === "decline" ? await offeredCheck(game, cast) : undefined;
+      const before = await player.snapshot();
+      const id = await request(table, `silent-${kind}`, check
+        ? { kind: "check_response", id: check, choice: "decline" }
+        : { kind: "wait" });
+      await cast.turn(table, "gm", (tool) => {
+        assert.equal(tool, "gm_turn");
+        return completion("gm_turn", [{ name: "handoff" }]);
+      });
+
+      const committed = await player.snapshot();
+      assert.equal(committed.floor, "human");
+      assert.equal(committed.activeCheck, undefined);
+      assert.deepEqual(committed.transcript.slice(0, before.transcript.length), before.transcript);
+      const feedback = briefFeedback(committed.transcript.slice(before.transcript.length), id);
+      assert.deepEqual(await store.pending(), []);
+      assert.equal(table.inspect().world, hiddenWorld, "neutral feedback must not change the world");
+      assert.deepEqual(table.inspect().rolls, []);
+      assert.equal(draws, 0);
+      if (check) assert.equal(table.inspect().checks.find(({ id }) => id === check)?.status, "declined");
+      return { before, committed, feedback };
+    }, options);
+
+    await play(root, cast.provider, async ({ player }) => {
+      const restored = await player.snapshot();
+      assert.deepEqual(restored, committed);
+      const events = await replayThrough(player, before.cursor, restored.cursor);
+      assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery] : []), [feedback]);
+      assert.ok(!JSON.stringify({ snapshot: restored, events }).includes("mercury counterweight"));
+    }, options);
+  }), timeout);
+}
+
+for (const kind of ["perform_action", "say"] as const) {
+  linuxTest(`TURN-FEEDBACK: a silent ${kind} gives the player durable feedback before the guest acts`, () => adventure(async (root) => {
+    const cast = scriptedProvider();
+    const action = kind === "perform_action";
+    const intent = action ? { kind, text: "I try the cabinet handle." }
+      : { kind, text: "Have you seen this symbol before?", to: "caldris" };
+    const { before, committed } = await play(root, cast.provider, async ({ table, player, store }) => {
+      const before = (await player.snapshot()).cursor;
+      const id = await request(table, "silent-outcome", intent);
+      const adjudicate: Tool = action ? { name: "adjudicate", request: id, world: hiddenWorld } : {
+        name: "adjudicate", request: id, observations: [{ to: "caldris", text: npcObservation }],
+      };
+      await cast.turn(table, "gm", (tool) => {
+        assert.equal(tool, "gm_turn");
+        // The provider never supplies a human observation, including on any retry.
+        return completion("gm_turn", [adjudicate, { name: "invite", character: "caldris" }]);
+      });
+
+      const committed = await player.snapshot();
+      assert.equal(committed.floor, "table", "the invited guest should still have a turn queued");
+      assert.deepEqual(await store.pending(), []);
+      const feedback = briefFeedback(committed.transcript, id);
+      assert.notEqual(feedback.text, intent.text, "the feedback must do more than echo the player's input");
+      return { before, committed };
+    });
+
+    await play(root, cast.provider, async ({ table, player }) => {
+      const restored = await player.snapshot();
+      assert.deepEqual(restored, committed);
+      const events = await replayThrough(player, before, restored.cursor);
+      assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery] : []), committed.transcript);
+      const projection = JSON.stringify({ snapshot: restored, events });
+      assert.ok(!projection.includes("mercury counterweight") && !projection.includes("ivory cipher"));
+      if (action) assert.equal(table.inspect().world, hiddenWorld);
+      else assert.deepEqual(unread(table).map(({ text }) => text), [npcObservation], "the private outcome must commit exactly once");
+      await cast.batch(table, "character_turn", [{ name: "intent", intent: { kind: "wait" } }]);
+      const settled = await player.snapshot();
+      assert.equal(settled.floor, "human");
+      assert.deepEqual(settled.transcript, committed.transcript, "guest follow-up must not duplicate feedback");
+    });
+  }), timeout);
 }
 
 linuxTest("GAME-02: failed reflection keeps dormant unread deliveries and the private wake for retry", () => adventure(async (root) => {
@@ -727,6 +882,7 @@ linuxTest("an NPC intent that cannot fit the GM context never becomes durable wo
     assert.equal((await submit(table, "oversized-human-control", oversized)).ok, false,
       "the same intent from the human must exceed the configured GM budget");
     await invite(table, cast);
+    const waitTranscript = (await player.snapshot()).transcript.map(({ text }) => text);
 
     const compact = { kind: "perform_action", text: "I check the cabinet latch." } as const;
     let proposals = 0;
@@ -749,7 +905,7 @@ linuxTest("an NPC intent that cannot fit the GM context never becomes durable wo
     await cast.batch(table, "gm_turn", [{
       name: "adjudicate", request: pending[0].id, observations: [{ to: "kael", text: observation }],
     }], (input) => assert.ok(input.includes(compact.text)));
-    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [observation]);
+    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [...waitTranscript, observation]);
     assert.deepEqual(await store.pending(), []);
   });
 }), timeout);
@@ -778,6 +934,7 @@ linuxTest("downsized continuity refolds before retrying a whole textless Wait re
 
   const cast = scriptedProvider({ contextTokens: narrowContext, outputTokens: reservedOutput });
   await play(root, cast.provider, async ({ table, player, store }) => {
+    const waitTranscript = (await player.snapshot()).transcript.map(({ text }) => text);
     const current = "I turn toward the lectern.";
     const id = await request(table, "leave-the-wait", { kind: "say", text: current });
     const observation = "You reach the lectern.";
@@ -798,7 +955,7 @@ linuxTest("downsized continuity refolds before retrying a whole textless Wait re
     });
     assert.ok(refolded, `the old continuity must be refolded: ${table.humanView().pauseReason ?? "no pause reason"}`);
     assert.ok(wholeWaitSeen, "a historical Wait must remain available after refolding, without trying to split nonexistent text");
-    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [observation]);
+    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [...waitTranscript, observation]);
     assert.deepEqual(await store.pending(), []);
   });
 }), timeout);

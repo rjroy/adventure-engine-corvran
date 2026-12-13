@@ -53,8 +53,10 @@ test("TABLE-01: addressing a hidden or unknown ID does not disclose the roster",
 
 test("TABLE-02: a private GM answer does not release the human intervention floor", async () => {
   const answer = "Kael alone recognizes the blue seal.";
+  const worldSecret = "A concealed passage opens under the rug.";
   const table = await open({
     system: "freeform",
+    world: worldSecret,
     agents: {
       async gm(activation) {
         const { request } = activation;
@@ -69,17 +71,29 @@ test("TABLE-02: a private GM answer does not release the human intervention floo
       caldris: () => {},
     },
   });
-  expect(submit(table, "wait", { kind: "wait" }).ok).toBe(true);
+  const wait = submit(table, "wait", { kind: "wait" });
+  if (!wait.ok || !wait.id) throw new Error("The human Wait was not queued");
   expect(await table.step()).toBe("gm");
+  const { inbox } = table.humanView();
+  expect(inbox).toHaveLength(1);
+  const [waitFeedback] = inbox;
+  expect(waitFeedback).toMatchObject({ kind: "observation", to: "kael", request: wait.id });
+  expect(waitFeedback.text.trim().length).toBeGreaterThan(0);
+  expect(waitFeedback.text.length).toBeLessThanOrEqual(200);
+  expect(waitFeedback.text).not.toMatch(/concealed passage|miriam|caldris/i);
   expect(await table.step()).toBe("miriam");
   expect(table.humanView().floor).toBe("human");
   expect(table.inspect().invitations.map(({ character }) => character)).toEqual(["caldris"]);
 
-  expect(submit(table, "question", { kind: "ask_gm", text: "Do I recognize the seal?" }).ok).toBe(true);
+  const question = submit(table, "question", { kind: "ask_gm", text: "Do I recognize the seal?" });
+  if (!question.ok || !question.id) throw new Error("The human question was not queued");
   expect(await table.step()).toBe("gm");
-  expect(table.humanView().inbox.map(({ text }) => text)).toEqual([answer]);
+  expect(table.humanView().inbox).toEqual([
+    waitFeedback,
+    { id: expect.any(String), kind: "answer", to: "kael", request: question.id, text: answer },
+  ]);
   expect(table.inspect().participants.filter(({ participant }) => participant.id !== "kael")
-    .flatMap(({ inbox }) => inbox.map(({ text }) => text))).not.toContain(answer);
+    .flatMap(({ inbox }) => inbox)).toEqual([]);
   expect(table.humanView().floor).toBe("human");
   expect(await table.step()).toBeNull();
   expect(submit(table, "continue", { kind: "continue" }).ok).toBe(true);

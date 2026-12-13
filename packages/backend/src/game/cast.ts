@@ -35,7 +35,9 @@ function instructions(turn: Pick<Activation, "actor" | "introduction" | "tools">
   const role = turn.actor.role === "gm"
     ? `Run the world, not the characters. Resolve the current request by its string ID.
 An ask_gm is only a private question: answer or refuse; do not cause events.
-For speech/actions adjudicate who perceives what, sending observations separately. Never broadcast secrets.
+On human turns, even waits or declines, give brief, specific feedback on what the human perceives.
+Describe what each character perceives in separate observations. Keep secrets private.
+An answer, refusal, check offer or character change notice can serve as feedback.
 Apply the same rules to requested and initiated character changes. Invite an agent to respond, or handoff to the human.
 For accepted checks, refuse or roll. Resolve rolls already in results. Never invent dice.${hasNarrator
   ? "\nThe human's observation history is what the player actually saw. Honor harmless details from the account without turning decoration into a clue."

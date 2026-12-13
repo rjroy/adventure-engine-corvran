@@ -7,7 +7,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { forbidden, playerRules, scene } from "./player-fixture.mjs";
+import { forbidden, longScene, playerRules, scene } from "./player-fixture.mjs";
 
 const browserTools = process.env.TABLE_BROWSER_TOOLS ?? "/tmp/opencode/table-browser-tools";
 const { chromium, expect: playwrightExpect } = createRequire(join(browserTools, "package.json"))("@playwright/test");
@@ -51,15 +51,16 @@ function fixtureProcess(socket, origin) {
     return received;
   }
   return {
-    async start(restored) {
+    async start(options = {}) {
       assert.equal(worker, undefined, "Stop the previous fixture process before starting another");
       worker = fork(new URL("./player-fixture-worker.mjs", import.meta.url), [socket, origin]);
       const ready = reply();
-      worker.send({ restored });
+      worker.send(options);
       return ready;
     },
     inspect: () => call("inspect"),
     answer: () => call("answer"),
+    observe: () => call("observe"),
     pause: (reason) => call("pause", reason),
     pauseForNarration: () => call("pauseForNarration"),
     detach: () => call("detach"),
@@ -186,7 +187,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.equal(saved.snapshot.pending, true);
   assert.equal(saved.snapshot.cursor, answerCursor);
 
-  const restartedPid = await fixture.start(saved);
+  const restartedPid = await fixture.start({ restored: saved });
   assert.notEqual(restartedPid, firstPid, "The fixture must restart in a new process");
   await expect(page.getByText(scene.restartPause, { exact: true })).toBeVisible();
   const { views: recoveredViews } = await fixture.inspect();
@@ -336,6 +337,73 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await expect(useGmResponse).toHaveCount(0);
 }
 
+async function exerciseNarrativeVisibility(page, fixture, origin) {
+  const line = (text) => page.getByText(text, { exact: true });
+  const oldest = line(longScene.history[0]);
+  const consequence = line(longScene.consequence);
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  const snapshotUrl = `${origin}/api/player/snapshot`;
+
+  // Measure the prose inside both the page viewport and any scroll container.
+  // Accept any readable instance, including a separate latest-story view.
+  async function expectConsequenceInView(message) {
+    await expect.poll(() => consequence.evaluateAll(async (nodes) => {
+      const ratios = await Promise.all(nodes
+        .filter((node) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+        .map((node) => new Promise((resolve) => {
+          const observer = new IntersectionObserver(([entry]) => {
+            observer.disconnect();
+            resolve(entry.intersectionRatio);
+          });
+          observer.observe(node);
+        })));
+      return Math.max(0, ...ratios);
+    }), { message }).toBeGreaterThanOrEqual(0.9);
+  }
+
+  await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+  await expect.poll(async () => (await fixture.inspect()).views[0]?.after).toBe("16");
+  await oldest.scrollIntoViewIfNeeded();
+  await expect(oldest).toBeInViewport({ ratio: 0.9 });
+
+  assert.equal(await fixture.observe(), 17);
+  await expect(line(longScene.passiveObservation).first()).toBeAttached();
+  await expect(oldest, "A passive observation must not interrupt reading earlier history")
+    .toBeInViewport({ ratio: 0.9 });
+
+  await page.getByText("Act", { exact: true }).click();
+  await page.getByRole("textbox", { name: /message|intent/i }).fill(longScene.action);
+  const [receipt] = await Promise.all([
+    page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
+    page.getByRole("button", { name: /^(send|submit)$/i }).click(),
+  ]);
+  await readPlayerResponse(receipt, 202);
+  assert.deepEqual(receipt.request().postDataJSON().intent, { kind: "perform_action", text: longScene.action });
+  await expect(resume).toBeEnabled();
+  await expect(line(scene.budgetPause)).toBeVisible();
+
+  const committed = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
+  assert.equal(committed.cursor, 19);
+  assert.equal(committed.floor, "paused");
+  assert.equal(committed.pending, true);
+  assert.deepEqual(committed.transcript.at(-1), {
+    id: "stairwell", kind: "observation", text: longScene.consequence,
+  });
+  await expectConsequenceInView("Act’s observation must be readable when the next state pauses the Table");
+
+  await oldest.scrollIntoViewIfNeeded();
+  await expect(oldest, "Earlier history must still be readable after Act").toBeInViewport({ ratio: 0.9 });
+
+  // Reopen from earlier history so a remembered bottom scroll cannot satisfy the check.
+  const [reopened] = await Promise.all([
+    page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
+    page.reload({ waitUntil: "domcontentloaded" }),
+  ]);
+  assert.equal((await readPlayerResponse(reopened, 200)).cursor, 19);
+  await expect(resume).toBeEnabled();
+  await expectConsequenceInView("Reopening the paused Table must show the latest observation");
+}
+
 async function assertLegacyRoutesUnavailable(request, origin, fixture) {
   const { requests: before } = await fixture.inspect();
   for (const path of [
@@ -383,6 +451,10 @@ try {
   await exerciseTable(page, fixture, firstPid, origin, socket);
   await page.close(); // Isolate the socket log from the browser's live Table requests.
   await assertLegacyRoutesUnavailable(context.request, origin, fixture);
+  await fixture.stop();
+  await fixture.start({ pauseAfterAct: true });
+  const narrativePage = await browser.newPage({ viewport: { width: 1200, height: 1000 } });
+  await exerciseNarrativeVisibility(narrativePage, fixture, origin);
   console.log("Table browser smoke passed.");
 } finally {
   await browser?.close();

@@ -18,6 +18,30 @@ export const scene = {
   note: "KAEL_NEW_JOURNAL_CANARY: Keep the seal intact.",
 };
 
+export const longScene = {
+  history: [
+    "Rain taps against the upper windows.",
+    "A row of brass lamps lights the library aisle.",
+    "The oak doors shut behind you.",
+    "Miriam sets a candle on the reading desk.",
+    "The librarian has left a folio open.",
+    "An old floor plan peeks out from under the folio.",
+    "The east gallery is marked in red ink.",
+    "Miriam holds the floor plan close to the candle.",
+    "The ink marks trace a route between the shelves.",
+    "A ladder stands where the route turns.",
+    "Dust lies thick on the upper rungs.",
+    "A draft stirs the loose pages on the desk.",
+    "One corner of the carpet lifts in the draft.",
+    "Miriam folds the carpet back.",
+    "The boards beneath it are cut into a square.",
+    "A bronze latch sits flush with the boards.",
+  ],
+  passiveObservation: "Miriam brings the candle closer to the latch.",
+  action: "I lift the bronze latch.",
+  consequence: "The bronze latch gives way, revealing a narrow stairwell under the library floor.",
+};
+
 const journals = new Map([
   ["kael", [scene.journal]],
   ["hidden-caldris", ["CALDRIS_PRIVATE_BELIEF_CANARY"]],
@@ -34,23 +58,28 @@ const gmReference = ruleReferences.find(({ audience }) => audience === "gm");
 export const forbidden = ["hidden-caldris", ...journals.get("hidden-caldris"), gmReference.id, gmReference.text];
 
 /** Test-owned player service. No shared daemon, model, or saved adventure. */
-export async function startPlayerFixture(socketPath, origin, restored) {
+export async function startPlayerFixture(socketPath, origin, { restored, pauseAfterAct } = {}) {
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerEvent} PlayerEvent */
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerCommand} PlayerCommand */
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerSnapshot} PlayerSnapshot */
+  /** @type {PlayerSnapshot["transcript"]} */
+  const history = pauseAfterAct
+    ? longScene.history.map((text, index) => ({ id: `history-${index + 1}`, kind: "observation", text }))
+    : [{ id: "intro", kind: "observation", text: scene.intro }];
   /** @type {PlayerSnapshot} */
   let snapshot = restored?.snapshot ?? {
     version: 1,
-    cursor: 1,
+    cursor: history.length,
     character: { id: "kael", name: "Kael" },
     sceneRevision: 4,
     floor: "human",
     pending: false,
     memory: [...journals.get("kael")],
-    transcript: [{ id: "intro", kind: "observation", text: scene.intro }],
+    transcript: history,
   };
   /** @type {PlayerEvent[]} */
-  const events = restored?.events ?? [{ version: 1, cursor: 1, kind: "delivery", delivery: snapshot.transcript[0] }];
+  const events = restored?.events ?? history.map((delivery, index) =>
+    ({ version: 1, cursor: index + 1, kind: "delivery", delivery }));
   const streams = new Set();
   const views = [];
   const requests = [];
@@ -81,10 +110,10 @@ export async function startPlayerFixture(socketPath, origin, restored) {
     });
   }
 
-  function deliver(id, kind, text) {
+  function deliver(id, kind, text, liveRequest) {
     const delivery = { id, kind, text };
     snapshot = { ...snapshot, transcript: [...snapshot.transcript, delivery] };
-    publish({ kind: "delivery", delivery });
+    publish({ kind: "delivery", delivery: liveRequest ? { ...delivery, request: liveRequest } : delivery });
     return snapshot.cursor;
   }
 
@@ -107,10 +136,21 @@ export async function startPlayerFixture(socketPath, origin, restored) {
     if (expectedRevision !== snapshot.sceneRevision) {
       return error(response, 409, "command_conflict", "The scene has changed.");
     }
+    const requestId = pauseAfterAct && intent.kind === "perform_action" ? `request-${key}` : undefined;
     const dispatch = {
       ask_gm: () => updateState({ floor: "table", pending: true }),
       say: () => deliver("reply", "observation", scene.reply),
       perform_action: () => {
+        if (pauseAfterAct) {
+          deliver("stairwell", "observation", longScene.consequence, requestId);
+          updateState({
+            sceneRevision: snapshot.sceneRevision + 1,
+            floor: "paused",
+            pending: true,
+            pauseReason: scene.budgetPause,
+          });
+          return;
+        }
         letterTaken = true;
         deliver("taken", "observation", scene.consequence);
         updateState({ sceneRevision: snapshot.sceneRevision + 1 });
@@ -141,7 +181,7 @@ export async function startPlayerFixture(socketPath, origin, restored) {
       && (!snapshot.canSkipNarration || intent.narrationId !== snapshot.narrationId)) {
       return error(response, 409, "command_conflict", "There is no GM response to recover.");
     }
-    const receipt = { version: 1, key, status: "accepted" };
+    const receipt = { version: 1, key, status: "accepted", ...(requestId ? { requestId } : {}) };
     receipts.set(key, receipt);
     json(response, 202, receipt);
     dispatch[intent.kind]();
@@ -198,6 +238,7 @@ export async function startPlayerFixture(socketPath, origin, restored) {
     inspect: () => ({ commands, requests, views, cursor: snapshot.cursor, letterTaken }),
     checkpoint: () => ({ snapshot, events, commands, receipts: [...receipts], letterTaken }),
     answer: () => deliver("answer", "answer", scene.answer),
+    observe: () => deliver("candle", "observation", longScene.passiveObservation),
     pause: (pauseReason) => updateState({ floor: "paused", pending: true, pauseReason }),
     pauseForNarration() {
       const narrationId = randomUUID();

@@ -170,7 +170,10 @@ export function usePlayer() {
 
 export type Submission =
   | { status: "sending" }
-  | { status: "accepted"; intent: PlayerIntent; basedOn: PlayerSnapshot; snapshotAtAcceptance: number }
+  | {
+    status: "accepted"; intent: PlayerIntent; basedOn: PlayerSnapshot;
+    snapshotAtAcceptance: number; requestId?: string;
+  }
   | { status: "rejected"; message: string }
   | { status: "uncertain" };
 
@@ -230,6 +233,7 @@ export function useCommand(refresh: () => void, playbackSync?: PlaybackSync) {
           intent: attempt.command.intent,
           basedOn: attempt.basedOn,
           snapshotAtAcceptance: playbackSync?.lastStartedSnapshot() ?? 0,
+          requestId: receipt.requestId,
         });
       }
     } catch {

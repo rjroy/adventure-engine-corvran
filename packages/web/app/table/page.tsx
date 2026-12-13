@@ -120,7 +120,7 @@ export default function TablePage() {
       </header>
       <div className={styles.workspace}>
         <div className={styles.play}>
-          <Transcript view={view} />
+          <Transcript view={view} submission={turn.submission} />
           <section className={styles.controls} aria-label="Scene controls">
             <div className={styles.rail}>
               <div>
@@ -271,19 +271,39 @@ export default function TablePage() {
   );
 }
 
-function Transcript({ view }: { view: PlayerSnapshot | null }) {
+function Transcript({ view, submission }: { view: PlayerSnapshot | null; submission: Submission | null }) {
   const scroll = useRef<HTMLDivElement>(null);
+  const latest = useRef<HTMLLIElement>(null);
   const following = useRef(true);
+  const opened = useRef(false);
+  const revealed = useRef<Submission | null>(null);
   const [away, setAway] = useState(false);
   const transcript = view?.transcript;
+  const paused = view?.floor === "paused";
 
   const jumpToLatest = () => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   };
 
   useLayoutEffect(() => {
-    if (following.current) jumpToLatest();
-  }, [transcript]);
+    if (!transcript) return;
+    const openingPaused = !opened.current && paused;
+    opened.current = true;
+    // The delivery may arrive before the receipt or be rendered with the pause.
+    // Match the receipt when it identifies a request; otherwise use the new entries.
+    const ownResult = submission?.status === "accepted" && submission !== revealed.current &&
+      transcript.slice(submission.basedOn.transcript.length)
+        .some(({ request }) => !submission.requestId || request === submission.requestId);
+    if (ownResult) revealed.current = submission;
+    if (ownResult || openingPaused) {
+      following.current = true;
+      jumpToLatest();
+      // The composer can be in view while the transcript is above the viewport.
+      latest.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else if (following.current) {
+      jumpToLatest();
+    }
+  }, [transcript, paused, submission]);
 
   return (
     <section className={styles.transcript} aria-labelledby="transcript-heading">
@@ -306,8 +326,8 @@ function Transcript({ view }: { view: PlayerSnapshot | null }) {
       >
         {transcript?.length ? (
           <ol className={styles.story}>
-            {transcript.map((entry) => (
-              <li key={entry.id}>
+            {transcript.map((entry, index) => (
+              <li key={entry.id} ref={index === transcript.length - 1 ? latest : undefined}>
                 <p className={styles.entryLabel}>{deliveryLabels[entry.kind]}</p>
                 <StoryText>{entry.text}</StoryText>
               </li>

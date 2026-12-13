@@ -2,14 +2,15 @@ import { once } from "node:events";
 import { scene, startPlayerFixture } from "./player-fixture.mjs";
 
 const [socket, origin] = process.argv.slice(2);
-const [{ restored }] = await once(process, "message");
-const fixture = await startPlayerFixture(socket, origin, restored);
-if (restored) fixture.pause(scene.restartPause);
+const [options] = await once(process, "message");
+const fixture = await startPlayerFixture(socket, origin, options);
+if (options.restored) fixture.pause(scene.restartPause);
 process.on("message", async ({ action, argument }) => {
   try {
     switch (action) {
       case "inspect":
       case "answer":
+      case "observe":
       case "pause":
       case "pauseForNarration":
       case "detach":

@@ -108,7 +108,7 @@ export class RoleDispatch {
         }
         if (this.state.invitations.some(({ character }) => character === tool.character)
           || this.state.guest === tool.character) {
-          return rejected("Character already invited");
+          return { ok: true };
         }
         this.state.invitations.push({ character: tool.character, sceneRevision: this.state.sceneRevision });
         return { ok: true };
@@ -190,16 +190,42 @@ export class RoleDispatch {
   finish(): string | undefined {
     const intent = this.request?.intent;
     if (this.actor.role === "narrator" && !this.ended) return "The Narrator did not submit an account or a question";
-    if (this.resolved) return;
-    if (intent?.kind === "ask_gm") return "The GM did not answer the pending question";
-    if (intent?.kind === "request_character_change") return "The GM did not resolve the pending character change";
-    if (intent?.kind === "perform_action" && !this.fictionChanged) {
-      return "The GM did not resolve the pending action";
+    if (!this.resolved) {
+      if (intent?.kind === "ask_gm") return "The GM did not answer the pending question";
+      if (intent?.kind === "request_character_change") return "The GM did not resolve the pending character change";
+      if (intent?.kind === "perform_action" && !this.fictionChanged) return "The GM did not resolve the pending action";
+      if (intent?.kind === "check_response") {
+        if (intent.choice === "negotiate") return "The GM did not resolve the proposed stakes";
+        if (intent.choice === "accept" && !this.fictionChanged) return "The GM did not resolve the accepted check";
+      }
     }
-    if (intent?.kind === "check_response") {
-      if (intent.choice === "negotiate") return "The GM did not resolve the proposed stakes";
-      if (intent.choice === "accept" && !this.fictionChanged) return "The GM did not resolve the accepted check";
+    this.deliverTurnFeedback();
+  }
+
+  private deliverTurnFeedback(): void {
+    const request = this.request;
+    if (!request) return;
+    const sender = findParticipant(this.state, request.from);
+    if (sender?.participant.controller !== "human") return;
+    // Every delivery made during this activation is tagged with its request ID.
+    if (sender.inbox.at(-1)?.request === request.id
+      || this.state.narration?.observations.some(({ to, request: id }) => to === request.from && id === request.id)) return;
+
+    const { intent } = request;
+    let text: string;
+    if (intent.kind === "say") {
+      text = "You can't yet tell how your words were received.";
+    } else if (intent.kind === "perform_action" || (intent.kind === "check_response" && intent.choice === "accept")) {
+      text = "You can't yet tell what came of your attempt.";
+    } else if (intent.kind === "wait") {
+      text = "As you wait, you can't tell what, if anything, has changed.";
+    } else if (intent.kind === "check_response" && intent.choice === "decline") {
+      text = "You leave the outcome untested.";
+    } else {
+      return;
     }
+    // Publish this directly. Only the GM's observations need a Narrator pass.
+    deliver(this.state, { kind: "observation", to: request.from, request: request.id, text });
   }
 
   private observe(to: string, text: string, request?: string): string {
