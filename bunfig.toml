@@ -1,0 +1,3 @@
+[test]
+# TypeScript's composite build emits test copies under package dist directories.
+pathIgnorePatterns = ["packages/*/dist/**"]

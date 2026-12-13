@@ -1,0 +1,414 @@
+"use client";
+
+import type { PlayerDelivery, PlayerIntent, PlayerSnapshot } from "@corvran/shared";
+import Image from "next/image";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import ReactMarkdown from "react-markdown";
+import { awaitingUpdate, narrationFallbackId, useCommand, usePlayer, type Submission } from "./player-session";
+import styles from "./table.module.css";
+
+const modes = [
+  { label: "Ask", kind: "ask_gm", hint: "Ask the Game Master privately. A question does not attempt an action." },
+  { label: "Say", kind: "say", hint: "Write what you say and how you say it. The Game Master decides who hears." },
+  { label: "Act", kind: "perform_action", hint: "Describe what you try. The Game Master decides what happens." },
+] as const;
+
+const deliveryLabels = {
+  observation: "Scene",
+  answer: "Game Master · Private answer",
+  refusal: "Game Master · Ruling",
+  check_offer: "Game Master · Check offered",
+  character_change: "Character change",
+} satisfies Record<PlayerDelivery["kind"], string>;
+
+export default function TablePage() {
+  const { view, playbackSync, connection, refresh } = usePlayer();
+  const turn = useCommand(refresh);
+  const playback = useCommand(refresh, playbackSync);
+  const journal = useCommand(refresh);
+  const [mode, setMode] = useState(0);
+  const [draft, setDraft] = useState("");
+  const [change, setChange] = useState("");
+  const [note, setNote] = useState("");
+  const [journalOpen, setJournalOpen] = useState(false);
+  const journalButton = useRef<HTMLButtonElement>(null);
+  const journalHeading = useRef<HTMLHeadingElement>(null);
+  const selected = modes[mode];
+  const isLive = connection === "live";
+  const holdingTurn = awaitingUpdate(turn.submission, view);
+  const changingPlayback = awaitingUpdate(playback.submission, view);
+  const canChoose = !!view && view.floor === "human" && !view.pending && isLive && !holdingTurn && !changingPlayback;
+  const canCompose = canChoose && !view?.activeCheck;
+  const savingNote = awaitingUpdate(journal.submission, view);
+  const canSaveNote = !!view && isLive && !savingNote;
+  const paused = view?.floor === "paused";
+  const narrationId = narrationFallbackId(view);
+  const acceptedPlayback = playback.submission?.status === "accepted" ? playback.submission : null;
+  const waitingForOtherUpdate = (
+    (turn.submission?.status === "accepted" && holdingTurn) ||
+    (journal.submission?.status === "accepted" && savingNote)
+  );
+
+  useLayoutEffect(() => {
+    if (journalOpen) journalHeading.current?.focus();
+  }, [journalOpen]);
+
+  useEffect(() => {
+    if (!acceptedPlayback && !waitingForOtherUpdate) return;
+    // An accepted no-op or an interrupted stream may leave no visible transition.
+    const timer = setTimeout(refresh, 2_000);
+    return () => clearTimeout(timer);
+  }, [acceptedPlayback, waitingForOtherUpdate, refresh]);
+
+  function closeJournal() {
+    setJournalOpen(false);
+    journalButton.current?.focus();
+  }
+
+  function choose(intent: PlayerIntent) {
+    if (view && canChoose) turn.start(view, intent);
+  }
+
+  function submitMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!view || !canCompose || !draft.trim()) return;
+    turn.start(view, { kind: selected.kind, text: draft.trim() },
+      () => setDraft((current) => current === draft ? "" : current));
+  }
+
+  function submitChange(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!view || !canCompose || !change.trim()) return;
+    turn.start(view, { kind: "request_character_change", text: change.trim() },
+      () => setChange((current) => current === change ? "" : current));
+  }
+
+  function saveNote(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!view || !canSaveNote || !note.trim()) return;
+    journal.start(view, { kind: "remember", text: note.trim() },
+      () => setNote((current) => current === note ? "" : current));
+  }
+
+  const floor = paused ? "Paused" : view?.floor === "human" && !view.pending ? "Your turn" : "Scene resolving";
+  const waitingForPause = playback.submission?.status === "accepted" && playback.submission.intent.kind === "pause" && !paused;
+
+  return (
+    <main className={styles.page}>
+      <header className={styles.header}>
+        <div className={styles.identity}>
+          <Image src="/logo.png" width={36} height={36} alt="" className={styles.mark} />
+          <div>
+            <p className={styles.eyebrow}>Adventure Engine of Corvran</p>
+            <h1>The Table</h1>
+          </div>
+        </div>
+        {view && (
+          <div className={styles.headerActions}>
+            <span className={styles.character}>Playing as <strong>{view.character.name}</strong></span>
+            <button
+              type="button"
+              className={styles.quietButton}
+              ref={journalButton}
+              aria-expanded={journalOpen}
+              onClick={() => journalOpen ? closeJournal() : setJournalOpen(true)}
+            >
+              Private journal
+            </button>
+          </div>
+        )}
+      </header>
+      <div className={styles.workspace}>
+        <div className={styles.play}>
+          <Transcript view={view} />
+          <section className={styles.controls} aria-label="Scene controls">
+            <div className={styles.rail}>
+              <div>
+                <p className={styles.eyebrow}>At the table</p>
+                <p role="status" className={styles.floor} data-floor={view?.floor}>
+                  {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
+                  {connection === "reconnecting" && <span> · Reconnecting</span>}
+                  {connection === "unavailable" && <span> · Not available</span>}
+                </p>
+              </div>
+              {view && (
+                <div className={styles.composeActions}>
+                  <button
+                    type="button"
+                    className={styles.quietButton}
+                    disabled={changingPlayback || (paused && !isLive)}
+                    onClick={() => playback.start(view, { kind: paused ? "resume" : "pause" })}
+                  >
+                    {paused ? "Resume" : "Pause"}
+                  </button>
+                  {narrationId && (
+                    <button
+                      key={narrationId}
+                      type="button"
+                      className={styles.quietButton}
+                      aria-describedby="narration-fallback-help"
+                      disabled={changingPlayback || !isLive}
+                      onClick={() => playback.start(view, { kind: "skip_narration", narrationId })}
+                    >
+                      Use GM response
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            {paused && view?.pauseReason && <p className={styles.hint}>{view.pauseReason}</p>}
+            {narrationId ? (
+              <p className={styles.hint} id="narration-fallback-help">Read the Game Master’s original response instead of narration.</p>
+            ) : paused && view?.pending && (
+              <p className={styles.hint}>A response is still pending. It can continue when you resume.</p>
+            )}
+            {!isLive && connection !== "loading" && (
+              <div className={styles.notice}>
+                <span>{view ? "Your place is kept while live updates reconnect." : "The scene could not be loaded."}</span>
+                <button type="button" className={styles.quietButton} onClick={refresh}>Reconnect now</button>
+              </div>
+            )}
+            <CommandFeedback submission={playback.submission} retry={playback.retry} />
+            {view && (
+              <>
+                {view.activeCheck && (
+                  <CheckControls
+                    key={view.activeCheck.id}
+                    check={view.activeCheck}
+                    offer={view.transcript.findLast(({ kind, check }) => kind === "check_offer" && check === view.activeCheck?.id)}
+                    disabled={!canChoose}
+                    choose={choose}
+                  />
+                )}
+                <form className={styles.composer} onSubmit={submitMessage}>
+                  <fieldset className={styles.modes}>
+                    <legend>How do you respond?</legend>
+                    <div>
+                      {modes.map(({ label, kind }, index) => (
+                        <label className={styles.mode} key={kind}>
+                          <input type="radio" name="mode" checked={mode === index} onChange={() => setMode(index)} />
+                          <span>{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                  <p id="message-hint" className={styles.hint}>{selected.hint}</p>
+                  <label htmlFor="turn-message">Message</label>
+                  <textarea
+                    id="turn-message"
+                    rows={3}
+                    maxLength={4_000}
+                    aria-describedby="message-hint"
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                  />
+                  <div className={styles.composeActions}>
+                    <button className={styles.primaryButton} type="submit" disabled={!canCompose || !draft.trim()}>Submit</button>
+                    <button className={styles.quietButton} type="button" disabled={!canCompose} onClick={() => choose({ kind: "wait" })}>
+                      Wait
+                    </button>
+                    <button className={styles.quietButton} type="button" disabled={!canCompose} onClick={() => choose({ kind: "continue" })}>
+                      Continue
+                    </button>
+                    <p className={styles.hint}>Wait yields your turn. Continue lets the scene play out a little further.</p>
+                  </div>
+                </form>
+                <CommandFeedback submission={turn.submission} retry={turn.retry} waiting={holdingTurn} />
+                <details className={styles.characterDetails}>
+                  <summary>Character</summary>
+                  {view.character.sheet && <StoryText>{view.character.sheet}</StoryText>}
+                  <form onSubmit={submitChange}>
+                    <label htmlFor="change-message">Request a character change</label>
+                    <p id="change-hint" className={styles.hint}>Describe the change and what led to it. Only this request goes to the Game Master.</p>
+                    <textarea
+                      id="change-message"
+                      aria-describedby="change-hint"
+                      rows={3}
+                      maxLength={4_000}
+                      value={change}
+                      onChange={(event) => setChange(event.target.value)}
+                    />
+                    <button className={styles.quietButton} type="submit" disabled={!canCompose || !change.trim()}>Request change</button>
+                  </form>
+                </details>
+                {view.rules && <PlayerRules rules={view.rules} />}
+              </>
+            )}
+          </section>
+        </div>
+        {journalOpen && view && (
+          <aside className={styles.journal} aria-labelledby="journal-heading">
+            <div className={styles.journalHeading}>
+              <h2 id="journal-heading" ref={journalHeading} tabIndex={-1}>Private journal</h2>
+              <button type="button" className={styles.quietButton} onClick={closeJournal}>Close journal</button>
+            </div>
+            <p className={styles.hint}>Only you can read these notes in play. They are not sent to the Game Master.</p>
+            <form onSubmit={saveNote}>
+              <label htmlFor="journal-note">New note</label>
+              <textarea
+                id="journal-note"
+                rows={4}
+                maxLength={4_000}
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+              />
+              <div className={styles.composeActions}>
+                <button className={styles.primaryButton} type="submit" disabled={!canSaveNote || !note.trim()}>Save note</button>
+                {note.trim() && <span className={styles.hint}>Unsaved note</span>}
+              </div>
+            </form>
+            <CommandFeedback submission={journal.submission} retry={journal.retry} waiting={savingNote} />
+            <h3>Saved notes</h3>
+            {view.memory.length ? (
+              <ul className={styles.notes}>
+                {view.memory.map((entry, index) => <li key={index}>{entry}</li>)}
+              </ul>
+            ) : <p className={styles.hint}>No notes yet.</p>}
+          </aside>
+        )}
+      </div>
+    </main>
+  );
+}
+
+function Transcript({ view }: { view: PlayerSnapshot | null }) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [away, setAway] = useState(false);
+  const transcript = view?.transcript;
+
+  const jumpToLatest = () => {
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  };
+
+  useLayoutEffect(() => {
+    if (following.current) jumpToLatest();
+  }, [transcript]);
+
+  return (
+    <section className={styles.transcript} aria-labelledby="transcript-heading">
+      <div className={styles.chapter}>
+        <h2 id="transcript-heading">Scene transcript</h2>
+        <button type="button" className={styles.quietButton} onClick={jumpToLatest} disabled={!away}>Jump to latest</button>
+      </div>
+      <div
+        className={styles.storyScroll}
+        ref={scroll}
+        tabIndex={0}
+        role="group"
+        aria-label="Scene entries"
+        onScroll={(event) => {
+          const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
+          const nearEnd = scrollHeight - clientHeight - scrollTop < 36;
+          following.current = nearEnd;
+          setAway(!nearEnd);
+        }}
+      >
+        {transcript?.length ? (
+          <ol className={styles.story}>
+            {transcript.map((entry) => (
+              <li key={entry.id}>
+                <p className={styles.entryLabel}>{deliveryLabels[entry.kind]}</p>
+                <StoryText>{entry.text}</StoryText>
+              </li>
+            ))}
+          </ol>
+        ) : <p className={styles.intro}>{view ? "The scene has yet to begin." : "Opening the scene…"}</p>}
+      </div>
+    </section>
+  );
+}
+
+function StoryText({ children }: { children: string }) {
+  return <div className={styles.prose}><ReactMarkdown disallowedElements={["img"]}>{children}</ReactMarkdown></div>;
+}
+
+function PlayerRules({ rules }: { rules: NonNullable<PlayerSnapshot["rules"]> }) {
+  return (
+    <details className={styles.characterDetails}>
+      <summary>Rules</summary>
+      <div className={styles.rules}>
+        <StoryText>{rules.introduction}</StoryText>
+        {rules.references.map(({ id, text }) => (
+          <section key={id}>
+            <h3>{id.replace(/[-_]/g, " ")}</h3>
+            <StoryText>{text}</StoryText>
+          </section>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function CheckControls({ check, offer, disabled, choose }: {
+  check: { id: string; difficulty?: number };
+  offer?: PlayerDelivery;
+  disabled: boolean;
+  choose: (intent: PlayerIntent) => void;
+}) {
+  const [negotiating, setNegotiating] = useState(false);
+  const [terms, setTerms] = useState("");
+  const propose = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!disabled && terms.trim()) choose({ kind: "check_response", id: check.id, choice: "negotiate", text: terms.trim() });
+  };
+
+  return (
+    <section className={styles.check} aria-label="Proposed check">
+      <h3>Proposed check</h3>
+      {offer && <StoryText>{offer.text}</StoryText>}
+      {check.difficulty !== undefined && <p>Difficulty: {check.difficulty}</p>}
+      <p className={styles.hint}>Review the stakes. There is no roll unless you accept.</p>
+      <div className={styles.composeActions}>
+        <button className={styles.primaryButton} type="button" disabled={disabled} onClick={() => choose({ kind: "check_response", id: check.id, choice: "accept" })}>
+          Accept check
+        </button>
+        <button className={styles.quietButton} type="button" disabled={disabled} onClick={() => choose({ kind: "check_response", id: check.id, choice: "decline" })}>
+          Decline
+        </button>
+        <button className={styles.quietButton} type="button" aria-expanded={negotiating} onClick={() => setNegotiating(!negotiating)}>
+          Negotiate
+        </button>
+      </div>
+      {negotiating && (
+        <form onSubmit={propose}>
+          <label htmlFor="check-terms">What would you change?</label>
+          <textarea id="check-terms" rows={2} maxLength={4_000} value={terms} onChange={(event) => setTerms(event.target.value)} />
+          <button className={styles.quietButton} type="submit" disabled={disabled || !terms.trim()}>Send proposal</button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function CommandFeedback({ submission, retry, waiting }: {
+  submission: Submission | null;
+  retry: () => void;
+  waiting?: boolean;
+}) {
+  let message = "";
+  if (submission?.status === "sending") message = "Sending request…";
+  if (submission?.status === "rejected") message = submission.message;
+  if (submission?.status === "uncertain") message = "The Table did not confirm receipt. Retry the same request to check without sending it twice.";
+  if (submission?.status === "accepted") {
+    switch (submission.intent.kind) {
+      case "pause":
+      case "resume":
+        break;
+      case "skip_narration":
+        message = "GM response requested. It will appear in the transcript.";
+        break;
+      case "remember":
+        message = waiting ? "Note accepted. Updating your journal…" : "Note saved.";
+        break;
+      default:
+        message = "Request accepted. Outcomes appear in the scene.";
+    }
+  }
+  return (
+    <div className={styles.feedback}>
+      <p role="status">{message}</p>
+      {submission?.status === "uncertain" && <button className={styles.quietButton} type="button" onClick={retry}>Retry request</button>}
+    </div>
+  );
+}

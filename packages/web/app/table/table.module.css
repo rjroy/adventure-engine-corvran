@@ -1,0 +1,443 @@
+.page {
+  min-height: 100dvh;
+  background: linear-gradient(155deg, var(--bg-elevated), var(--bg-base) 34rem);
+}
+
+.header {
+  min-height: 5.5rem;
+  padding: 0.875rem max(1.25rem, env(safe-area-inset-right)) 0.875rem max(1.25rem, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--accent-border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem 2rem;
+}
+
+.identity,
+.headerActions,
+.journalHeading,
+.chapter,
+.rail,
+.composeActions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.identity,
+.headerActions {
+  min-width: 0;
+}
+
+.headerActions {
+  flex-wrap: wrap;
+}
+
+.mark {
+  flex: none;
+  margin-right: 0.125rem;
+}
+
+.eyebrow,
+.entryLabel {
+  color: var(--accent-hover);
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.header h1,
+.chapter h2,
+.journal h2,
+.check h3 {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  line-height: 1.2;
+}
+
+.header h1 {
+  font-size: clamp(1.75rem, 4vw, 2.35rem);
+}
+
+.character {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.character strong {
+  color: var(--text-primary);
+}
+
+.workspace {
+  display: flex;
+  align-items: start;
+  gap: clamp(1.25rem, 4vw, 3.5rem);
+  max-width: 77rem;
+  padding: clamp(1rem, 3vw, 2.5rem) 1.25rem max(2rem, env(safe-area-inset-bottom));
+  margin-inline: auto;
+}
+
+.play {
+  flex: 1 1 45rem;
+  min-width: 0;
+  max-width: 45rem;
+  margin-inline: auto;
+}
+
+.chapter,
+.rail,
+.journalHeading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.chapter {
+  margin-bottom: 0.625rem;
+}
+
+.chapter h2,
+.journal h2 {
+  font-size: clamp(1.375rem, 3vw, 1.75rem);
+}
+
+.storyScroll {
+  min-height: 8rem;
+  max-height: clamp(14rem, 47dvh, 38rem);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 0.75rem 0.625rem 1.25rem 0;
+}
+
+.story {
+  list-style: none;
+  display: grid;
+  gap: 1.375rem;
+}
+
+.entryLabel {
+  color: var(--gm-accent);
+  margin-bottom: 0.4rem;
+}
+
+.story .prose {
+  border-inline-start: 2px solid var(--gm-border);
+  padding-inline-start: 0.875rem;
+}
+
+.prose,
+.intro,
+.notes {
+  font-family: var(--font-serif);
+  font-size: 1.0625rem;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.prose > * + * {
+  margin-top: 0.75rem;
+}
+
+.prose ul,
+.prose ol {
+  padding-inline-start: 1.5rem;
+}
+
+.prose a {
+  color: var(--gm-accent);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.prose pre {
+  overflow: auto;
+}
+
+.intro {
+  color: var(--text-secondary);
+}
+
+.controls,
+.journal {
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  padding: clamp(0.75rem, 2.4vw, 1.5rem);
+}
+
+.rail {
+  border-bottom: 1px solid var(--accent-border);
+  padding-bottom: 0.75rem;
+}
+
+.floor {
+  margin-top: 0.125rem;
+  font-size: 1.0625rem;
+  font-weight: 650;
+}
+
+.floor[data-floor="human"] {
+  color: var(--accent-hover);
+}
+
+.floor[data-floor="table"] {
+  color: var(--gm-accent);
+}
+
+.floor span {
+  font-weight: 400;
+  color: var(--text-primary);
+}
+
+.composer,
+.check,
+.characterDetails,
+.journal form {
+  margin-top: 0.875rem;
+}
+
+.composer,
+.check form,
+.characterDetails form,
+.journal form {
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+}
+
+.modes {
+  min-inline-size: 0;
+  border: 0;
+}
+
+.modes legend,
+.composer > label,
+.journal form > label,
+.check form > label,
+.characterDetails form > label {
+  font-size: 0.875rem;
+  font-weight: 650;
+}
+
+.modes > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-top: 0.375rem;
+}
+
+.mode {
+  position: relative;
+  display: flex;
+  cursor: pointer;
+}
+
+.mode input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.mode span,
+.quietButton,
+.primaryButton {
+  min-height: 2.75rem;
+  padding: 0.5rem 0.875rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  border: 1px solid var(--accent-border);
+  border-radius: 0.25rem;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.3;
+}
+
+.mode input:checked + span {
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px var(--accent);
+  background: var(--accent-dim);
+  color: var(--accent-hover);
+  font-weight: 650;
+}
+
+.quietButton,
+.primaryButton {
+  cursor: pointer;
+}
+
+.primaryButton {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-base);
+  font-weight: 700;
+}
+
+.quietButton:hover:not(:disabled),
+.mode:hover span {
+  border-color: var(--accent);
+}
+
+.primaryButton:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.quietButton:disabled,
+.primaryButton:disabled {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-color: transparent;
+  cursor: not-allowed;
+}
+
+.page textarea {
+  width: 100%;
+  min-height: 4rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--text-secondary);
+  border-radius: 0.25rem;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font: 1rem/1.55 var(--font-serif);
+  resize: vertical;
+}
+
+.page :is(button, textarea, summary, a, [tabindex]):focus-visible,
+.mode input:focus-visible + span {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 3px;
+}
+
+.hint {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
+.rail + .hint,
+.check > * + * {
+  margin-top: 0.5rem;
+}
+
+.composeActions,
+.notice {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+}
+
+.feedback,
+.notice {
+  color: var(--text-primary);
+  font-size: 0.875rem;
+}
+
+.feedback p:not(:empty),
+.notice {
+  margin-top: 0.625rem;
+  border-inline-start: 2px solid var(--accent);
+  padding: 0.35rem 0.65rem;
+  background: var(--accent-dim);
+}
+
+.feedback button {
+  margin-top: 0.5rem;
+}
+
+.check {
+  padding: 0.875rem;
+  border: 1px solid var(--tool-accent-border);
+  background: var(--tool-accent-dim);
+}
+
+.check h3 {
+  font-size: 1.25rem;
+}
+
+.characterDetails {
+  border-top: 1px solid var(--accent-border);
+}
+
+.characterDetails summary {
+  padding-block: 0.625rem;
+  min-height: 2.75rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.rules > section {
+  border-top: 1px solid var(--accent-border);
+  margin-top: 1rem;
+  padding-top: 0.875rem;
+}
+
+.rules h3 {
+  margin-bottom: 0.5rem;
+  font: 1.25rem/1.3 var(--font-serif);
+  text-transform: capitalize;
+}
+
+.journal {
+  flex: 0 1 23rem;
+  min-width: 0;
+  border-top: 2px solid var(--accent);
+}
+
+.journal h3 {
+  font: 1.125rem/1.3 var(--font-serif);
+  margin-top: 1.375rem;
+}
+
+.journalHeading {
+  margin-bottom: 0.5rem;
+}
+
+.notes {
+  list-style: none;
+  font-size: 1rem;
+}
+
+.notes li {
+  padding-block: 0.625rem;
+  border-bottom: 1px solid var(--accent-border);
+  white-space: pre-wrap;
+}
+
+@media (max-width: 54rem) {
+  .workspace {
+    display: block;
+  }
+
+  .journal {
+    max-width: 45rem;
+    margin: 1.25rem auto 0;
+  }
+}
+
+@media (max-width: 30rem) {
+  .header {
+    padding-inline: max(0.875rem, env(safe-area-inset-left)) max(0.875rem, env(safe-area-inset-right));
+  }
+
+  .workspace {
+    padding-inline: 0.875rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page *,
+  .page *::before,
+  .page *::after {
+    animation-duration: 0s;
+    transition-duration: 0s;
+  }
+}

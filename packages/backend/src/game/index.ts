@@ -1,0 +1,217 @@
+import { PlayerCommandSchema, type PlayerCommand } from "@corvran/shared";
+import { z } from "zod";
+import type { OpenCodeProvider } from "../agents/opencode";
+import type { Store } from "../storage";
+import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
+import { openCast } from "./cast";
+import { loadGame, publish, type Continuity, type GameRecord } from "./checkpoint";
+import { humanView, playerFeed } from "./player";
+
+export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll"> & {
+  adventureID: string;
+  store: Store;
+  provider: OpenCodeProvider;
+};
+
+export interface GameTable extends Pick<Table, "inspect" | "humanView" | "systemView" | "step"> {
+  submit(input: unknown): Promise<Receipt>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+}
+
+const conflict = { ok: false, reason: "Command conflicts with the current game" } as const;
+
+/** The caller owns the exclusive store. Manual stepping and the player-driven
+ * pump share the same durable boundaries, never two independent schedulers. */
+export async function openGame(options: OpenGameOptions) {
+  const { adventureID, store, provider } = options;
+  if (!adventureID.trim()) throw new Error("Missing adventure identity");
+  const shutdown = new AbortController();
+  let committed: GameRecord;
+  let staged: Continuity | undefined;
+  let activation: Parameters<NonNullable<OpenTableOptions["onActivation"]>>[0] | undefined;
+  let active: Promise<string | null> | undefined;
+  let writes = Promise.resolve();
+  let failed = false;
+  function serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result = writes.then(() => {
+      if (failed) throw new Error("The game must be reopened");
+      return operation();
+    });
+    // A commit may already be durable when a write fails. Never accept a
+    // second transition until the store has been reopened and reconciled.
+    writes = result.then(() => {}, () => {
+      failed = true;
+      shutdown.abort();
+    });
+    return result;
+  }
+  const cast = openCast(provider, adventureID, () => committed, (note) => { staged = note; });
+  const runtime = {
+    runAgent(turn: Activation): Promise<void> {
+      return cast.runAgent(turn, live);
+    },
+    packageDirectories: options.packageDirectories,
+    random: options.random,
+    activationBudget: options.activationBudget,
+    toolCallBudget: options.toolCallBudget,
+    elapsedBudgetMs: options.elapsedBudgetMs,
+    tokenBudget: options.tokenBudget,
+    onActivation(event: NonNullable<typeof activation>) {
+      activation = event;
+      if (event.outcome !== "committed") staged = undefined;
+    },
+    async durableRoll(requestId: string, checkId: string, produce: () => number[]) {
+      const result = await serialize(async () => {
+        const request = committed.state.pending[0];
+        if (request?.id !== requestId || request.intent.kind !== "check_response"
+          || request.intent.id !== checkId || request.intent.choice !== "accept") {
+          throw new Error("Roll does not belong to a committed acceptance");
+        }
+        // Table probes for an existing draw before refusing. A throwing
+        // producer means no storage mutation took place. Return that exact
+        // exception to Table without poisoning the serialized writer.
+        let skipped: { error: unknown } | undefined;
+        try {
+          const saved = await store.once(requestId, checkId, () => {
+            try {
+              return produce();
+            } catch (error) {
+              skipped = { error };
+              throw error;
+            }
+          });
+          return z.array(z.number().finite()).parse(saved);
+        } catch (error) {
+          if (skipped && skipped.error === error) return skipped;
+          throw error;
+        }
+      });
+      if (!Array.isArray(result)) throw result.error;
+      return result;
+    },
+  };
+  const human = options.participants.find((p) => p.controller === "human");
+  if (!human) throw new Error("Missing configured human");
+  const humanId = human.id;
+  const saved = await loadGame(store, adventureID, options.system, humanId);
+  const live = saved ? await restoreTable(saved.state, runtime) : await openTable({
+    ...runtime, participants: options.participants, system: options.system, world: options.world,
+  });
+  committed = saved ?? await publish(store, {
+    adventureID, version: 1, state: live.inspect(), controls: [], cursor: 0, continuity: [],
+  });
+
+  const { introduction, references } = live.systemView(humanId);
+  const feed = playerFeed(store, () => committed, { introduction, references }, async (input) => {
+    const receipt = await submit(input);
+    if (receipt.ok) start();
+    return receipt;
+  }, shutdown.signal);
+  async function save(next: GameRecord) {
+    const cursor = committed.cursor;
+    committed = await publish(store, next, committed);
+    if (cursor !== committed.cursor) feed.notify();
+  }
+
+  async function control(input: PlayerCommand, kind: "pause" | "resume"): Promise<Receipt> {
+    if (input.expectedRevision !== committed.state.sceneRevision) return conflict;
+    let state = committed.state;
+    if (kind === "pause") {
+      live.pause();
+      // During a generation, only checkpoint the pause over the last durable
+      // state. The activation's draft cannot be published by a racing pause.
+      if (state.floor !== "paused") {
+        state = { ...state, pausedFrom: state.floor, floor: "paused", pauseReason: "Paused by the human" };
+      }
+    } else {
+      if (active || state.floor !== "paused") return conflict;
+      live.resume();
+      state = live.inspect();
+    }
+    await save({ ...committed, state, controls: [...committed.controls, { key: input.key, kind }] });
+    return { ok: true };
+  }
+
+  async function submit(raw: unknown): Promise<Receipt> {
+    const parsed = PlayerCommandSchema.safeParse(raw);
+    if (!parsed.success || shutdown.signal.aborted) return conflict;
+    const input = parsed.data;
+    return serialize(async () => {
+      const { key, intent } = input;
+      const priorControl = committed.controls.find((item) => item.key === key);
+      if (priorControl) return priorControl.kind === intent.kind ? { ok: true } : conflict;
+      const prior = committed.state.receipts.find((item) => item.key === key);
+      if (prior) return JSON.stringify(prior.intent) === JSON.stringify(intent) ? structuredClone(prior.receipt) : conflict;
+      if (intent.kind === "pause" || intent.kind === "resume") return control(input, intent.kind);
+      if (active) return conflict;
+      if (intent.kind !== "remember" && intent.kind !== "recall"
+        && intent.kind !== "continue" && intent.kind !== "skip_narration"
+        && !cast.canReceive(live, humanId, intent)) return conflict;
+      const result = live.submit(input);
+      if (result.ok) await save({ ...committed, state: live.inspect() });
+      return result;
+    });
+  }
+
+  async function activate() {
+    // Serialize transitions, not generation. Leave the writer available to
+    // persist a pause or a roll while the SDK is working.
+    const run = await serialize(() => {
+      staged = undefined;
+      activation = undefined;
+      return Promise.resolve({ result: live.step() });
+    });
+    const actor = await run.result;
+    return serialize(async () => {
+      const state = live.inspect();
+      const note = staged;
+      const continuity = note
+        ? [...committed.continuity.filter((other) => other.owner !== note.owner), note]
+        : committed.continuity;
+      await save({ ...committed, state, continuity });
+      if (activation) {
+        try {
+          options.onActivation?.(activation);
+        } catch {
+          console.error("[game] Activation observer failed");
+        }
+      }
+      return actor;
+    });
+  }
+  function step() {
+    if (active || shutdown.signal.aborted || committed.state.floor !== "table") return Promise.resolve(null);
+    active = activate().finally(() => { active = undefined; });
+    return active;
+  }
+  function start() {
+    if (active || shutdown.signal.aborted || committed.state.floor !== "table") return;
+    void step().then(start, () => {
+      console.error("[game] Table activation failed; reopen the game before continuing");
+      shutdown.abort();
+    });
+  }
+  async function close() {
+    shutdown.abort();
+    try {
+      await active;
+    } finally {
+      await writes;
+      await cast.close();
+    }
+  }
+  const table: GameTable = {
+    submit, step,
+    inspect: () => structuredClone(committed.state),
+    humanView: () => structuredClone(humanView(committed.state)),
+    systemView: (id) => live.systemView(id),
+    async pause() {
+      await submit({ key: crypto.randomUUID(), expectedRevision: committed.state.sceneRevision, intent: { kind: "pause" } });
+    },
+    async resume() {
+      await submit({ key: crypto.randomUUID(), expectedRevision: committed.state.sceneRevision, intent: { kind: "resume" } });
+    },
+  };
+  return { table, player: feed.player, start, close };
+}

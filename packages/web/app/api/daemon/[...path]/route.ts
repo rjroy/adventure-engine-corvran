@@ -117,6 +117,13 @@ function requestStreaming(
  * SSE responses are streamed through without buffering.
  */
 async function proxyToDaemon(request: NextRequest, path: string[]): Promise<Response> {
+  if (process.env.TABLE_SOCKET_PATH) {
+    return Response.json({ error: "Not found." }, {
+      status: 404,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+
   const daemonPath = `/${path.join("/")}${request.nextUrl.search}`;
 
   console.log(`[proxy] ${request.method} ${daemonPath} -> unix:${SOCKET_PATH}`);

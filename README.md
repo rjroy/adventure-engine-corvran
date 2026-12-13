@@ -33,16 +33,30 @@ git submodule update --init --recursive
 
 ### Development
 
+From the repository root, start the legacy daemon in one terminal. Set the
+Anthropic key only in that terminal; keep secrets out of Next `.env` files.
+
 ```bash
-bun run dev        # starts daemon + Next.js dev server
+bun run daemon
+```
+
+In a second terminal, start Next.js on loopback with a clean environment:
+
+```bash
+(cd packages/web && env -i HOME="$HOME" PATH="$PATH" bun run dev --hostname 127.0.0.1 --port 3000)
 ```
 
 ### Production
 
+Build from the repository root, start the legacy daemon as above, then serve
+the built app from a separate terminal:
+
 ```bash
-bun run build      # typecheck + build web
-bun run start      # starts daemon + built web app
+env -i HOME="$HOME" PATH="$PATH" bun run build
+(cd packages/web && env -i HOME="$HOME" PATH="$PATH" bun run start --hostname 127.0.0.1 --port 3000)
 ```
+
+The [dedicated Table playtest](packages/backend/src/launcher/README.md) is opt-in on Linux. The instructions above still use the legacy daemon.
 
 ## Architecture
 
