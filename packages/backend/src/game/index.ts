@@ -117,10 +117,10 @@ export async function openGame(options: OpenGameOptions) {
     if (input.expectedRevision !== committed.state.sceneRevision) return conflict;
     let state = committed.state;
     if (kind === "pause") {
-      live.pause();
       // During a generation, only checkpoint the pause over the last durable
       // state. The activation's draft cannot be published by a racing pause.
       if (state.floor !== "paused") {
+        live.pause();
         state = { ...state, pausedFrom: state.floor, floor: "paused", pauseReason: "Paused by the human" };
       }
     } else {

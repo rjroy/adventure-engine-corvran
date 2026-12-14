@@ -14,6 +14,7 @@ type Connection = "loading" | "live" | "reconnecting" | "unavailable";
 type PlaybackCheckpoints = {
   paused: number;
   playing: number;
+  human: number;
   fallbackChanged: number;
   snapshotRequest: number;
 };
@@ -22,7 +23,7 @@ type PlaybackSync = {
   lastStartedSnapshot: () => number;
 };
 const initialCheckpoints: PlaybackCheckpoints = {
-  paused: -1, playing: -1, fallbackChanged: -1, snapshotRequest: 0,
+  paused: -1, playing: -1, human: -1, fallbackChanged: -1, snapshotRequest: 0,
 };
 
 export function narrationFallbackId(view: PlayerSnapshot | null): string | undefined {
@@ -74,6 +75,7 @@ export function usePlayer() {
           checkpoints: {
             ...checkpoints,
             [playback]: next.cursor,
+            human: next.floor === "human" && !next.pending ? next.cursor : checkpoints.human,
             fallbackChanged: fallbackChanged ? next.cursor : checkpoints.fallbackChanged,
             snapshotRequest: snapshotRequest ?? checkpoints.snapshotRequest,
           },
@@ -169,7 +171,7 @@ export function usePlayer() {
 }
 
 export type Submission =
-  | { status: "sending" }
+  | { status: "sending"; intent: PlayerIntent }
   | {
     status: "accepted"; intent: PlayerIntent; basedOn: PlayerSnapshot;
     snapshotAtAcceptance: number; requestId?: string;
@@ -207,7 +209,7 @@ export function useCommand(refresh: () => void, playbackSync?: PlaybackSync) {
     if (inFlight.current) return;
     const controller = new AbortController();
     inFlight.current = controller;
-    setSubmission({ status: "sending" });
+    setSubmission({ status: "sending", intent: attempt.command.intent });
     try {
       const response = await fetch("/api/player/commands", {
         method: "POST",

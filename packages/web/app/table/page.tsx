@@ -31,6 +31,9 @@ export default function TablePage() {
   const [change, setChange] = useState("");
   const [note, setNote] = useState("");
   const [journalOpen, setJournalOpen] = useState(false);
+  const [resumedFrom, setResumedFrom] = useState<number | null>(null);
+  const playbackPanel = useRef<HTMLElement>(null);
+  const revealedPause = useRef<Submission | null>(null);
   const journalButton = useRef<HTMLButtonElement>(null);
   const journalHeading = useRef<HTMLHeadingElement>(null);
   const selected = modes[mode];
@@ -43,7 +46,14 @@ export default function TablePage() {
   const canSaveNote = !!view && isLive && !savingNote;
   const paused = view?.floor === "paused";
   const narrationId = narrationFallbackId(view);
+  const acceptedTurn = turn.submission?.status === "accepted" ? turn.submission : null;
   const acceptedPlayback = playback.submission?.status === "accepted" ? playback.submission : null;
+  // The delivery can arrive before the receipt or with the pause. Use its
+  // request link if the receipt has one, otherwise look for newly visible entries.
+  const deliveredTurn = view && acceptedTurn && view.transcript.slice(acceptedTurn.basedOn.transcript.length)
+    .some(({ request }) => !acceptedTurn.requestId || request === acceptedTurn.requestId) ? acceptedTurn : null;
+  const interruptedTurn = paused && acceptedTurn && view.cursor > acceptedTurn.basedOn.cursor
+    && playbackSync.observed.human <= acceptedTurn.basedOn.cursor ? acceptedTurn : null;
   const waitingForOtherUpdate = (
     (turn.submission?.status === "accepted" && holdingTurn) ||
     (journal.submission?.status === "accepted" && savingNote)
@@ -52,6 +62,14 @@ export default function TablePage() {
   useLayoutEffect(() => {
     if (journalOpen) journalHeading.current?.focus();
   }, [journalOpen]);
+
+  useLayoutEffect(() => {
+    if (!interruptedTurn || revealedPause.current === interruptedTurn) return;
+    revealedPause.current = interruptedTurn;
+    // A matching delivery still gets the transcript's normal reveal. Without
+    // one, bring the pause and Resume to the player without moving history.
+    if (!deliveredTurn) playbackPanel.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [deliveredTurn, interruptedTurn]);
 
   useEffect(() => {
     if (!acceptedPlayback && !waitingForOtherUpdate) return;
@@ -63,6 +81,12 @@ export default function TablePage() {
   function closeJournal() {
     setJournalOpen(false);
     journalButton.current?.focus();
+  }
+
+  function controlPlayback(intent: PlayerIntent) {
+    if (!view) return;
+    setResumedFrom(null);
+    playback.start(view, intent, intent.kind === "resume" ? () => setResumedFrom(view.cursor) : undefined);
   }
 
   function choose(intent: PlayerIntent) {
@@ -90,8 +114,18 @@ export default function TablePage() {
       () => setNote((current) => current === note ? "" : current));
   }
 
-  const floor = paused ? "Paused" : view?.floor === "human" && !view.pending ? "Your turn" : "Scene resolving";
+  // An accepted Resume and a later pause can arrive in the same render. Keep
+  // the outcome visible until the floor returns to the player or they act on playback.
+  const retryAccepted = resumedFrom !== null && playbackSync.observed.human <= resumedFrom;
+  const sendingPlayback = playback.submission?.status === "sending" ? playback.submission : null;
+  const resuming = sendingPlayback?.intent.kind === "resume" || acceptedPlayback?.intent.kind === "resume"
+    || (retryAccepted && view?.floor === "table");
+  const floor = resuming ? "Resuming play…"
+    : paused ? (retryAccepted ? "Still paused" : "Play paused")
+    : view?.floor === "human" && !view.pending ? "Your turn" : "Scene resolving";
   const waitingForPause = playback.submission?.status === "accepted" && playback.submission.intent.kind === "pause" && !paused;
+  const pauseReason = paused && !resuming ? view.pauseReason ?? "Select Resume to continue." : undefined;
+  const playbackButtonDisabled = changingPlayback || (paused && !isLive);
 
   return (
     <main className={styles.page}>
@@ -120,24 +154,23 @@ export default function TablePage() {
       </header>
       <div className={styles.workspace}>
         <div className={styles.play}>
-          <Transcript view={view} submission={turn.submission} />
-          <section className={styles.controls} aria-label="Scene controls">
+          <section ref={playbackPanel} className={styles.playback} aria-label="Playback" data-attention={paused || resuming}>
             <div className={styles.rail}>
-              <div>
-                <p className={styles.eyebrow}>At the table</p>
-                <p role="status" className={styles.floor} data-floor={view?.floor}>
-                  {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
-                  {connection === "reconnecting" && <span> · Reconnecting</span>}
-                  {connection === "unavailable" && <span> · Not available</span>}
-                </p>
-              </div>
+              <p role="status" className={styles.floor} data-floor={view?.floor}>
+                {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
+                {connection === "reconnecting" && <span> · Reconnecting</span>}
+                {connection === "unavailable" && <span> · Not available</span>}
+              </p>
               {view && (
                 <div className={styles.composeActions}>
                   <button
                     type="button"
-                    className={styles.quietButton}
-                    disabled={changingPlayback || (paused && !isLive)}
-                    onClick={() => playback.start(view, { kind: paused ? "resume" : "pause" })}
+                    className={paused ? styles.primaryButton : styles.quietButton}
+                    aria-describedby={pauseReason ? "playback-pause-reason" : undefined}
+                    aria-disabled={playbackButtonDisabled}
+                    onClick={() => {
+                      if (!playbackButtonDisabled) controlPlayback({ kind: paused ? "resume" : "pause" });
+                    }}
                   >
                     {paused ? "Resume" : "Pause"}
                   </button>
@@ -148,7 +181,7 @@ export default function TablePage() {
                       className={styles.quietButton}
                       aria-describedby="narration-fallback-help"
                       disabled={changingPlayback || !isLive}
-                      onClick={() => playback.start(view, { kind: "skip_narration", narrationId })}
+                      onClick={() => controlPlayback({ kind: "skip_narration", narrationId })}
                     >
                       Use GM response
                     </button>
@@ -156,11 +189,9 @@ export default function TablePage() {
                 </div>
               )}
             </div>
-            {paused && view?.pauseReason && <p className={styles.hint}>{view.pauseReason}</p>}
-            {narrationId ? (
+            {pauseReason && <p className={styles.pauseReason} id="playback-pause-reason">{pauseReason}</p>}
+            {narrationId && (
               <p className={styles.hint} id="narration-fallback-help">Read the Game Master’s original response instead of narration.</p>
-            ) : paused && view?.pending && (
-              <p className={styles.hint}>A response is still pending. It can continue when you resume.</p>
             )}
             {!isLive && connection !== "loading" && (
               <div className={styles.notice}>
@@ -168,7 +199,10 @@ export default function TablePage() {
                 <button type="button" className={styles.quietButton} onClick={refresh}>Reconnect now</button>
               </div>
             )}
-            <CommandFeedback submission={playback.submission} retry={playback.retry} />
+            <CommandFeedback submission={resuming ? null : playback.submission} retry={playback.retry} />
+          </section>
+          <Transcript view={view} deliveredTurn={deliveredTurn} />
+          <section className={styles.controls} aria-label="Scene controls">
             {view && (
               <>
                 {view.activeCheck && (
@@ -213,7 +247,7 @@ export default function TablePage() {
                     <p className={styles.hint}>Wait yields your turn. Continue lets the scene play out a little further.</p>
                   </div>
                 </form>
-                <CommandFeedback submission={turn.submission} retry={turn.retry} waiting={holdingTurn} />
+                <CommandFeedback submission={paused && acceptedTurn ? null : turn.submission} retry={turn.retry} waiting={holdingTurn} />
                 <details className={styles.characterDetails}>
                   <summary>Character</summary>
                   {view.character.sheet && <StoryText>{view.character.sheet}</StoryText>}
@@ -271,7 +305,7 @@ export default function TablePage() {
   );
 }
 
-function Transcript({ view, submission }: { view: PlayerSnapshot | null; submission: Submission | null }) {
+function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deliveredTurn: Submission | null }) {
   const scroll = useRef<HTMLDivElement>(null);
   const latest = useRef<HTMLLIElement>(null);
   const following = useRef(true);
@@ -289,12 +323,8 @@ function Transcript({ view, submission }: { view: PlayerSnapshot | null; submiss
     if (!transcript) return;
     const openingPaused = !opened.current && paused;
     opened.current = true;
-    // The delivery may arrive before the receipt or be rendered with the pause.
-    // Match the receipt when it identifies a request; otherwise use the new entries.
-    const ownResult = submission?.status === "accepted" && submission !== revealed.current &&
-      transcript.slice(submission.basedOn.transcript.length)
-        .some(({ request }) => !submission.requestId || request === submission.requestId);
-    if (ownResult) revealed.current = submission;
+    const ownResult = deliveredTurn && deliveredTurn !== revealed.current;
+    if (ownResult) revealed.current = deliveredTurn;
     if (ownResult || openingPaused) {
       following.current = true;
       jumpToLatest();
@@ -303,7 +333,7 @@ function Transcript({ view, submission }: { view: PlayerSnapshot | null; submiss
     } else if (following.current) {
       jumpToLatest();
     }
-  }, [transcript, paused, submission]);
+  }, [transcript, paused, deliveredTurn]);
 
   return (
     <section className={styles.transcript} aria-labelledby="transcript-heading">

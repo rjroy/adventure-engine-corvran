@@ -12,6 +12,8 @@ export const scene = {
   restartPause: "The Table restarted with an answer still pending.",
   resumedAfterRestart: "Miriam keeps watch while the scene resumes.",
   budgetPause: "The Table reached its turn budget. Resume to continue.",
+  genericPause: "The Table could not finish the turn. Resume to retry.",
+  transientPause: "The Table is temporarily unavailable. Wait a moment, then select Resume to retry.",
   offlinePause: "The Table paused again while live updates were disconnected.",
   narrationPause: "The narrator could not finish. The GM response is ready.",
   journal: "KAEL_JOURNAL_CANARY: Miriam asked me to wait.",
@@ -58,12 +60,14 @@ const gmReference = ruleReferences.find(({ audience }) => audience === "gm");
 export const forbidden = ["hidden-caldris", ...journals.get("hidden-caldris"), gmReference.id, gmReference.text];
 
 /** Test-owned player service. No shared daemon, model, or saved adventure. */
-export async function startPlayerFixture(socketPath, origin, { restored, pauseAfterAct } = {}) {
+export async function startPlayerFixture(socketPath, origin, {
+  restored, pauseAfterAct, pausedSave, longHistory = pauseAfterAct || pausedSave,
+} = {}) {
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerEvent} PlayerEvent */
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerCommand} PlayerCommand */
   /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerSnapshot} PlayerSnapshot */
   /** @type {PlayerSnapshot["transcript"]} */
-  const history = pauseAfterAct
+  const history = longHistory
     ? longScene.history.map((text, index) => ({ id: `history-${index + 1}`, kind: "observation", text }))
     : [{ id: "intro", kind: "observation", text: scene.intro }];
   /** @type {PlayerSnapshot} */
@@ -159,6 +163,11 @@ export async function startPlayerFixture(socketPath, origin, { restored, pauseAf
       recall: () => updateState({}),
       pause: () => updateState({ floor: "paused", pauseReason: "Paused by the player." }),
       resume: () => {
+        if (pausedSave) {
+          // Leave the in-progress state observable until the test releases the outcome.
+          updateState({ floor: "table", pending: true, pauseReason: undefined });
+          return;
+        }
         const recovering = snapshot.pauseReason === scene.restartPause;
         const shouldRepause = repauseOnResume;
         if (shouldRepause) {
@@ -223,6 +232,10 @@ export async function startPlayerFixture(socketPath, origin, { restored, pauseAf
       else error(response, 500, "internal_error", "Player fixture request failed.");
     }
   });
+
+  if (pausedSave && !restored) {
+    updateState({ floor: "paused", pending: true, pauseReason: scene.genericPause });
+  }
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

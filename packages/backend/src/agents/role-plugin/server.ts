@@ -1,14 +1,25 @@
 import { Plugin } from "@opencode/plugin";
+import type { SessionRetry } from "@opencode/plugin/promise/session";
 import { roleTools, validInput, type RolePrompt, type RoleResult, type RoleTool } from "../role-protocol";
 import { pluginID, roleRpc } from "../role-rpc";
 
 const names = Object.keys(roleTools) as RoleTool[];
+const turnTimeoutMs = 30_000;
+const retryDelayMs = 250;
+// Longer provider deferrals belong to a paused turn, not a held activation.
+const maxRetryDelayMs = 5_000;
 
 class Turn {
   readonly controller = new AbortController();
   readonly finished = Promise.withResolvers<void>();
   readonly signal: AbortSignal;
   readonly model: { providerID: string; id: string };
+  private readonly deadline = performance.now() + turnTimeoutMs;
+  private retried = false;
+  private transport?: "http" | "ws";
+  private httpStatus?: number;
+  private wsResponse?: 503 | "other";
+  providerUnavailable = false;
   sessionID?: string;
   shaped = false;
   requested = false;
@@ -20,7 +31,7 @@ class Turn {
   proposal?: RoleResult["proposal"];
 
   constructor(readonly prompt: RolePrompt, caller: AbortSignal) {
-    this.signal = AbortSignal.any([caller, this.controller.signal, AbortSignal.timeout(30_000)]);
+    this.signal = AbortSignal.any([caller, this.controller.signal, AbortSignal.timeout(turnTimeoutMs)]);
     const slash = prompt.model.indexOf("/");
     this.model = { providerID: prompt.model.slice(0, slash), id: prompt.model.slice(slash + 1) };
   }
@@ -30,11 +41,55 @@ class Turn {
     if (this.estimate > this.prompt.contextTokens) throw new Error("Table context budget exceeded");
   }
 
-  send(bytes: number) {
+  send(transport: "http" | "ws", bytes: number) {
     this.signal.throwIfAborted();
     if (!this.shaped || this.requested) throw new Error("Unexpected Table provider request");
     this.reserve(bytes);
+    this.transport = transport;
     this.requested = true;
+  }
+
+  receiveHttp(status: number) {
+    if (this.transport !== "http" || !this.requested) throw new Error("Unexpected Table provider response");
+    this.httpStatus = status;
+  }
+
+  receiveWebSocket(frame: string) {
+    this.receive(Buffer.byteLength(frame));
+    if (this.transport !== "ws") throw new Error("Unexpected Table provider frame");
+    // 2.5.1 classifies these frames as provider.internal but does not carry
+    // their numeric status into SessionError. Only a first, terminal error
+    // frame can prove a rejection before any streamed response.
+    this.wsResponse = !this.wsResponse && unavailableFrame(frame) ? 503 : "other";
+  }
+
+  retry({ error, model }: SessionRetry): SessionRetry["decision"] {
+    const stop = { retry: false } as const;
+    if (!this.requested || this.attempted || this.proposal
+      || model.providerID !== this.model.providerID || model.id !== this.model.id
+      || error.type !== "provider.internal") return stop;
+    const unavailable = this.transport === "http"
+      ? error.status === 503 && this.httpStatus === 503
+      : this.wsResponse === 503 && (error.status === undefined || error.status === 503);
+    if (!unavailable) return stop;
+
+    const delay = error.retryAfterMs ?? retryDelayMs;
+    if (this.retried || !Number.isSafeInteger(delay) || delay < 0
+      || delay > maxRetryDelayMs || performance.now() + delay >= this.deadline) {
+      this.providerUnavailable = true;
+      return stop;
+    }
+    this.retried = true;
+    // The runner rebuilds and reshapes the same root's request on retry.
+    // Reopen that gate once, without resetting usage or tool-dispatch guards.
+    this.releaseBody?.();
+    this.releaseBody = undefined;
+    this.shaped = false;
+    this.requested = false;
+    this.transport = undefined;
+    this.httpStatus = undefined;
+    this.wsResponse = undefined;
+    return { retry: true, delay };
   }
 
   receive(bytes: number) {
@@ -48,6 +103,20 @@ class Turn {
   async cancel() {
     this.controller.abort();
     await this.finished.promise;
+  }
+}
+
+function unavailableFrame(frame: string) {
+  try {
+    const value: unknown = JSON.parse(frame);
+    if (!value || typeof value !== "object" || !("type" in value)
+      || (value.type !== "error" && value.type !== "response.failed")) return false;
+    // Match the SDK's field precedence without inspecting error text.
+    const status = "status" in value && typeof value.status === "number" ? value.status
+      : "status_code" in value ? value.status_code : undefined;
+    return status === 503;
+  } catch {
+    return false;
   }
 }
 
@@ -102,7 +171,7 @@ function cancelBody(source: Pick<ReadableStream<Uint8Array>, "cancel">) {
 }
 
 async function registerBoundary(ctx: Plugin.Context, lookup: Lookup) {
-  await ctx.session.hook("retry", (event) => { event.decision = { retry: false }; });
+  await ctx.session.hook("retry", (event) => { event.decision = lookup(event.sessionID).retry(event); });
   await ctx.session.hook("context", async (event) => {
     const turn = lookup(event.sessionID);
     if (turn.shaped) {
@@ -136,20 +205,21 @@ async function registerBoundary(ctx: Plugin.Context, lookup: Lookup) {
   await ctx.session.hook("http.request", async (event) => {
     const turn = lookup(event.sessionID);
     if (event.kind !== "primary" || event.request.method !== "POST") throw new Error("Unexpected Table request");
-    turn.send((await event.request.clone().arrayBuffer()).byteLength);
+    turn.send("http", (await event.request.clone().arrayBuffer()).byteLength);
   });
   await ctx.session.hook("http.response", (event) => {
     const { body, headers, status } = event.response;
-    if (!body) return;
     // The SDK starts reading the upstream body before delivering this hook.
     // An abort in that gap still owns a stream which must be released.
     let turn: Turn;
     try {
       turn = lookup(event.sessionID);
+      turn.receiveHttp(status);
     } catch (error) {
-      cancelBody(body);
+      if (body) cancelBody(body);
       throw error;
     }
+    if (!body) return;
     // Interrupting a pipeThrough during its first pull can leave OpenCode's
     // upstream reader stalled. Cancel the reader directly, once.
     const reader = body.getReader();
@@ -172,10 +242,10 @@ async function registerBoundary(ctx: Plugin.Context, lookup: Lookup) {
   });
   await ctx.session.hook("experimental.ws.send", (event) => {
     if (event.kind !== "primary") throw new Error("Unexpected Table frame");
-    lookup(event.sessionID).send(Buffer.byteLength(event.frame));
+    lookup(event.sessionID).send("ws", Buffer.byteLength(event.frame));
   });
   await ctx.session.hook("experimental.ws.receive", (event) => {
-    lookup(event.sessionID).receive(Buffer.byteLength(event.frame));
+    lookup(event.sessionID).receiveWebSocket(event.frame);
   });
 }
 
@@ -214,6 +284,9 @@ async function run(ctx: Plugin.Context, turn: Turn) {
     if (ended) await ctx.session.interrupt({ ...target, resume: false });
     stopped = true;
     const current = await ctx.session.get(target, { signal });
+    if (!ended && current.outcome === "failed" && turn.providerUnavailable) {
+      return { failure: "provider-unavailable" as const };
+    }
     if (!turn.requested || (!ended && current.outcome !== "succeeded")
       || (ended && !["stop", "tool-calls"].includes(ended.finish))) {
       throw new Error("Table generation failed");

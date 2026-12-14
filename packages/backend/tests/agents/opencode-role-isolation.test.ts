@@ -204,3 +204,11 @@ test("a provider that never finishes cancelling cannot wedge the shared OpenCode
     dispatched: [{ activationID: "after-cancel", participantID: "caldris", name: "yield_turn" }],
   });
 }, 30_000);
+
+test("native provider 503 retries once inside the same activation and completes without pausing", async () => {
+  await runRoleFixture(35_000, "provider-503-once");
+}, 40_000);
+
+test("native provider 503 exhausts one retry, persists a safe distinct pause, then resumes the committed turn", async () => {
+  await runRoleFixture(45_000, "provider-503-persistent");
+}, 50_000);

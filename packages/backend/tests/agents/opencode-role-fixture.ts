@@ -1,7 +1,10 @@
-import { lstat, stat } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { lstat, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { OpenCode } from "@opencode/sdk";
 import type { RoleActivation, RoleDispatch } from "../../src/agents/opencode";
+import { openGame, type OpenGameOptions } from "../../src/game";
+import { openStore } from "../../src/storage";
 
 export const inheritedCanary = "fixture-global-instruction-d347";
 export const projectCanary = "fixture-project-instruction-c207";
@@ -442,7 +445,173 @@ export async function traceStalledCancellation() {
   return cancellation;
 }
 
+const providerMessage = "Your ChatGPT account is temporarily unavailable. Try again later.";
+const providerDetail = "fixture-private-provider-diagnostic";
+const observation = "The blue door is unlocked.";
+const account = "The latch turns, and the blue door swings open.";
+const changedWorld = "The blue door has been unlocked.";
+
+function assertNoProviderDetail(projection: unknown) {
+  const wire = JSON.stringify(projection);
+  assert.doesNotMatch(wire, /account is temporarily unavailable|provider\.internal|subscription_sharing_user_unavailable/i);
+  assert.ok(!wire.includes(providerDetail), "The player feed leaked the private provider response");
+}
+
+async function playerHistory(game: Awaited<ReturnType<typeof openGame>>) {
+  const snapshot = await game.player.snapshot();
+  assertNoProviderDetail(snapshot);
+  const events = [];
+  for await (const event of game.player.events(0, AbortSignal.timeout(2_000))) {
+    assertNoProviderDetail(event);
+    events.push(event);
+    if (event.cursor === snapshot.cursor) return { snapshot, events };
+  }
+  assert.fail("Replay did not reach the durable snapshot cursor");
+}
+
+async function exerciseNativeProvider503(failures: 1 | 2) {
+  const { host, route } = await startFixture();
+  await using sharedHost = host;
+  const directory = process.cwd();
+  const adventure = join(directory, "..", "provider-retry");
+  await mkdir(adventure);
+  const options = {
+    adventureID: "native-provider-retry",
+    provider: { service: { client: sharedHost, location: { directory } }, model: modelID },
+    system: "freeform",
+    participants: [
+      { id: "gm", name: "GM", role: "gm", controller: "agent" },
+      { id: "player", name: "Player", role: "character", controller: "human" },
+      { id: "narrator", name: "Narrator", role: "narrator", controller: "agent" },
+    ],
+  } satisfies Omit<OpenGameOptions, "store">;
+
+  async function withGame<T>(play: (game: Awaited<ReturnType<typeof openGame>>) => Promise<T>) {
+    const opened = await openStore(adventure);
+    assert.ok(opened.status === "ready", `Expected a writable fixture store, got ${opened.status}`);
+    try {
+      const game = await openGame({ ...options, store: opened.store });
+      try {
+        return await play(game);
+      } finally {
+        await game.close();
+      }
+    } finally {
+      opened.store.close();
+    }
+  }
+
+  const providerCalls: string[][] = [];
+  let requestID: string | undefined;
+  let narratorCalls = 0;
+  let recovered = false;
+  route(async (input, init) => {
+    const request = new Request(input, init);
+    assertCompletionRequest(request);
+    const body = await request.json() as ProviderRequest;
+    const tools = toolNames(body);
+    providerCalls.push(tools);
+    if (tools.includes("gm_turn")) {
+      assert.ok(requestID);
+      return completion({ name: "gm_turn", input: { calls: JSON.stringify([
+        { name: "adjudicate", request: requestID, world: changedWorld, observations: [{ to: "player", text: observation }] },
+        { name: "handoff" },
+      ]) } });
+    }
+    assert.deepEqual(tools, ["ask_gm", "narrate"]);
+    assert.ok(JSON.stringify(body.messages).includes(observation), "Retry must use the GM's committed observation");
+    narratorCalls++;
+    if (narratorCalls <= failures || (failures === 2 && !recovered)) {
+      // Only the transport is synthetic. OpenCode classifies this response and
+      // writes the native idle error that the Location plugin must handle.
+      return Response.json({
+        error: { code: "subscription_sharing_user_unavailable", message: providerMessage, detail: providerDetail },
+      }, { status: 503 });
+    }
+    return completion({ name: "narrate", input: { text: account } });
+  });
+
+  async function assertCompleted(game: Awaited<ReturnType<typeof openGame>>, calls: number, pauses: number) {
+    assert.equal(await game.table.step(), null);
+    const { snapshot, events } = await playerHistory(game);
+    assert.equal(snapshot.floor, "human");
+    assert.equal(snapshot.pauseReason, undefined);
+    assert.equal(game.table.inspect().world, changedWorld);
+    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [account]);
+    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery.text] : []), [account]);
+    assert.equal(events.filter((event) => event.kind === "state" && event.state.floor === "paused").length, pauses);
+    assert.deepEqual(providerCalls, [["gm_turn"], ...Array.from({ length: calls }, () => ["ask_gm", "narrate"])]);
+  }
+
+  const paused = await withGame(async (game) => {
+    const { sceneRevision } = await game.player.snapshot();
+    const receipt = await game.table.submit({
+      key: "open-door", expectedRevision: sceneRevision, intent: { kind: "perform_action", text: "I try the blue door." },
+    });
+    assert.ok(receipt.ok && receipt.id);
+    requestID = receipt.id;
+    assert.equal(await game.table.step(), "gm");
+    const completedGM = game.table.inspect();
+    assert.equal(completedGM.world, changedWorld);
+    assert.deepEqual(completedGM.pending, []);
+    assert.deepEqual(completedGM.narration?.observations.map(({ text }) => text), [observation]);
+
+    assert.equal(await game.table.step(), "narrator");
+    assert.equal(narratorCalls, 2, "The original Narrator activation may send exactly one retry");
+    const { data: sessions } = await sharedHost.sessions.list();
+    const roots = sessions.filter(({ location, parentID }) => location.directory === directory && parentID == null);
+    assert.equal(roots.length, 2, "Automatic retry must stay inside the original native root");
+    if (failures === 1) {
+      await assertCompleted(game, 2, 0);
+      return;
+    }
+
+    const failed = roots.find(({ outcome }) => outcome === "failed");
+    assert.ok(failed, "The real SDK must record a failed root");
+    const { data } = await sharedHost.message.list({ sessionID: failed.id, type: "idle" });
+    const idle = data.find((message) => message.type === "idle" && message.outcome === "failed");
+    assert.ok(idle?.type === "idle" && idle.error);
+    assert.equal(idle.error.type, "provider.internal");
+    assert.equal(idle.error.status, 503);
+    assert.equal(idle.error.message, providerMessage);
+    assert.ok(idle.error.response?.body.includes(providerDetail));
+
+    const history = await playerHistory(game);
+    assert.equal(history.snapshot.floor, "paused");
+    assert.equal(history.snapshot.pending, true);
+    assert.match(history.snapshot.pauseReason ?? "", /provider.*temporar|temporar.*provider/i);
+    assert.notEqual(history.snapshot.pauseReason, "The Table could not finish the turn. Resume to retry.");
+    assert.deepEqual(history.snapshot.transcript, []);
+    assert.equal(game.table.inspect().world, changedWorld);
+    assert.deepEqual(game.table.inspect().narration, completedGM.narration);
+    assert.equal(await game.table.step(), null, "An exhausted retry must wait for the player");
+    assert.equal(narratorCalls, 2);
+    return history;
+  });
+
+  if (paused) {
+    await withGame(async (game) => {
+      const history = await playerHistory(game);
+      assert.deepEqual(history, paused, "The pause and its replay must survive reopening the store");
+      const pausedEvents = history.events.filter((event) => event.kind === "state" && event.state.floor === "paused");
+      assert.equal(pausedEvents.length, 1);
+      const [event] = pausedEvents;
+      assert.ok(event.kind === "state");
+      assert.equal(event.state.pauseReason, history.snapshot.pauseReason);
+      recovered = true;
+      await game.table.resume();
+      assert.equal(await game.table.step(), "narrator");
+      await assertCompleted(game, 3, 1);
+    });
+  }
+}
+
 if (import.meta.main) {
-  const trace = process.argv[2] === "stalled-cancellation" ? await traceStalledCancellation() : await traceRoleService();
-  console.log(JSON.stringify(trace));
+  const mode = process.argv[2];
+  if (mode === "provider-503-once" || mode === "provider-503-persistent") {
+    await exerciseNativeProvider503(mode === "provider-503-once" ? 1 : 2);
+  } else {
+    const trace = mode === "stalled-cancellation" ? await traceStalledCancellation() : await traceRoleService();
+    console.log(JSON.stringify(trace));
+  }
 }

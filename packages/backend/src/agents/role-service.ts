@@ -3,6 +3,7 @@ import { link, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { OpenCodeClient } from "@opencode/client";
+import { TemporaryProviderUnavailable } from "../activation-pause";
 import type { RolePrompt, RoleResult } from "./role-protocol";
 import { pluginID, roleRpc } from "./role-rpc";
 
@@ -125,6 +126,7 @@ export async function nativeTurn(
   // 2.5.1 validates at the RPC server, but its client returns raw JSON.
   const response = roleRpc.methods.activate.output.safeParse(raw);
   if (!response.success) throw new Error("Invalid Table activation receipt");
+  if ("failure" in response.data) throw new TemporaryProviderUnavailable();
   const { result, tokens, output } = response.data;
   if ((reportTokens && !reportTokens(tokens)) || tokens > prompt.contextTokens || output > prompt.outputTokens) {
     throw new Error("Table token budget exceeded");

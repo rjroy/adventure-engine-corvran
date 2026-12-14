@@ -337,29 +337,29 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await expect(useGmResponse).toHaveCount(0);
 }
 
+// Measure text inside both the page viewport and any enclosing scroll container.
+// Accept any readable instance, including a separate latest-story view.
+async function expectReadableInView(locator, message) {
+  await expect.poll(() => locator.evaluateAll(async (nodes) => {
+    const ratios = await Promise.all(nodes
+      .filter((node) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+      .map((node) => new Promise((resolve) => {
+        const observer = new IntersectionObserver(([entry]) => {
+          observer.disconnect();
+          resolve(entry.intersectionRatio);
+        });
+        observer.observe(node);
+      })));
+    return Math.max(0, ...ratios);
+  }), { message }).toBeGreaterThanOrEqual(0.9);
+}
+
 async function exerciseNarrativeVisibility(page, fixture, origin) {
   const line = (text) => page.getByText(text, { exact: true });
   const oldest = line(longScene.history[0]);
   const consequence = line(longScene.consequence);
   const resume = page.getByRole("button", { name: "Resume", exact: true });
   const snapshotUrl = `${origin}/api/player/snapshot`;
-
-  // Measure the prose inside both the page viewport and any scroll container.
-  // Accept any readable instance, including a separate latest-story view.
-  async function expectConsequenceInView(message) {
-    await expect.poll(() => consequence.evaluateAll(async (nodes) => {
-      const ratios = await Promise.all(nodes
-        .filter((node) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
-        .map((node) => new Promise((resolve) => {
-          const observer = new IntersectionObserver(([entry]) => {
-            observer.disconnect();
-            resolve(entry.intersectionRatio);
-          });
-          observer.observe(node);
-        })));
-      return Math.max(0, ...ratios);
-    }), { message }).toBeGreaterThanOrEqual(0.9);
-  }
 
   await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
   await expect.poll(async () => (await fixture.inspect()).views[0]?.after).toBe("16");
@@ -389,7 +389,7 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
   assert.deepEqual(committed.transcript.at(-1), {
     id: "stairwell", kind: "observation", text: longScene.consequence,
   });
-  await expectConsequenceInView("Act’s observation must be readable when the next state pauses the Table");
+  await expectReadableInView(consequence, "Act’s observation must be readable when the next state pauses the Table");
 
   await oldest.scrollIntoViewIfNeeded();
   await expect(oldest, "Earlier history must still be readable after Act").toBeInViewport({ ratio: 0.9 });
@@ -401,7 +401,126 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
   ]);
   assert.equal((await readPlayerResponse(reopened, 200)).cursor, 19);
   await expect(resume).toBeEnabled();
-  await expectConsequenceInView("Reopening the paused Table must show the latest observation");
+  await expectReadableInView(consequence, "Reopening the paused Table must show the latest observation");
+}
+
+async function exercisePausedSave(page, fixture, origin) {
+  const snapshotUrl = `${origin}/api/player/snapshot`;
+  const text = (value) => page.getByText(value, { exact: true });
+  const latest = text(longScene.history.at(-1));
+  const paused = page.getByText(/\bpaused\b/i);
+  const resuming = page.getByText(/^(?:(?:the table is )?(?:resuming|retrying)|resume requested|scene resolving)\b/i);
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  const wait = page.getByRole("button", { name: "Wait", exact: true });
+  const entries = page.getByRole("region", { name: /transcript/i }).getByRole("listitem");
+  const body = page.locator("body");
+
+  const [response] = await Promise.all([
+    page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
+    page.goto(`${origin}/`, { waitUntil: "domcontentloaded" }),
+  ]);
+  const saved = await readPlayerResponse(response, 200);
+  assert.equal(saved.floor, "paused");
+  assert.equal(saved.pauseReason, scene.genericPause);
+  assert.equal(saved.transcript.at(-1).text, longScene.history.at(-1));
+  await expect(entries).toHaveCount(saved.transcript.length);
+  const visibleHistory = await entries.allTextContents();
+
+  async function expectPublicHistory(stage) {
+    await expectReadableInView(latest, `${stage}: the last delivered observation must still be readable`);
+    await expect(entries).toHaveText(visibleHistory);
+    await expect(body).not.toContainText(/(?:a response|an answer) is still pending/i);
+    assertPrivateFree(await body.textContent(), stage);
+  }
+
+  async function expectPaused(reason, stage) {
+    await expect(resume).toBeEnabled();
+    await expect(resume).toBeInViewport({ ratio: 0.9 });
+    await expectReadableInView(paused, `${stage}: paused state must be apparent without scrolling`);
+    await expectReadableInView(text(reason), `${stage}: explain how to retry`);
+    await expect(wait).toBeDisabled();
+    await expectPublicHistory(stage);
+  }
+
+  await expectPaused(scene.genericPause, "Opening the paused save");
+
+  // A retry can pause with the original generic reason or with more specific
+  // retry guidance. Neither result delivers new story text.
+  for (const reason of [scene.genericPause, scene.transientPause]) {
+    const [receipt] = await Promise.all([
+      page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
+      resume.click(),
+    ]);
+    await readPlayerResponse(receipt, 202);
+    const { intent, expectedRevision } = receipt.request().postDataJSON();
+    assert.deepEqual(intent, { kind: "resume" });
+    assert.equal(expectedRevision, saved.sceneRevision);
+    await expectReadableInView(resuming, "Resume must show that the retry is in progress, not leave the Table looking paused");
+    await expect(wait).toBeDisabled();
+    await expectPublicHistory("Retry in progress");
+
+    await fixture.pause(reason);
+    await expect(resuming).toHaveCount(0);
+    await expectPaused(reason, "The retry paused again");
+  }
+
+  const final = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
+  assert.deepEqual(final.transcript, saved.transcript);
+  assert.equal(final.sceneRevision, saved.sceneRevision);
+  assert.equal(final.pauseReason, scene.transientPause);
+  console.log("Paused-save retry: the latest observation stayed readable through Resume and both retry outcomes.");
+}
+
+async function exercisePauseFromComposer(page, fixture, origin) {
+  const snapshotUrl = `${origin}/api/player/snapshot`;
+  const pause = page.getByRole("button", { name: "Pause", exact: true });
+  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  const send = page.getByRole("button", { name: /^(send|submit)$/i });
+  const entries = page.getByRole("region", { name: /transcript/i }).getByRole("listitem");
+  const question = "Can I see what the latch is attached to?";
+
+  const [opened] = await Promise.all([
+    page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
+    page.goto(`${origin}/`, { waitUntil: "domcontentloaded" }),
+  ]);
+  const initial = await readPlayerResponse(opened, 200);
+  assert.equal(initial.floor, "human");
+  assert.equal(initial.pending, false);
+  await expect(entries).toHaveCount(initial.transcript.length);
+  const visibleHistory = await entries.allTextContents();
+
+  await page.getByText("Ask", { exact: true }).click();
+  await page.getByRole("textbox", { name: /message|intent/i }).fill(question);
+  await send.evaluate((button) => button.scrollIntoView({ block: "center" }));
+  await expect(send).toBeInViewport({ ratio: 0.9 });
+  await expect(pause).toBeVisible();
+  await expect(pause, "UI-01: start at the composer, outside the playback controls").not.toBeInViewport();
+
+  const [receipt] = await Promise.all([
+    page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
+    send.click(),
+  ]);
+  await readPlayerResponse(receipt, 202);
+  assert.deepEqual(receipt.request().postDataJSON().intent, { kind: "ask_gm", text: question });
+  const working = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
+  assert.equal(working.floor, "table");
+  assert.equal(working.pending, true);
+
+  // The provider pauses after acceptance and before delivering any new text.
+  // From here, only observe the viewport: scrolling would mask the regression.
+  await fixture.pause(scene.transientPause);
+  await expectReadableInView(page.getByText(/\bpaused\b/i),
+    "UI-01: show the pause, not just an accepted receipt, after submitting from the composer");
+  await expectReadableInView(page.getByText(scene.transientPause, { exact: true }),
+    "UI-01: retry guidance must be readable without scrolling");
+  await expect(resume).toBeEnabled();
+  await expectReadableInView(resume, "UI-01: Resume must be in view without scrolling");
+  await expect(entries).toHaveText(visibleHistory);
+
+  const paused = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
+  assert.equal(paused.floor, "paused");
+  assert.deepEqual(paused.transcript, initial.transcript);
+  console.log("UI-01: the provider pause and Resume were visible after submitting from the mobile composer.");
 }
 
 async function assertLegacyRoutesUnavailable(request, origin, fixture) {
@@ -455,6 +574,16 @@ try {
   await fixture.start({ pauseAfterAct: true });
   const narrativePage = await browser.newPage({ viewport: { width: 1200, height: 1000 } });
   await exerciseNarrativeVisibility(narrativePage, fixture, origin);
+  await narrativePage.close();
+  await fixture.stop();
+  await fixture.start({ pausedSave: true });
+  const pausedPage = await browser.newPage({ viewport: { width: 390, height: 720 } });
+  await exercisePausedSave(pausedPage, fixture, origin);
+  await pausedPage.close();
+  await fixture.stop();
+  await fixture.start({ longHistory: true });
+  const composerPage = await browser.newPage({ viewport: { width: 360, height: 480 } });
+  await exercisePauseFromComposer(composerPage, fixture, origin);
   console.log("Table browser smoke passed.");
 } finally {
   await browser?.close();

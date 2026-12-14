@@ -1,3 +1,4 @@
+import { temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
 import { availableTools, isClarification, rejected, RoleDispatch, type DurableRoll, type ToolResult } from "./dispatch";
 import { humanCommand, participantInput, type Participant, type ToolName } from "./protocol";
 import {
@@ -387,8 +388,13 @@ export class Table {
       await Promise.race([Promise.resolve().then(play), stopped]);
       if (performance.now() - started >= remainingMs) pauseForBudget("time");
       reason ??= dispatch.finish();
-    } catch {
-      reason ??= "Agent activation failed";
+    } catch (error) {
+      if (error instanceof TemporaryProviderUnavailable) {
+        if (performance.now() - started >= remainingMs) pauseForBudget("time");
+        reason ??= temporaryProviderPause;
+      } else {
+        reason ??= "Agent activation failed";
+      }
     } finally {
       active = false;
       clearTimeout(timer);

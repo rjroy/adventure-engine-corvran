@@ -160,21 +160,42 @@
 }
 
 .controls,
-.journal {
+.journal,
+.playback {
   background: var(--bg-surface);
   border: 1px solid var(--accent-border);
+}
+
+.controls,
+.journal {
   padding: clamp(0.75rem, 2.4vw, 1.5rem);
 }
 
-.rail {
-  border-bottom: 1px solid var(--accent-border);
-  padding-bottom: 0.75rem;
+.playback {
+  margin-block-end: 1rem;
+  padding: 0.625rem 0.875rem;
+}
+
+.playback[data-attention="true"] {
+  background: var(--accent-dim);
+  border-color: var(--accent);
 }
 
 .floor {
-  margin-top: 0.125rem;
   font-size: 1.0625rem;
   font-weight: 650;
+}
+
+.playback[data-attention="true"] .floor {
+  color: var(--text-primary);
+  font: 400 1.375rem/1.2 var(--font-serif);
+}
+
+.pauseReason {
+  margin-block-start: 0.375rem;
+  color: var(--text-primary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .floor[data-floor="human"] {
@@ -190,8 +211,7 @@
   color: var(--text-primary);
 }
 
-.composer,
-.check,
+.check + .composer,
 .characterDetails,
 .journal form {
   margin-top: 0.875rem;
@@ -278,17 +298,17 @@
   font-weight: 700;
 }
 
-.quietButton:hover:not(:disabled),
+.quietButton:hover:not(:disabled, [aria-disabled="true"]),
 .mode:hover span {
   border-color: var(--accent);
 }
 
-.primaryButton:hover:not(:disabled) {
+.primaryButton:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--accent-hover);
 }
 
-.quietButton:disabled,
-.primaryButton:disabled {
+.quietButton:is(:disabled, [aria-disabled="true"]),
+.primaryButton:is(:disabled, [aria-disabled="true"]) {
   color: var(--text-secondary);
   background: var(--bg-elevated);
   border-color: transparent;
@@ -319,7 +339,7 @@
   line-height: 1.45;
 }
 
-.rail + .hint,
+.playback > .hint,
 .check > * + * {
   margin-top: 0.5rem;
 }
