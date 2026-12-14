@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { lstatSync } from "node:fs";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { test } from "bun:test";
@@ -354,7 +355,7 @@ function fixtureEnvironment(root: string) {
 }
 
 async function withFixture(run: (root: string, env: ReturnType<typeof fixtureEnvironment>) => Promise<void>) {
-  const root = await mkdtemp("/tmp/opencode/corvran-art-");
+  const root = await mkdtemp(join(tmpdir(), "corvran-art-"));
   try {
     const env = fixtureEnvironment(root);
     for (const path of [env.HOME, env.CODEX_HOME, env.PATH, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.XDG_DATA_HOME,

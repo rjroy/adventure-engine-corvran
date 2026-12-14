@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "bun:test";
@@ -68,7 +69,7 @@ async function waitForSocket(socket: string, child: Bun.Subprocess, logs: Promis
 }
 
 test.skipIf(process.platform !== "linux")("Serve origin reaches the library and player routes without widening daemon authority", async () => {
-  const root = await mkdtemp("/tmp/opencode/table-serve-");
+  const root = await mkdtemp(join(tmpdir(), "table-serve-"));
   const socket = join(root, "table.sock");
   const restoreWebEnv = setWebEnv({
     TABLE_SOCKET_PATH: socket,

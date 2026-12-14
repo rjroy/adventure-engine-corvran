@@ -22,8 +22,11 @@ rerunning Setup, and reopening the sample, it checks that the note survives
 without appearing in the transcript or library. It also checks that the
 daemon rejects the previous selection.
 
-The harness uses a private directory under `/tmp/opencode` for the checkout,
-`HOME`, XDG directories, and `TMPDIR`. It sets
+The harness creates a private directory under the OS temporary directory
+(`TMPDIR` if set, normally `/tmp` on Linux) for the checkout, `HOME`, XDG
+directories, and the child processes' `TMPDIR`. If you set `TMPDIR`, use a
+writable, short path so tests that put Unix sockets in their scratch directories
+can stay within Linux's 107-byte socket path limit. The harness sets
 `CORVRAN_TEST_FIXTURE=1` to save under `$XDG_DATA_HOME/corvran-table/library-fixture/`
 without a live model and `TABLE_NO_BROWSER=1` to skip opening a browser. Use
 the fixture flag only in tests under an isolated, disposable profile, never

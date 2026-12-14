@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -294,7 +295,7 @@ for (const name of [".env", ".env.local", ".env.production", ".env.production.lo
   assert.ok(!existsSync(join(web, name)), `Use a clean web checkout without ${name}`);
 }
 const nextBin = createRequire(join(web, "package.json")).resolve("next/dist/bin/next");
-const dir = await mkdtemp("/tmp/opencode/table-prod-");
+const dir = await mkdtemp(join(tmpdir(), "table-prod-"));
 const daemons = [];
 let provider;
 let next;

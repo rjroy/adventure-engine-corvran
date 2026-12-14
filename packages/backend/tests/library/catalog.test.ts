@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import { LibraryCommandSchema, PlayerReceiptSchema, PlayerSnapshotSchema, type PlayerCommand } from "@corvran/shared";
@@ -181,7 +182,7 @@ async function withCatalog(run: (fixture: {
   get: (path: string) => Promise<SocketResponse>;
   post: (path: string, command: object) => Promise<SocketResponse>;
 }) => Promise<void>, profileAdventureID = seedID) {
-  const root = await mkdtemp("/tmp/opencode/corvran-catalog-");
+  const root = await mkdtemp(join(tmpdir(), "corvran-catalog-"));
   const daemons: Daemon[] = [];
   try {
     const home = join(root, "home");

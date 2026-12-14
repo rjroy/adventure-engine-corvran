@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, lstatSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -388,7 +389,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
   test.skipIf(process.platform !== "linux" || !existsSync(sandbox)
     || lstatSync("/etc/opencode", { throwIfNoEntry: false }) !== undefined)(
     "uses the native OpenCode login with distinct gameplay and Session Zero budgets", async () => {
-      const cwd = await mkdtemp("/tmp/opencode/corvran-login-");
+      const cwd = await mkdtemp(join(tmpdir(), "corvran-login-"));
       try {
         const env = fixtureEnvironment(cwd);
         const adventureRoot = join(env.TABLE_LIBRARY_ROOT, "adventure");

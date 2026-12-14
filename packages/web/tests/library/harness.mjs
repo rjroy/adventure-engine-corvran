@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -94,7 +95,7 @@ async function waitForNext(origin, next) {
 }
 
 export async function withLibraryBrowser(exercise) {
-  const dir = await mkdtemp("/tmp/opencode/library-smoke-");
+  const dir = await mkdtemp(join(tmpdir(), "library-smoke-"));
   let fixture;
   let next;
   let browser;

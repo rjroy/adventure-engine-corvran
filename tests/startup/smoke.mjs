@@ -7,6 +7,7 @@ import {
   access, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -312,7 +313,7 @@ async function isolatedEnvironment(dir, deniedProxy) {
 async function main() {
   assert.equal(process.platform, "linux", "The Table launcher requires Linux");
   const source = await realpath(repo);
-  const dir = await mkdtemp("/tmp/opencode/table-startup-");
+  const dir = await mkdtemp(join(tmpdir(), "table-startup-"));
   let blockedConnections = 0;
   // Clients honoring proxy variables cannot accidentally reach a registry or provider.
   const deny = createServer((socket) => {

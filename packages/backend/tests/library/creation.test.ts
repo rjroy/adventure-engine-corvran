@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LibraryDraftSchema, LibraryIndexSchema, type LibraryCommand, type LibraryDraft } from "@corvran/shared";
 import { z } from "zod";
@@ -156,7 +158,7 @@ async function withStoredDraft(
     reopen: (provider?: OpenCodeProvider) => Promise<void>;
   }) => Promise<void>,
 ) {
-  const root = await mkdtemp("/tmp/opencode/aec-session-zero-");
+  const root = await mkdtemp(join(tmpdir(), "aec-session-zero-"));
   const origin = "http://127.0.0.1:3000";
   const open = (provider: OpenCodeProvider) => openCatalog({
     authority: new URL(origin).host, browserOrigin: origin, root: undefined,

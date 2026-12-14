@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
 import {
@@ -157,7 +158,7 @@ async function rejected(response: Response, status?: number) {
 }
 
 test.skipIf(process.platform !== "linux")("Session Zero preserves a reviewed draft after failures and hands it off for play", async () => {
-  const root = await mkdtemp("/tmp/opencode/aec-handoff-");
+  const root = await mkdtemp(join(tmpdir(), "aec-handoff-"));
   let daemon: ReturnType<typeof spawnDaemon> | undefined;
   let fixture: ReturnType<typeof providerFixture> | undefined;
   try {

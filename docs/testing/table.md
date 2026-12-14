@@ -1,6 +1,6 @@
 # Table tests
 
-Run from the repository root on Linux with glibc, an accessible `/proc`, and writable `/tmp/opencode` for test fixtures. Install the locked workspace dependencies with `bun install --frozen-lockfile`; the OpenCode client, SDK, and plugin are pinned to 2.5.1. Tests that load the SDK in isolation need a host without `/etc/opencode`. See [startup tests](startup.md) for the `./setup` and `./play` checks and [Table internals](../table.md) for the library and wire contracts.
+Run from the repository root on Linux with glibc, an accessible `/proc`, and a writable OS temporary directory for test fixtures (`TMPDIR` if set, normally `/tmp` on Linux). If you set `TMPDIR`, use a short path so tests that put Unix sockets in their scratch directories can stay within Linux's 107-byte socket path limit. Install the locked workspace dependencies with `bun install --frozen-lockfile`; the OpenCode client, SDK, and plugin are pinned to 2.5.1. Tests that load the SDK in isolation need a host without `/etc/opencode`. See [startup tests](startup.md) for the `./setup` and `./play` checks and [Table internals](../table.md) for the library and wire contracts.
 
 ## Scripted Table and system packages
 

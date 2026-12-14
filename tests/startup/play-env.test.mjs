@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -180,7 +181,7 @@ async function removeOwnedSocketDirectory({ socketPath, socketDirectory }) {
 }
 
 async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn } = {}) {
-  const tmp = await mkdtemp("/tmp/opencode/table-env-");
+  const tmp = await mkdtemp(join(tmpdir(), "table-env-"));
   try {
     const { checkout, env } = await prepareSandbox(tmp);
     Object.assign(env, overrides);

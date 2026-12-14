@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtemp, rm, rmdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -540,7 +541,7 @@ async function assertLegacyRoutesUnavailable(request, origin, fixture) {
   assert.deepEqual((await fixture.inspect()).requests, before, "No legacy request may reach the Table socket");
 }
 
-const dir = await mkdtemp("/tmp/opencode/table-smoke-");
+const dir = await mkdtemp(join(tmpdir(), "table-smoke-"));
 let fixture;
 let child;
 let browser;
