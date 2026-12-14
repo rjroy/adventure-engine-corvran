@@ -1,0 +1,37 @@
+{
+  "adventureID": "council-library",
+  "adventureRoot": "./library-data",
+  "system": "apocrypha",
+  "world": "Rain rattles the windows of the council library. Kael, Miriam, Caldris, and a silent guard are inside. The letter that names who betrayed Tomas is in a locked drawer. Miriam alone knows Tomas may have survived. Caldris stands by the far window, beyond earshot of a whisper near the door. The guard stays by the door unless trouble draws him away. Start with Kael taking the floor. On his first action, describe only what Kael could perceive; keep the other characters' motives private and let their reactions follow what they actually see or hear.",
+  "participants": [
+    { "id": "gm", "name": "Game Master", "role": "gm", "controller": "agent" },
+    {
+      "id": "kael",
+      "name": "Kael",
+      "role": "character",
+      "controller": "human",
+      "sheet": "A former courier for the council. Kael knows this building's corridors and came looking for word of Tomas."
+    },
+    {
+      "id": "miriam",
+      "name": "Miriam",
+      "role": "character",
+      "controller": "agent",
+      "sheet": "An archivist who trusts Kael. A letter from Tomas suggested he was alive. You want to warn Kael in private before Caldris notices."
+    },
+    {
+      "id": "caldris",
+      "name": "Caldris",
+      "role": "character",
+      "controller": "agent",
+      "sheet": "A council officer assigned to review the library's borrowing records."
+    },
+    {
+      "id": "guard",
+      "name": "Library guard",
+      "role": "character",
+      "controller": "agent",
+      "sheet": "A quiet guard assigned to the library door. You watch for disturbances and have no interest in council politics."
+    }
+  ]
+}

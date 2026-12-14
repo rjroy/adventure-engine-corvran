@@ -1,0 +1,86 @@
+import { z } from "zod";
+
+export const participantId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+const text = z.string().trim().min(1);
+const id = z.string().min(1);
+
+export const participantInput = z.discriminatedUnion("role", [
+  z.strictObject({ id: participantId, name: text, role: z.literal("gm"), controller: z.literal("agent") }),
+  z.strictObject({
+    id: participantId, name: text, role: z.literal("character"),
+    controller: z.enum(["human", "agent"]), sheet: z.string().optional(),
+  }),
+  z.strictObject({ id: participantId, name: text, role: z.literal("narrator"), controller: z.literal("agent") }),
+]);
+
+export type Participant = z.infer<typeof participantInput>;
+export type Role = Participant["role"];
+
+export const characterIntent = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("ask_gm"), text }),
+  z.strictObject({ kind: z.literal("perform_action"), text }),
+  z.strictObject({ kind: z.literal("say"), text, to: participantId.optional() }),
+  z.strictObject({ kind: z.literal("request_character_change"), text }),
+  z.strictObject({ kind: z.literal("wait") }),
+  z.strictObject({
+    kind: z.literal("check_response"), id, choice: z.enum(["negotiate", "decline", "accept"]),
+    text: text.optional(),
+  }),
+]);
+
+const humanIntent = z.union([
+  characterIntent,
+  z.strictObject({ kind: z.literal("continue") }),
+  z.strictObject({ kind: z.literal("remember"), text }),
+  z.strictObject({ kind: z.literal("recall") }),
+  z.strictObject({ kind: z.literal("skip_narration"), narrationId: id }),
+]);
+
+export const humanCommand = z.strictObject({
+  key: text.max(256),
+  expectedRevision: z.number().int().nonnegative(),
+  intent: humanIntent,
+});
+
+export type CharacterIntent = z.infer<typeof characterIntent>;
+export type HumanCommand = z.infer<typeof humanCommand>;
+export type HumanIntent = HumanCommand["intent"];
+
+const targetedText = z.strictObject({ to: participantId, text });
+export const sceneArtLimit = 600;
+export const sceneArtExcerpt = text.max(sceneArtLimit);
+export const sceneArtTool = z.strictObject({
+  name: z.literal("update_scene_art"),
+  scene: sceneArtExcerpt,
+});
+
+export const tableTool = z.discriminatedUnion("name", [
+  targetedText.extend({ name: z.literal("observe") }),
+  sceneArtTool,
+  z.strictObject({ name: z.literal("answer"), request: id, text }),
+  z.strictObject({ name: z.literal("refuse"), request: id, reason: text }),
+  z.strictObject({
+    name: z.literal("adjudicate"), request: id, world: z.string().optional(),
+    observations: z.array(targetedText).optional(),
+  }),
+  z.strictObject({ name: z.literal("invite"), character: participantId }),
+  z.strictObject({ name: z.literal("advance_scene") }),
+  z.strictObject({ name: z.literal("handoff") }),
+  z.strictObject({ name: z.literal("remember"), text }),
+  z.strictObject({ name: z.literal("recall"), character: participantId.optional() }),
+  z.strictObject({ name: z.literal("intent"), intent: characterIntent }),
+  z.strictObject({ name: z.literal("read_world") }),
+  z.strictObject({ name: z.literal("write_world"), text: z.string() }),
+  z.strictObject({ name: z.literal("read_roster") }),
+  z.strictObject({ name: z.literal("read_character"), character: participantId.optional() }),
+  z.strictObject({ name: z.literal("change_character"), character: participantId, sheet: z.string(), text }),
+  z.strictObject({ name: z.literal("create_character"), id: participantId, label: text, sheet: z.string() }),
+  z.strictObject({ name: z.literal("system_reference"), id }),
+  z.strictObject({ name: z.literal("offer_check"), request: id, difficulty: z.number().int().positive(), stakes: text }),
+  z.strictObject({ name: z.literal("roll_check"), id }),
+  z.strictObject({ name: z.literal("ask_gm"), question: text }),
+  z.strictObject({ name: z.literal("narrate"), text }),
+]);
+
+export type Tool = z.infer<typeof tableTool>;
+export type ToolName = Tool["name"];

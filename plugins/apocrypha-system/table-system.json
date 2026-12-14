@@ -1,0 +1,27 @@
+{
+  "id": "apocrypha",
+  "version": 1,
+  "bootstrap": "table/bootstrap.md",
+  "introductions": { "character": "player.md" },
+  "capabilities": ["dice"],
+  "checkDice": [
+    { "label": "hope", "sides": 12 },
+    { "label": "fear", "sides": 12 }
+  ],
+  "references": [
+    { "id": "gm-guide", "path": "gm-guide.md", "roles": ["gm"] },
+    { "id": "rules", "path": "table/rules.md", "roles": ["gm"] },
+    { "id": "quick-reference", "path": "skills/ap-rules/references/quick-reference.md", "roles": ["gm"] },
+    { "id": "player-rules", "path": "player-rules.md", "roles": ["gm", "character"] },
+    { "id": "player-creation", "path": "table/player-creation.md", "roles": ["gm"] },
+    { "id": "character-sheet", "path": "skills/ap-players/references/sheet-template.md", "roles": ["gm", "character"] },
+    { "id": "character-example", "path": "skills/ap-players/references/sheet-example.md", "roles": ["gm", "character"] },
+    { "id": "character-story", "path": "skills/ap-players/references/story-template.md", "roles": ["gm", "character"] },
+    { "id": "combat", "path": "table/combat.md", "roles": ["gm"] },
+    { "id": "conditions", "path": "skills/ap-combat/references/conditions.md", "roles": ["gm"] },
+    { "id": "encounter-template", "path": "table/encounter-template.md", "roles": ["gm"] },
+    { "id": "adversaries", "path": "table/adversaries.md", "roles": ["gm"] },
+    { "id": "adversary-template", "path": "skills/ap-adversaries/references/adversary-template.md", "roles": ["gm"] },
+    { "id": "adversary-examples", "path": "skills/ap-adversaries/references/adversary-examples.md", "roles": ["gm"] }
+  ]
+}

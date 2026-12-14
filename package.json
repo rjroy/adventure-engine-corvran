@@ -3,15 +3,12 @@
   "private": true,
   "workspaces": ["packages/*"],
   "scripts": {
-    "daemon": "bun run packages/backend/src/index.ts",
-    "dev": "concurrently --raw -n daemon,web -c blue,green \"bun run daemon\" \"cd packages/web && bun run dev\"",
+    "daemon": "bun run packages/backend/src/table-daemon.ts",
+    "dev": "./play",
     "build": "bun run typecheck && bun run --filter '@corvran/web' build",
-    "start": "concurrently --raw -n daemon,web -c blue,green \"bun run daemon\" \"cd packages/web && bun run start\"",
-    "postinstall": "bunx tsc --build",
-    "typecheck": "bunx tsc --build",
+    "start": "./play",
+    "postinstall": "bun run --cwd packages/shared tsc --build .",
+    "typecheck": "bun run --cwd packages/web next typegen && bun run --cwd packages/shared tsc --build ../..",
     "lint": "bun run --filter '@corvran/shared' lint && bun run --filter '@corvran/backend' lint && bun run --filter '@corvran/web' lint"
-  },
-  "devDependencies": {
-    "concurrently": "^9.2.1"
   }
 }

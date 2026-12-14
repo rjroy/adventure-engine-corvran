@@ -3,9 +3,7 @@ import "./globals.css";
 
 export const viewport: Viewport = {
   viewportFit: "cover",
-  interactiveWidget: "overlays-content",
-  maximumScale: 1,
-  userScalable: false,
+  interactiveWidget: "resizes-content",
 };
 
 export const metadata: Metadata = {

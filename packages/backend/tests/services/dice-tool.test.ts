@@ -1,10 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { Value } from "typebox/value";
-import {
-  rollDice,
-  createDiceToolDef,
-  RollDiceInputSchema,
-} from "../../src/services/dice-tool";
+import { rollDice } from "../../src/services/dice-tool";
 
 /** Returns a random function that yields values from a sequence, cycling if needed. */
 function createSequence(values: number[]): () => number {
@@ -14,14 +9,6 @@ function createSequence(values: number[]): () => number {
     i++;
     return v;
   };
-}
-
-/** Validate input through the actual typebox schema. Throws on invalid input. */
-function parseInput(input: unknown) {
-  if (!Value.Check(RollDiceInputSchema, input)) {
-    throw new Error("Schema validation failed");
-  }
-  return input;
 }
 
 describe("rollDice", () => {
@@ -204,37 +191,5 @@ describe("rollDice", () => {
       );
       expect(result.total).toBe(-9);
     });
-  });
-});
-
-describe("input validation (schema)", () => {
-  test("rejects n = 0", () => {
-    expect(() => parseInput({ groups: [{ n: 0, d: 6 }] })).toThrow();
-  });
-
-  test("rejects d = 1", () => {
-    expect(() => parseInput({ groups: [{ n: 1, d: 1 }] })).toThrow();
-  });
-
-  test("rejects empty groups array", () => {
-    expect(() => parseInput({ groups: [] })).toThrow();
-  });
-
-  test("rejects n over cap (101)", () => {
-    expect(() => parseInput({ groups: [{ n: 101, d: 6 }] })).toThrow();
-  });
-
-  test("rejects d over cap (1001)", () => {
-    expect(() => parseInput({ groups: [{ n: 1, d: 1001 }] })).toThrow();
-  });
-});
-
-describe("createDiceToolDef", () => {
-  test("returns a tool definition with the expected metadata", () => {
-    const def = createDiceToolDef();
-    expect(def.name).toBe("roll_dice");
-    expect(def.label).toBe("Roll Dice");
-    expect(def.parameters).toBe(RollDiceInputSchema);
-    expect(typeof def.execute).toBe("function");
   });
 });

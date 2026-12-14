@@ -1,0 +1,18 @@
+{
+  "id": "daggerheart",
+  "name": "Daggerheart",
+  "description": "Fantasy adventures driven by the Hope and Fear Duality Dice.",
+  "version": 1,
+  "bootstrap": "table/bootstrap.md",
+  "introductions": { "character": "table/player.md" },
+  "capabilities": ["dice"],
+  "checkDice": [
+    { "label": "hope", "sides": 12 },
+    { "label": "fear", "sides": 12 }
+  ],
+  "references": [
+    { "id": "player-rules", "path": "table/player-rules.md", "roles": ["gm", "character"] },
+    { "id": "character-sheet", "path": "table/character-sheet.md", "roles": ["gm", "character"] },
+    { "id": "gm-rules", "path": "table/gm-rules.md", "roles": ["gm"] }
+  ]
+}
