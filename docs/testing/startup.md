@@ -39,7 +39,23 @@ node --test tests/startup/play-env.test.mjs
 This [test](../../tests/startup/play-env.test.mjs) runs `./play` in a
 disposable checkout with stand-ins for Bun and Next. It checks the daemon's
 library profile settings and verifies that Play does not forward ambient
-secrets or the test-provider flag. It does not need a production build.
+secrets or the test-provider flag. It also checks default browser launch,
+headless Serve settings, and rejection of invalid settings or an already
+occupied port. It does not need a production build or Tailscale.
+
+## Serve origin test
+
+With workspace dependencies installed, run from the repository root:
+
+```sh
+bun test packages/web/tests/service-origin.test.ts
+```
+
+The test invokes the web API handlers with a synthetic Serve `Host` and uses a
+fixture daemon on a private Unix socket. It checks the library and player
+request boundaries, including that spoofed forwarded headers do not grant
+access and that the daemon itself rejects the Serve origin. It does not use
+your normal profile or contact Tailscale.
 
 See also the [synthetic OpenCode login test](table.md#synthetic-opencode-login)
 for the real daemon's service discovery and default model path.

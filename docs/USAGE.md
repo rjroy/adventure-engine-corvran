@@ -7,6 +7,34 @@ From the project directory:
 1. Run `./setup` and wait for `Ready`.
 2. Run `./play` to open the Adventure Library in your browser. If Play only prints an address, open it yourself.
 
+## Private access with Tailscale Serve
+
+To use the same Table from trusted devices on your tailnet, stop any running
+Table first. Enable HTTPS for your tailnet, and limit access to the Serve port
+to people and devices you trust. As the Linux user who owns the Table profile
+and runs OpenCode, start Play with both settings:
+
+```sh
+TABLE_PORT=13030 TABLE_PUBLIC_ORIGIN=https://table.example.ts.net:3030 ./play
+```
+
+Replace `table.example.ts.net` with the host's actual Tailscale DNS name.
+Use the exact HTTPS origin, including a nondefault port, with no trailing slash.
+Play binds only to `127.0.0.1:13030`, fails if the port is occupied, and does not
+open a browser. Once Play reports ready, point Tailscale Serve at that listener:
+
+```sh
+tailscale serve --bg --https=3030 http://127.0.0.1:13030
+tailscale serve status
+```
+
+Open the configured HTTPS URL from a device on your tailnet. Use **Serve
+only**, never Funnel or a public proxy. Tailnet access is not Table user
+authentication. Everyone who can reach the Table can play or change the same
+owner's shared library, saves, and draft. It does not create separate profiles.
+When done, stop Play with Ctrl-C and remove this Serve listener with
+`tailscale serve --https=3030 off`.
+
 ## From the library
 
 - **Continue** opens a saved adventure. The Council Library sample is available, and any existing Table save for it stays in place. Use **Library** at the Table to go back and choose another adventure.

@@ -102,7 +102,12 @@ export async function forwardPlayer(req: Request, endpoint: keyof typeof routes)
       response.socket.setTimeout(0);
       // Forward only this dedicated, schema-projected player feed. Canceling it detaches the viewer.
       return new Response(responseStream(response), {
-        headers: { ...noStore, "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" },
+        headers: {
+          // Prevent Next's compression middleware from buffering SSE frames.
+          "Cache-Control": "no-store, no-transform",
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "X-Accel-Buffering": "no",
+        },
       });
     }
 

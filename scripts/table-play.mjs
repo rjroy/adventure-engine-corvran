@@ -8,9 +8,26 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { backend, checkDotenv, checkPrerequisites, localEnv, repo, run, selectedEnv, StartupError, web } from "./table-common.mjs";
+import { parsePublicOrigin } from "./table-origin.mjs";
 import { prepareProfile } from "./table-profile.mjs";
 
 const host = "127.0.0.1";
+
+function serviceSettings() {
+  const { TABLE_PORT: port, TABLE_PUBLIC_ORIGIN: origin } = process.env;
+  if (port === undefined && origin === undefined) return;
+  if (port === undefined || origin === undefined) {
+    throw new StartupError("Set TABLE_PORT and TABLE_PUBLIC_ORIGIN together for private Tailscale Serve.");
+  }
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    throw new StartupError("TABLE_PORT must be a decimal port from 1 to 65535.");
+  }
+  const browser = parsePublicOrigin(origin);
+  if (!browser) {
+    throw new StartupError("TABLE_PUBLIC_ORIGIN must be an exact HTTPS origin on a .ts.net host, without a trailing slash.");
+  }
+  return { port: Number(port), browser };
+}
 
 function findProductionNext() {
   try {
@@ -21,18 +38,22 @@ function findProductionNext() {
   }
 }
 
-async function availablePort() {
-  // Minimize the gap between releasing the ephemeral port and handing it to Next.
-  const reservation = createServer();
-  reservation.listen(0, host);
+async function reservePort(requestedPort = 0) {
+  // Check a fixed port before starting either child. Next also fails if a
+  // different process takes the port after the check.
+  const reservation = createServer((connection) => connection.destroy());
   try {
+    reservation.listen(requestedPort, host);
     await once(reservation, "listening");
-  } catch {
+  } catch (error) {
+    if (requestedPort) {
+      throw new StartupError(error.code === "EADDRINUSE"
+        ? `The loopback port ${requestedPort} is already in use. Stop its listener or reconfigure Play and Serve.`
+        : `Could not bind 127.0.0.1:${requestedPort}. Check TABLE_PORT and loopback permissions.`);
+    }
     throw new StartupError("Could not get a loopback port. Check that 127.0.0.1 is enabled and rerun ./play.");
   }
-  const { port } = reservation.address();
-  await new Promise((resolve) => reservation.close(resolve));
-  return port;
+  return reservation;
 }
 
 function statusOf(options, signal) {
@@ -49,18 +70,20 @@ function statusOf(options, signal) {
   });
 }
 
-async function waitForHealth({ authority, socketPath, port, signal }) {
+async function waitForHealth({ daemonAuthority, browserAuthority, socketPath, port, signal }) {
   const deadline = performance.now() + 45_000;
+  // Connect directly to Next, but exercise the same Host check as the browser.
+  const webProbe = { host, port, headers: { Host: browserAuthority } };
   let daemonReady = false;
   for (;;) {
     signal.throwIfAborted();
     if (!daemonReady) {
       daemonReady = (await statusOf({
-        socketPath, path: "/library", headers: { Host: authority },
+        socketPath, path: "/library", headers: { Host: daemonAuthority },
       }, signal)) === 200;
     }
-    if (daemonReady && (await statusOf({ host, port, path: "/api/library" }, signal)) === 200) {
-      const status = await statusOf({ host, port, path: "/" }, signal);
+    if (daemonReady && (await statusOf({ ...webProbe, path: "/api/library" }, signal)) === 200) {
+      const status = await statusOf({ ...webProbe, path: "/" }, signal);
       if (status === 200 || [301, 302, 303, 307, 308].includes(status)) {
         signal.throwIfAborted();
         return;
@@ -162,20 +185,34 @@ await run("play", async () => {
   for (const signal of signals) process.on(signal, interrupt);
   let socketDir;
   try {
+    const service = serviceSettings();
     const fixture = process.env.CORVRAN_TEST_FIXTURE === "1";
     checkPrerequisites({ checkPolicy: !fixture });
     checkDotenv();
     const next = findProductionNext();
     process.umask(0o077);
-    const config = prepareProfile(fixture);
-    socketDir = mkdtempSync("/tmp/corvran-table-");
+    const reservation = await reservePort(service?.port);
+    const { port } = reservation.address();
+    let config;
+    try {
+      stop.signal.throwIfAborted();
+      config = prepareProfile(fixture);
+      socketDir = mkdtempSync("/tmp/corvran-table-");
+    } finally {
+      await new Promise((resolve) => reservation.close(resolve));
+    }
     const socketPath = join(socketDir, "player.sock");
-    const port = await availablePort();
     stop.signal.throwIfAborted();
-    const authority = `${host}:${port}`;
-    const origin = `http://${authority}`;
-    const tableEnv = { TABLE_SOCKET_PATH: socketPath, TABLE_BROWSER_ORIGIN: origin };
-    const webEnv = { ...localEnv, ...tableEnv, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1" };
+    const loopback = new URL(`http://${host}:${port}`);
+    const browser = service?.browser ?? loopback;
+    const tableEnv = { TABLE_SOCKET_PATH: socketPath, TABLE_BROWSER_ORIGIN: loopback.origin };
+    const webEnv = {
+      ...localEnv,
+      ...tableEnv,
+      ...(service ? { TABLE_PUBLIC_ORIGIN: browser.origin } : {}),
+      NODE_ENV: "production",
+      NEXT_TELEMETRY_DISABLED: "1",
+    };
     const daemonEnv = {
       ...localEnv,
       ...tableEnv,
@@ -195,10 +232,12 @@ await run("play", async () => {
       "--no-install", "--no-env-file", join(backend, "src/table-daemon.ts"),
     ], { cwd: repo, env: daemonEnv }, stop));
 
-    await waitForHealth({ authority, socketPath, port, signal: stop.signal });
-    const url = `${origin}/`;
+    await waitForHealth({
+      daemonAuthority: loopback.host, browserAuthority: browser.host, socketPath, port, signal: stop.signal,
+    });
+    const url = `${browser.origin}/`;
     console.log(`[play] The Table is ready: ${url}`);
-    if (process.env.TABLE_NO_BROWSER !== "1") openBrowser(url);
+    if (!service && process.env.TABLE_NO_BROWSER !== "1") openBrowser(url);
     await once(stop.signal, "abort");
     stop.signal.throwIfAborted();
   } catch (error) {

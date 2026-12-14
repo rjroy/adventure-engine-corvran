@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -26,16 +26,22 @@ async function freePort() {
 }
 
 async function copyWeb(dir) {
-  const app = join(dir, "web");
-  await mkdir(app, { mode: 0o700 });
+  const packages = join(dir, "packages");
+  const app = join(packages, "web");
+  const scripts = join(dir, "scripts");
+  await mkdir(app, { recursive: true, mode: 0o700 });
+  await mkdir(scripts, { mode: 0o700 });
   // Copy sources only. Running Next here keeps its .next, generated types, and
   // logs outside the working checkout and never loads its dotenv files.
   for (const name of ["app", "public", "global.d.ts", "next.config.ts", "package.json", "tsconfig.json"]) {
     await cp(join(web, name), join(app, name), { recursive: true });
   }
   if (existsSync(join(web, "lib"))) await cp(join(web, "lib"), join(app, "lib"), { recursive: true });
+  for (const name of ["table-origin.mjs", "table-origin.d.mts"]) {
+    await copyFile(join(web, "../../scripts", name), join(scripts, name));
+  }
   await symlink(join(web, "node_modules"), join(app, "node_modules"), "dir");
-  await symlink(join(web, "../shared"), join(dir, "shared"), "dir");
+  await symlink(join(web, "../shared"), join(packages, "shared"), "dir");
   return app;
 }
 
