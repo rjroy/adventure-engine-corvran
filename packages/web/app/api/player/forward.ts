@@ -5,9 +5,10 @@ import {
   type PlayerError,
   type PlayerErrorCode,
 } from "@corvran/shared";
-import { request, type IncomingMessage } from "node:http";
-import { isAbsolute } from "node:path";
-import { Readable } from "node:stream";
+import {
+  isLibraryId, isSelection, noStore, readJsonRequest, readJsonResponse,
+  requestTable, responseStream, tableConnection,
+} from "../table-socket";
 
 const routes = {
   snapshot: { method: "GET", path: "/player/snapshot", status: 200 },
@@ -23,7 +24,6 @@ const messages: Record<PlayerErrorCode, string> = {
   internal_error: "The Table is not available right now.",
 };
 
-const noStore = { "Cache-Control": "no-store" };
 const commandLimit = 64 * 1024;
 
 function error(status: number, code: PlayerErrorCode): Response {
@@ -31,65 +31,8 @@ function error(status: number, code: PlayerErrorCode): Response {
   return Response.json(body, { status, headers: noStore });
 }
 
-function browserOrigin(): URL | undefined {
-  try {
-    const configured = process.env.TABLE_BROWSER_ORIGIN;
-    if (!configured) return undefined;
-    const url = new URL(configured);
-    if (
-      url.origin === configured &&
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-    ) return url;
-  } catch {
-    // Configuration failures get the same safe response as an unavailable daemon.
-  }
-}
-
 function validCursor(value: string): boolean {
   return /^[0-9]+$/.test(value) && Number.isSafeInteger(Number(value));
-}
-
-async function readCommand(req: Request) {
-  const mediaType = req.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-  if (mediaType !== "application/json" || !req.body) return;
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      length += value.byteLength;
-      if (length > commandLimit) {
-        await reader.cancel();
-        return;
-      }
-      chunks.push(value);
-    }
-    const result = PlayerCommandSchema.safeParse(JSON.parse(Buffer.concat(chunks, length).toString("utf8")));
-    if (result.success) return result.data;
-  } catch {
-    // Malformed JSON and interrupted uploads are not forwarded.
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function upstream(
-  socketPath: string,
-  method: string,
-  path: string,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-  body?: string,
-): Promise<IncomingMessage> {
-  return new Promise((resolve, reject) => {
-    const outgoing = request({ socketPath, method, path, headers, signal, agent: false }, resolve);
-    outgoing.once("error", reject);
-    outgoing.setTimeout(10_000, () => outgoing.destroy(new Error("Table request timed out")));
-    outgoing.end(body);
-  });
 }
 
 function upstreamError(status: number): Response {
@@ -106,53 +49,44 @@ export async function forwardPlayer(req: Request, endpoint: keyof typeof routes)
   const route = routes[endpoint];
   if (req.method !== route.method) return error(405, "not_found");
 
-  const browser = browserOrigin();
-  const socketPath = process.env.TABLE_SOCKET_PATH;
-  if (!browser || !socketPath || !isAbsolute(socketPath)) {
-    console.error("[table-web] The player socket or local browser origin is not configured");
-    return error(503, "internal_error");
-  }
-  const origin = req.headers.get("origin");
-  const fetchSite = req.headers.get("sec-fetch-site");
-  if (
-    req.headers.get("host") !== browser.host ||
-    (origin !== null && origin !== browser.origin) ||
-    (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") ||
-    (route.method === "POST" && origin !== browser.origin)
-  ) return error(403, "forbidden");
+  const connection = tableConnection(req, endpoint === "events" ? "text/event-stream" : "application/json");
+  if ("status" in connection) return error(connection.status, connection.status === 403 ? "forbidden" : "internal_error");
 
   const query = new URL(req.url).searchParams;
-  const headers: Record<string, string> = {
-    Host: browser.host,
-    Accept: endpoint === "events" ? "text/event-stream" : "application/json",
-  };
-  if (origin !== null) headers.Origin = origin;
-  let path: string = route.path;
-  let body: string | undefined;
-  let commandKey: string | undefined;
+  const selected = new URLSearchParams();
+  const adventures = query.getAll("adventure");
+  const selections = query.getAll("selection");
+  if (adventures.length || selections.length) {
+    if (adventures.length !== 1 || selections.length !== 1 ||
+      !isLibraryId(adventures[0]) || !isSelection(selections[0])
+    ) return error(400, "invalid_request");
+    selected.set("adventure", adventures[0]);
+    selected.set("selection", selections[0]);
+  }
 
   if (endpoint === "events") {
     const values = query.getAll("after");
     const lastId = req.headers.get("last-event-id");
-    if (query.size !== values.length || values.length > 1 ||
-      values.some((value) => !validCursor(value)) ||
+    if (values.length > 1 || values.some((value) => !validCursor(value)) ||
       (lastId !== null && !validCursor(lastId))
     ) return error(400, "invalid_request");
-    if (values.length) path += `?after=${values[0]}`;
-    if (lastId !== null) headers["Last-Event-ID"] = lastId;
-  } else if (query.size) {
-    return error(400, "invalid_request");
-  } else if (endpoint === "commands") {
-    const command = await readCommand(req);
-    if (!command) return error(400, "invalid_request");
-    commandKey = command.key;
-    body = JSON.stringify(command);
-    headers["Content-Type"] = "application/json";
-    headers["Content-Length"] = String(Buffer.byteLength(body));
+    if (values.length) selected.set("after", values[0]);
+    if (lastId !== null) connection.headers["Last-Event-ID"] = lastId;
+  }
+  if (query.size !== selected.size) return error(400, "invalid_request");
+  const path = selected.size ? `${route.path}?${selected}` : route.path;
+
+  let body: string | undefined;
+  let commandKey: string | undefined;
+  if (endpoint === "commands") {
+    const command = PlayerCommandSchema.safeParse(await readJsonRequest(req, commandLimit));
+    if (!command.success) return error(400, "invalid_request");
+    commandKey = command.data.key;
+    body = JSON.stringify(command.data);
   }
 
   try {
-    const response = await upstream(socketPath, route.method, path, headers, req.signal, body);
+    const response = await requestTable(connection, route.method, path, req.signal, { body, idleTimeoutMs: 10_000 });
     if (response.statusCode !== route.status) {
       response.destroy();
       const status = response.statusCode ?? 502;
@@ -167,15 +101,12 @@ export async function forwardPlayer(req: Request, endpoint: keyof typeof routes)
       }
       response.socket.setTimeout(0);
       // Forward only this dedicated, schema-projected player feed. Canceling it detaches the viewer.
-      const stream = Readable.toWeb(response) as ReadableStream<Uint8Array>;
-      return new Response(stream, {
+      return new Response(responseStream(response), {
         headers: { ...noStore, "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" },
       });
     }
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of response) chunks.push(chunk);
-    const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const value = await readJsonResponse(response);
     if (endpoint === "snapshot") {
       return Response.json(PlayerSnapshotSchema.parse(value), { headers: noStore });
     }

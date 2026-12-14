@@ -1,0 +1,300 @@
+import { createHash } from "node:crypto";
+import {
+  LibraryAdventureSchema, LibraryCommandSchema, LibraryDraftSchema, LibraryIndexSchema,
+  LibraryOpenSchema, type LibraryCommand, type LibraryDraft,
+} from "@corvran/shared";
+import { fitsOpeningTurn } from "../game/cast";
+import { openAdventure, providerFor } from "../launcher/adventure";
+import { allowsArtwork, LaunchError, type LaunchConfig } from "../launcher/config";
+import { allowedRequest, createPlayerApp } from "../player-api";
+import { discoverSystems } from "../table/systems";
+import { createArtwork } from "./art";
+import { converse, InvalidSessionZeroProposal, SessionZeroLimit } from "./creation";
+import { discoverLegacy, importLegacy, LegacyTooLarge } from "./legacy";
+import { newGame, openSaves, type Summary } from "./saves";
+
+type Active = {
+  id: string;
+  selection: string;
+  illustrating: boolean;
+  game: Awaited<ReturnType<typeof openAdventure>>;
+};
+type Chat = Extract<LibraryCommand, { kind: "chat" }>;
+type Save = Extract<LibraryCommand, { kind: "import" | "create" }>;
+
+const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const overBudget = "The world and character sheet are too large for this Table. Shorten them before trying again.";
+
+// The artwork store accepts hyphenated IDs only. This reserved form is longer
+// than any legal profile ID and cannot collide with a generated save UUID.
+function artworkId(id: string) {
+  return id.includes("_") ? `profile-${createHash("sha256").update(id).digest("hex")}` : id;
+}
+
+class Rejected extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+function failure(status: number, error: string) {
+  return Response.json({ error }, { status, headers });
+}
+
+async function parseCommand(request: Request) {
+  if (request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") return;
+  const reader = request.body?.getReader();
+  if (!reader) return;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.length;
+    if (size > 1024 * 1024) {
+      await reader.cancel();
+      return;
+    }
+    chunks.push(chunk.value);
+  }
+  return LibraryCommandSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
+}
+
+export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
+  const { library, authority, browserOrigin } = config;
+  if (!library) throw new LaunchError("Missing Table library profile");
+  const { sources, root, testRoot } = library;
+  const directories = config.game.packageDirectories;
+  const systems = await discoverSystems(directories);
+  const saves = await openSaves(config);
+  const art = createArtwork(root);
+  let active: Active | undefined;
+  let writes = Promise.resolve();
+  const player = createPlayerApp({
+    authority, browserOrigin,
+    select(id, selection) {
+      if (active?.id === id && active.selection === selection) return active.game.session;
+    },
+  });
+
+  function entry(id: string) {
+    const found = saves.data.adventures.find((item) => item.id === id);
+    if (!found) throw new Rejected(404, "Adventure not found.");
+    return found;
+  }
+
+  function checkSystem(system: string) {
+    if (!systems.some((item) => item.id === system)) throw new Rejected(400, "Select an installed system.");
+  }
+
+  // An optional artwork failure must not make the save itself unplayable or
+  // report a failed creation after its draft has already been consumed.
+  function unavailableArt(item: Summary) {
+    console.error("[table-daemon] Library artwork unavailable");
+    return LibraryAdventureSchema.parse({ ...item, art: { enabled: false, status: "failed", version: null } });
+  }
+
+  async function describe(item: Summary) {
+    try {
+      const { artStyle, ...state } = await art.settings(artworkId(item.id), item.artStyle);
+      return LibraryAdventureSchema.parse({ ...item, artStyle, art: state });
+    } catch {
+      return unavailableArt(item);
+    }
+  }
+
+  async function update(item: Summary) {
+    const { data } = saves;
+    await saves.commit({ ...data, adventures: data.adventures.map((old) => old.id === item.id ? item : old) });
+  }
+
+  async function retire() {
+    const previous = active;
+    active = undefined; // Revoke admission before the first await, including on same-save reopen.
+    await previous?.game.close();
+  }
+
+  async function select(item: Summary, signal: AbortSignal) {
+    const options = await saves.load(item);
+    const adventure = await describe(item);
+    signal.throwIfAborted();
+    await retire();
+    const game = await openAdventure(config, options, signal, {
+      enabled: () => active?.id === item.id && active.illustrating,
+      onPublishedScene: (scene) => art.updateScene(artworkId(item.id), scene),
+    });
+    try {
+      const lastPlayed = new Date().toISOString();
+      const selected = LibraryOpenSchema.parse({
+        adventure: { ...adventure, lastPlayed }, selection: crypto.randomUUID(),
+      });
+      await update({ ...item, lastPlayed });
+      signal.throwIfAborted();
+      const illustrating = adventure.art.enabled && allowsArtwork(testRoot);
+      active = { id: item.id, selection: selected.selection, game, illustrating };
+      game.start();
+      return selected;
+    } catch (error) {
+      active = undefined;
+      await game.close();
+      throw error;
+    }
+  }
+
+  function editing({ id, revision }: { id: string; revision: number }) {
+    const { draft } = saves.data;
+    if (!draft || draft.id !== id || draft.revision !== revision) {
+      throw new Rejected(409, "The draft has changed. Refresh the library.");
+    }
+    return draft;
+  }
+
+  async function chat(command: Chat, signal: AbortSignal) {
+    const { draft, chatKeys } = saves.data;
+    const index = chatKeys.indexOf(command.key);
+    if (index >= 0) {
+      if (draft?.id === command.id && index === command.revision &&
+        draft.messages[index * 2]?.text === command.message) return draft;
+      throw new Rejected(409, "This message key has already been used.");
+    }
+    const before = editing(command);
+    if (before.messages.length >= 200) throw new Rejected(422, "The conversation is full.");
+    const location = await providerFor(config, root, before.system, signal, "session-zero");
+    if (!location) throw new Rejected(503, "Session Zero needs an available subscription.");
+    let next: LibraryDraft;
+    try {
+      next = LibraryDraftSchema.parse(await converse(before, command.message, location.provider, signal, directories));
+    } finally {
+      await location.close();
+    }
+    signal.throwIfAborted();
+    await saves.commit({ ...saves.data, draft: next, chatKeys: [...chatKeys, command.key] });
+    return next;
+  }
+
+  async function save(command: Save) {
+    const creating = command.kind === "create";
+    const system = creating ? editing(command).system : command.system;
+    checkSystem(system);
+    const contents = creating ? { sheet: command.sheet, world: command.world }
+      : await importLegacy(sources, command.legacyId);
+    if (!contents) throw new Rejected(404, "This legacy adventure cannot be imported.");
+    const item: Summary = {
+      id: crypto.randomUUID(), title: command.title, system, character: command.character,
+      artStyle: command.artStyle, lastPlayed: null,
+    };
+    const limits = config.mode === "test-provider" ? config.provider : undefined;
+    if (!await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
+      throw new Rejected(413, overBudget);
+    }
+    await saves.prepare(item.id, contents);
+    await saves.commit({
+      ...saves.data, adventures: [...saves.data.adventures, item],
+      ...(creating ? { draft: null, chatKeys: [] } : {}),
+    });
+    if (!command.artEnabled) return describe(item);
+    return configure(item, true, command.artStyle).catch(() => unavailableArt(item));
+  }
+
+  async function configure(item: Summary, enabled: boolean, style: string) {
+    const { artStyle, ...state } = await art.configure(artworkId(item.id), enabled, style);
+    return LibraryAdventureSchema.parse({ ...item, artStyle, art: state });
+  }
+
+  async function change(command: LibraryCommand, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if ((("artEnabled" in command && command.artEnabled) || (command.kind === "art" && command.enabled))
+      && !allowsArtwork(testRoot)) {
+      throw new Rejected(422, "Artwork generation is not available in this fixture.");
+    }
+    switch (command.kind) {
+      case "begin": {
+        if (saves.data.draft) throw new Rejected(409, "There is already an unfinished draft.");
+        checkSystem(command.system);
+        const draft = LibraryDraftSchema.parse({
+          id: crypto.randomUUID(), revision: 0, system: command.system,
+          title: "", character: "", sheet: "", world: "", artStyle: "", messages: [],
+        });
+        await saves.commit({ ...saves.data, draft, chatKeys: [] });
+        return draft;
+      }
+      case "chat": return chat(command, signal);
+      case "discard":
+        editing(command);
+        await saves.commit({ ...saves.data, draft: null, chatKeys: [] });
+        return { ok: true };
+      case "create":
+      case "import": return save(command);
+      case "art": {
+        // The artwork store owns both the visible settings and the render
+        // inputs. A settings edit must not also commit the library manifest.
+        const item = entry(command.id);
+        const result = await configure(item, command.enabled, command.artStyle);
+        if (active?.id === item.id) active.illustrating = result.art.enabled;
+        return result;
+      }
+      case "open": return select(entry(command.id), signal);
+    }
+  }
+
+  async function read(params: URLSearchParams) {
+    if (params.size) {
+      const id = params.get("art");
+      const version = params.get("version");
+      if (params.size !== 2 || !id || !version || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(version)) {
+        return failure(400, "Invalid image request.");
+      }
+      return art.image(artworkId(entry(id).id), version);
+    }
+    const { adventures, draft } = saves.data;
+    const [items, legacy] = await Promise.all([Promise.all(adventures.map(describe)), discoverLegacy(sources)]);
+    return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems, legacy }), { headers });
+  }
+
+  async function handle(request: Request) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/library") return player.fetch(request);
+    if (!allowedRequest(request, authority, browserOrigin)) return failure(403, "Request not allowed.");
+    let action: string = request.method;
+    try {
+      if (request.method === "GET") return await read(url.searchParams);
+      if (request.method !== "POST") return failure(405, "Method not allowed.");
+      const command = !url.search && await parseCommand(request).catch(() => undefined);
+      if (!command) return failure(400, "Invalid library command.");
+      action = command.kind;
+      const signal = AbortSignal.any([shutdown, request.signal, AbortSignal.timeout(85_000)]);
+      // Validate revisions and resolve identities *inside* the same queue as publication.
+      const result = writes.then(() => change(command, signal));
+      writes = result.then(() => {}, () => {});
+      const body = await result;
+      console.log(`[table-daemon] Library ${action} completed`);
+      return Response.json(body, { headers });
+    } catch (error) {
+      if (error instanceof SessionZeroLimit) {
+        console.warn(`[table-daemon] Library chat exceeded the Session Zero ${error.limit} limit`);
+        return failure(413, error.message);
+      }
+      if (error instanceof InvalidSessionZeroProposal) {
+        console.warn("[table-daemon] Library chat rejected an invalid Session Zero proposal");
+        return failure(422, "The Game Master couldn't apply that update. Try a shorter message or ask for one change at a time.");
+      }
+      if (error instanceof LegacyTooLarge) return failure(413, overBudget);
+      if (error instanceof Rejected) return failure(error.status, error.message);
+      const detail = error instanceof LaunchError ? `: ${error.message}` : "";
+      console.error(`[table-daemon] Library ${action} failed${detail}`);
+      return failure(503, "The library could not complete the request.");
+    }
+  }
+
+  async function close() {
+    try {
+      await writes;
+      await retire();
+    } finally {
+      try {
+        await art.close();
+      } finally {
+        saves.close();
+      }
+    }
+  }
+  return { fetch: handle, close };
+}

@@ -69,7 +69,10 @@ export class RoleDispatch {
     const parsed = tableTool.safeParse(input);
     if (!parsed.success) return rejected("Invalid Table tool call");
     const tool = parsed.data;
-    if (!this.tools.has(tool.name)) return rejected("Tool is not available to this role");
+    // Artwork is metadata on a provider GM batch, not an in-memory Table call.
+    if (tool.name === "update_scene_art" || !this.tools.has(tool.name)) {
+      return rejected("Tool is not available to this role");
+    }
 
     switch (tool.name) {
       case "ask_gm": {

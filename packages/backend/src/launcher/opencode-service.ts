@@ -93,22 +93,27 @@ async function connect(signal: AbortSignal): Promise<OpenCodeClient> {
   throw new LaunchError(`The local OpenCode service is not responding or is incompatible. ${serviceHelp}`);
 }
 
-function modelBudget({ limit }: ModelInfo, system: string) {
+export type ProviderPurpose = "gameplay" | "session-zero";
+
+function modelBudget({ limit }: ModelInfo, system: string, purpose: ProviderPurpose) {
   const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
   if (!limit || !positive(limit.context) || !positive(limit.output) || (limit.input !== undefined && !positive(limit.input))) {
     throw new LaunchError(`The OpenCode default model has invalid token limits. ${modelHelp}`);
   }
-  const outputTokens = Math.min(512, limit.output);
-  const inputTokens = Math.min(limit.context - outputTokens, limit.input ?? limit.context);
-  const contextTokens = inputTokens + outputTokens;
-  if (inputTokens <= 768 || (system === "apocrypha" && contextTokens < 32768)) {
+  const outputTokens = Math.min(purpose === "session-zero" ? 4096 : 512, limit.output);
+  // Session Zero can trade unused output space for more input, but not
+  // beyond a model's independent input limit.
+  const inputTokens = limit.input ?? limit.context;
+  const contextTokens = Math.min(limit.context, inputTokens + outputTokens);
+  if (Math.min(inputTokens, contextTokens - Math.min(512, outputTokens)) <= 768
+    || (system === "apocrypha" && contextTokens < 32768)) {
     throw new LaunchError("The OpenCode default model has too little context for this Table. Select a larger default model in OpenCode.");
   }
-  return { outputTokens, contextTokens };
+  return { outputTokens, contextTokens, inputTokens };
 }
 
 async function defaultModel(
-  client: OpenCodeClient, location: { directory: string }, system: string, signal: AbortSignal,
+  client: OpenCodeClient, location: { directory: string }, system: string, signal: AbortSignal, purpose: ProviderPurpose,
 ) {
   const request = { signal };
   const selected = await client.model.default({ location }, request);
@@ -132,10 +137,12 @@ async function defaultModel(
     || active.method !== "oauth" || active.status !== undefined) {
     throw new LaunchError(`The default model is not connected to a signed-in OpenCode subscription. ${modelHelp}`);
   }
-  return { model: id, ...modelBudget(model, system) };
+  return { model: id, ...modelBudget(model, system, purpose) };
 }
 
-export async function openNativeProvider(root: string, system: string, signal: AbortSignal) {
+export async function openNativeProvider(
+  root: string, system: string, signal: AbortSignal, purpose: ProviderPurpose = "gameplay",
+) {
   signal.throwIfAborted();
   const client = await connect(signal);
   signal.throwIfAborted();
@@ -163,7 +170,7 @@ export async function openNativeProvider(root: string, system: string, signal: A
     await prepareRoleService(service, request).catch(() => {
       throw new LaunchError("Could not load the isolated Table role plugin in OpenCode. Use a compatible OpenCode 2.5.1 service and rerun ./setup.");
     });
-    const model = await defaultModel(client, location, system, request);
+    const model = await defaultModel(client, location, system, request, purpose);
     console.log("[table-daemon] OpenCode role plugin and subscription model ready");
     return { provider: { ...model, service }, close };
   } catch (error) {

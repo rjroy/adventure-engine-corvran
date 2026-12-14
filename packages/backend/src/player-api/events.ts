@@ -1,7 +1,7 @@
 import { PlayerEventSchema } from "@corvran/shared";
 import type { Context } from "hono";
-import { streamSSE } from "hono/streaming";
-import type { PlayerGame } from "./index";
+import { streamSSE, type SSEStreamingApi } from "hono/streaming";
+import type { PlayerGame, PlayerSession } from "./index";
 
 const heartbeatIntervalMs = 1_000;
 const keepAlive = ": keep-alive\n\n";
@@ -21,11 +21,17 @@ export function cursorFromRequest(params: URLSearchParams, lastEventId?: string)
   return lastEventId === undefined ? queryCursor : parseCursor(lastEventId);
 }
 
-export function streamPlayerEvents(c: Context, game: PlayerGame, after: number): Response {
+export function streamPlayerEvents(c: Context, game: PlayerGame, after: number, session?: PlayerSession): Response {
   const viewer = new AbortController();
-  const signal = AbortSignal.any([c.req.raw.signal, viewer.signal]);
+  const signals = [c.req.raw.signal, viewer.signal];
+  if (session) signals.push(session.signal);
+  const signal = AbortSignal.any(signals);
   const events = game.events(after, signal);
-  const response = streamSSE(c, async (stream) => {
+  const response = streamSSE(c, (stream) => {
+    const work = serve(stream);
+    return session?.track(work) ?? work;
+  });
+  async function serve(stream: SSEStreamingApi) {
     let heartbeat: ReturnType<typeof setTimeout> | undefined;
     const stopHeartbeat = () => clearTimeout(heartbeat);
     const disconnect = () => {
@@ -68,7 +74,7 @@ export function streamPlayerEvents(c: Context, game: PlayerGame, after: number):
       signal.removeEventListener("abort", disconnect);
       viewer.abort();
     }
-  });
+  }
   response.headers.set("Cache-Control", "no-store");
   return response;
 }

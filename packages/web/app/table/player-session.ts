@@ -10,7 +10,7 @@ import {
 } from "@corvran/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Connection = "loading" | "live" | "reconnecting" | "unavailable";
+type Connection = "loading" | "live" | "reconnecting" | "unavailable" | "selection-required";
 type PlaybackCheckpoints = {
   paused: number;
   playing: number;
@@ -42,7 +42,14 @@ function withoutRepeats(snapshot: PlayerSnapshot): PlayerSnapshot {
   };
 }
 
-export function usePlayer() {
+function playerUrl(endpoint: string, selection: string, after?: number) {
+  const query = new URLSearchParams(selection);
+  if (after !== undefined) query.set("after", String(after));
+  const search = query.toString();
+  return `/api/player/${endpoint}${search ? `?${search}` : ""}`;
+}
+
+export function usePlayer(selection: string) {
   const [projection, setProjection] = useState<{ view: PlayerSnapshot; checkpoints: PlaybackCheckpoints } | null>(null);
   const [connection, setConnection] = useState<Connection>("loading");
   const [reload, setReload] = useState(0);
@@ -90,7 +97,7 @@ export function usePlayer() {
 
     function subscribe() {
       if (signal.aborted || !current.current) return;
-      const source = new EventSource(`/api/player/events?after=${current.current.cursor}`);
+      const source = new EventSource(playerUrl("events", selection, current.current.cursor));
       feed = source;
       source.onopen = () => {
         retryIn = 750;
@@ -102,7 +109,9 @@ export function usePlayer() {
         // Native reconnects retain Last-Event-ID. Start a new stream only when the browser gives up.
         if (source.readyState === EventSource.CLOSED) {
           source.close();
-          retry(subscribe);
+          // An EventSource error does not expose its HTTP status. A selected
+          // route needs a snapshot to distinguish an expired selection from a dropped feed.
+          retry(selection ? load : subscribe);
         }
       };
       source.addEventListener("player", (message: MessageEvent<string>) => {
@@ -139,7 +148,14 @@ export function usePlayer() {
     async function load() {
       const requestId = ++snapshotRequests.current;
       try {
-        const response = await fetch("/api/player/snapshot", { signal, cache: "no-store" });
+        const response = await fetch(playerUrl("snapshot", selection), { signal, cache: "no-store" });
+        if (signal.aborted) return;
+        if (response.status === 400 || response.status === 404 || response.status === 409) {
+          current.current = null;
+          setProjection(null);
+          setConnection("selection-required");
+          return;
+        }
         if (!response.ok) throw new Error("Snapshot unavailable");
         const snapshot = PlayerSnapshotSchema.parse(await response.json());
         if (signal.aborted) return;
@@ -160,7 +176,7 @@ export function usePlayer() {
       feed?.close();
       clearTimeout(timer);
     };
-  }, [reload]);
+  }, [reload, selection]);
 
   return {
     view: projection?.view ?? null,
@@ -185,7 +201,7 @@ type Attempt = {
   onAccept?: () => void;
 };
 
-export function useCommand(refresh: () => void, playbackSync?: PlaybackSync) {
+export function useCommand(refresh: () => void, selection: string, playbackSync?: PlaybackSync) {
   const [submission, setSubmission] = useState<Submission | null>(null);
   const inFlight = useRef<AbortController | null>(null);
   const uncertain = useRef<Attempt | null>(null);
@@ -211,7 +227,7 @@ export function useCommand(refresh: () => void, playbackSync?: PlaybackSync) {
     inFlight.current = controller;
     setSubmission({ status: "sending", intent: attempt.command.intent });
     try {
-      const response = await fetch("/api/player/commands", {
+      const response = await fetch(playerUrl("commands", selection), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(attempt.command),

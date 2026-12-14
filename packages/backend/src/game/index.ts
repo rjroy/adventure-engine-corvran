@@ -10,6 +10,10 @@ import { humanView, playerFeed } from "./player";
 export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll"> & {
   adventureID: string;
   store: Store;
+  sceneArtwork?: {
+    enabled: () => boolean;
+    onPublishedScene: (scene: string) => void;
+  };
 } & ({ provider: OpenCodeProvider; offline?: never } | { offline: true; provider?: never });
 
 export interface GameTable extends Pick<Table, "inspect" | "humanView" | "systemView" | "step"> {
@@ -23,11 +27,14 @@ const conflict = { ok: false, reason: "Command conflicts with the current game" 
 /** The caller owns the exclusive store. Manual stepping and the player-driven
  * pump share the same durable boundaries, never two independent schedulers. */
 export async function openGame(options: OpenGameOptions) {
-  const { adventureID, store, provider } = options;
+  const { adventureID, store, provider, sceneArtwork } = options;
   if (!adventureID.trim()) throw new Error("Missing adventure identity");
   const shutdown = new AbortController();
   let committed: GameRecord;
   let staged: TurnProgress | undefined;
+  // Artwork choices are ephemeral. Neither a rollback nor a restored
+  // checkpoint may reissue a scene render.
+  let selectedScene: string | undefined;
   let activation: Parameters<NonNullable<OpenTableOptions["onActivation"]>>[0] | undefined;
   let active: Promise<string | null> | undefined;
   let writes = Promise.resolve();
@@ -45,9 +52,14 @@ export async function openGame(options: OpenGameOptions) {
     });
     return result;
   }
-  const cast = provider && openCast(provider, adventureID, () => committed, (progress) => { staged = progress; });
+  const cast = provider && openCast(
+    provider, adventureID, () => committed, (progress) => { staged = progress; }, sceneArtwork?.enabled,
+  );
   const runtime = {
-    runAgent: cast && ((turn: Activation): Promise<void> => cast.runAgent(turn, live)),
+    runAgent: cast && (async (turn: Activation) => {
+      const scene = await cast.runAgent(turn, live);
+      if (!turn.signal.aborted) selectedScene = scene;
+    }),
     packageDirectories: options.packageDirectories,
     random: options.random,
     activationBudget: options.activationBudget,
@@ -158,11 +170,14 @@ export async function openGame(options: OpenGameOptions) {
     // persist a pause or a roll while the SDK is working.
     const run = await serialize(() => {
       staged = undefined;
+      selectedScene = undefined;
       activation = undefined;
       return Promise.resolve({ result: live.step() });
     });
     const actor = await run.result;
     return serialize(async () => {
+      const scene = activation?.outcome === "committed" ? selectedScene : undefined;
+      const priorInboxSize = scene ? humanView(committed.state).inbox.length : 0;
       const state = live.inspect();
       const next = { ...committed, state };
       if (activation?.outcome === "committed") {
@@ -176,6 +191,16 @@ export async function openGame(options: OpenGameOptions) {
         next.progress = staged;
       }
       await save(next);
+      // Only a newly published human observation from this activation can
+      // authorize the excerpt. No draft, Narrator source, or replay is read.
+      if (scene && humanView(committed.state).inbox.slice(priorInboxSize)
+        .some(({ kind, text }) => kind === "observation" && text.includes(scene))) {
+        try {
+          if (sceneArtwork?.enabled()) sceneArtwork.onPublishedScene(scene);
+        } catch {
+          console.error("[game] Could not queue published scene artwork");
+        }
+      }
       if (activation) {
         try {
           options.onActivation?.(activation);

@@ -1,0 +1,11 @@
+.image {
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 600ms ease-out;
+}
+
+.image[data-loaded="true"] { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .image { transition: none; }
+}

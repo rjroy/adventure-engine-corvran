@@ -3,7 +3,10 @@ import { existsSync, lstatSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { PlayerReceiptSchema, PlayerSnapshotSchema, type PlayerCommand } from "@corvran/shared";
+import {
+  LibraryDraftSchema, LibraryOpenSchema, PlayerReceiptSchema, PlayerSnapshotSchema,
+  type LibraryCommand, type PlayerCommand,
+} from "@corvran/shared";
 import type { JsonValue } from "@opencode/client";
 import { fallback, Service } from "@opencode/client/service";
 import type { OpenCode } from "@opencode/sdk";
@@ -16,6 +19,13 @@ const sandbox = "/usr/bin/bwrap";
 const providerID = "openai";
 const defaultModel = "gpt-6.2-sol";
 const alternateModel = "gpt-6.2-astra";
+const adventureID = "native-login-test";
+const system = "d20";
+const systemPackage = join(checkout, "plugins", "d20-system");
+const gameplayBudget = 512;
+// Exercise a model ceiling above the proposal's cost but below Session Zero's allowance.
+const modelOutputLimit = 900;
+const setupOutputTokens = 800;
 // These URLs are matched by the injected transport, never fetched.
 const providerBase = "https://api.openai.com/v1";
 const localDiscoveryProbes = new Set([
@@ -30,6 +40,15 @@ const serviceAuth = { type: "basic", username: "opencode", password: servicePass
 const basicHeader = Service.headers({ url: browserOrigin, auth: serviceAuth })?.authorization;
 const question = "Which door did the courier use?";
 const answer = "The courier used the blue door.";
+const setupMessage = "Let's plan a d20 adventure about a canal courier.";
+const proposal = {
+  reply: "Does this capture the world you want to play in?",
+  title: "The Bellward Route",
+  character: "Lark",
+  sheet: "Lark carries sealed letters through the old canal locks.",
+  world: "The wardens ring a bell before the last lock closes at dusk. ".repeat(25).trim(),
+  artStyle: "Ink and wash",
+};
 
 function containsCredential(output: string): boolean {
   return [accessToken, refreshToken, servicePassword, basicHeader, basicHeader?.slice("Basic ".length)]
@@ -40,23 +59,24 @@ function safeOutput(output: string): string {
   return containsCredential(output) ? "[output withheld: contains a synthetic credential]" : output;
 }
 
-function completion(requestID: string) {
+function completion(
+  call: { name: "gm_turn" | "session_zero"; input: object } | undefined,
+  outputTokens: number,
+) {
   const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model: defaultModel };
+  const delta = call ? {
+    role: "assistant",
+    tool_calls: [{
+      index: 0,
+      id: "call_fixture",
+      type: "function",
+      function: { name: call.name, arguments: JSON.stringify(call.input) },
+    }],
+  } : { role: "assistant", content: "The proposal did not fit." };
   const frames = [
-    { ...envelope, choices: [{ index: 0, finish_reason: null, delta: {
-      role: "assistant",
-      tool_calls: [{
-        index: 0,
-        id: "call_fixture",
-        type: "function",
-        function: {
-          name: "gm_turn",
-          arguments: JSON.stringify({ calls: JSON.stringify([{ name: "answer", request: requestID, text: answer }]) }),
-        },
-      }],
-    } }] },
-    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-      usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 } },
+    { ...envelope, choices: [{ index: 0, finish_reason: null, delta }] },
+    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "length" }],
+      usage: { prompt_tokens: 20, completion_tokens: outputTokens, total_tokens: 20 + outputTokens } },
   ];
   return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`, {
     headers: { "content-type": "text/event-stream" },
@@ -69,7 +89,7 @@ async function startHost(fetch: NonNullable<OpenCode.CreateOptions["fetch"]>) {
     type: "chat",
     package: "@ai-sdk/openai-compatible",
     capabilities: { tools: true, input: ["text"], output: ["text"] },
-    limit: { context: 32_768, output: 512 },
+    limit: { context: 32_768, output: modelOutputLimit },
   };
   return OpenCode.create({
     app: { version: "2.5.1" },
@@ -153,20 +173,20 @@ function serveSdk(host: OpenCode.Interface) {
   });
 }
 
-async function playerRequest(path: string, command?: PlayerCommand): Promise<Response> {
-  return fetch(`${browserOrigin}/player/${path}`, {
+async function tableRequest(path: string, command?: LibraryCommand | PlayerCommand, timeout = 1_500): Promise<Response> {
+  return fetch(`${browserOrigin}${path}`, {
     unix: join(process.cwd(), "table.sock"),
     method: command === undefined ? "GET" : "POST",
     headers: { Origin: browserOrigin, ...(command && { "Content-Type": "application/json" }) },
     body: command === undefined ? undefined : JSON.stringify(command),
-    signal: AbortSignal.timeout(1_500),
+    signal: AbortSignal.timeout(timeout),
   });
 }
 
-async function readPlayer(response: Response, status: number): Promise<unknown> {
+async function readTable(response: Response, status: number, detail = "Unexpected Table response"): Promise<unknown> {
   const body = await response.text();
-  assert.ok(!containsCredential(body + JSON.stringify([...response.headers])), "Player response leaked a credential");
-  assert.equal(response.status, status);
+  assert.ok(!containsCredential(body + JSON.stringify([...response.headers])), "Table response leaked a credential");
+  assert.equal(response.status, status, `${detail}: ${body}`);
   return JSON.parse(body);
 }
 
@@ -203,7 +223,8 @@ async function signInFixture(host: OpenCode.Interface) {
 
 async function runTable() {
   const pendingAnswer = Promise.withResolvers<string>();
-  let usedConnectedDefault = false;
+  let gameplayOutputBudget: number | undefined;
+  let setupOutputBudget: number | undefined;
   let unexpectedTransport = false;
   await using host = await startHost(async (input, init) => {
     const request = new Request(input, init);
@@ -225,11 +246,32 @@ async function runTable() {
     }
     assert.ok(request.headers.get("authorization") === `Bearer ${accessToken}`, "SDK did not use the saved login");
     const body = await request.text();
-    assert.ok(body.includes(question) && body.includes('"gm_turn"'), "Expected the GM's question and tool grant");
-    const { model } = JSON.parse(body) as { model?: string };
+    const { model, tools, max_tokens, max_completion_tokens } = JSON.parse(body) as {
+      model: string;
+      tools: { function: { name: string } }[];
+      max_tokens?: number;
+      max_completion_tokens?: number;
+    };
     assert.ok(model === defaultModel, "SDK did not use the configured default model");
-    usedConnectedDefault = true;
-    return completion(await pendingAnswer.promise);
+    const budget = max_tokens ?? max_completion_tokens;
+    assert.ok(typeof budget === "number" && Number.isSafeInteger(budget) && budget > 0,
+      "Provider request did not set a positive output budget");
+    const grants = tools.map((tool) => tool.function.name);
+    if (grants.includes("session_zero")) {
+      assert.deepEqual(grants, ["session_zero"]);
+      assert.ok(body.includes(setupMessage), "Expected the player's Session Zero message");
+      setupOutputBudget = budget;
+      // A capped model cannot complete this tool call below its scripted cost.
+      if (budget < setupOutputTokens) return completion(undefined, budget);
+      return completion({ name: "session_zero", input: proposal }, setupOutputTokens);
+    }
+    assert.deepEqual(grants, ["gm_turn"]);
+    assert.ok(body.includes(question), "Expected the GM's question");
+    gameplayOutputBudget = budget;
+    return completion({
+      name: "gm_turn",
+      input: { calls: JSON.stringify([{ name: "answer", request: await pendingAnswer.promise, text: answer }]) },
+    }, 4);
   });
   await signInFixture(host);
 
@@ -244,7 +286,7 @@ async function runTable() {
 
     const daemon = Bun.spawn([process.execPath, "--no-install", "--no-env-file", tableEntry], {
       env: fixtureEnvironment(process.cwd()), stdin: "ignore", stdout: "pipe", stderr: "pipe",
-      signal: AbortSignal.timeout(35_000), killSignal: "SIGKILL",
+      signal: AbortSignal.timeout(60_000), killSignal: "SIGKILL",
     });
     const logs = Promise.all([new Response(daemon.stdout).text(), new Response(daemon.stderr).text()])
       .then((parts) => parts.join("\n"));
@@ -257,10 +299,15 @@ async function runTable() {
         assert.ok(performance.now() < deadline, "Timed out waiting for Table startup");
         await Bun.sleep(25);
       }
-      const before = PlayerSnapshotSchema.parse(await readPlayer(await playerRequest("snapshot"), 200));
+      const opened = LibraryOpenSchema.parse(await readTable(await tableRequest("/library", {
+        kind: "open", id: adventureID,
+      }, 25_000), 200));
+      const selection = new URLSearchParams({ adventure: opened.adventure.id, selection: opened.selection });
+      const snapshotPath = `/player/snapshot?${selection}`;
+      const before = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
       assert.equal(before.floor, "human");
       const key = crypto.randomUUID();
-      const receipt = PlayerReceiptSchema.parse(await readPlayer(await playerRequest("commands", {
+      const receipt = PlayerReceiptSchema.parse(await readTable(await tableRequest(`/player/commands?${selection}`, {
         key, expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
       }), 202));
       assert.equal(receipt.key, key);
@@ -269,13 +316,30 @@ async function runTable() {
 
       const turnDeadline = performance.now() + 15_000;
       for (;;) {
-        const snapshot = PlayerSnapshotSchema.parse(await readPlayer(await playerRequest("snapshot"), 200));
+        const snapshot = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
         assert.notEqual(snapshot.floor, "paused", safeOutput(snapshot.pauseReason ?? "Game paused during the GM turn"));
         if (snapshot.transcript.some((delivery) => delivery.kind === "answer" && delivery.text === answer)) break;
         assert.ok(performance.now() < turnDeadline, "Timed out waiting for the GM's answer");
         await Bun.sleep(25);
       }
-      assert.ok(usedConnectedDefault, "No turn reached the default model with the saved credential");
+      assert.equal(gameplayOutputBudget, gameplayBudget, "Gameplay must retain its output budget");
+
+      const draft = LibraryDraftSchema.parse(await readTable(await tableRequest("/library", {
+        kind: "begin", system,
+      }), 200));
+      assert.equal(draft.system, system);
+      const response = await tableRequest("/library", {
+        kind: "chat", key: crypto.randomUUID(), id: draft.id, revision: draft.revision, message: setupMessage,
+      }, 25_000);
+      const updated = LibraryDraftSchema.parse(await readTable(response, 200,
+        `Expected a complete ${setupOutputTokens}-token Session Zero proposal (requested budget: ${setupOutputBudget ?? "none"})`));
+      assert.ok(setupOutputBudget !== undefined && setupOutputBudget <= modelOutputLimit,
+        "Session Zero must not request more output than the model advertises");
+      const { reply, ...fields } = proposal;
+      assert.deepEqual(updated, {
+        ...draft, ...fields, revision: draft.revision + 1,
+        messages: [{ role: "user", text: setupMessage }, { role: "assistant", text: reply }],
+      });
     } finally {
       // Unblock a fixture call if the daemon accepted the question but the test
       // failed before releasing the scripted reply.
@@ -304,7 +368,8 @@ function fixtureEnvironment(cwd: string) {
     GIT_CONFIG_NOSYSTEM: "1",
     TABLE_SOCKET_PATH: join(cwd, "table.sock"),
     TABLE_BROWSER_ORIGIN: browserOrigin,
-    TABLE_CONFIG_PATH: join(cwd, "table.json"),
+    TABLE_CONFIG_PATH: join(cwd, "profile", "library.json"),
+    TABLE_LIBRARY_ROOT: join(cwd, "profile"),
   };
 }
 
@@ -322,20 +387,21 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
 } else {
   test.skipIf(process.platform !== "linux" || !existsSync(sandbox)
     || lstatSync("/etc/opencode", { throwIfNoEntry: false }) !== undefined)(
-    "uses the discovered OpenCode login and default model for a real Table turn", async () => {
-      const tmp = existsSync("/tmp/opencode") ? "/tmp/opencode" : "/tmp";
-      const cwd = await mkdtemp(join(tmp, "corvran-login-"));
+    "uses the native OpenCode login with distinct gameplay and Session Zero budgets", async () => {
+      const cwd = await mkdtemp("/tmp/opencode/corvran-login-");
       try {
         const env = fixtureEnvironment(cwd);
-        const adventureRoot = join(cwd, "adventure");
+        const adventureRoot = join(env.TABLE_LIBRARY_ROOT, "adventure");
+        await mkdir(env.TABLE_LIBRARY_ROOT, { mode: 0o700 });
         await Promise.all([
           env.HOME, env.PATH, env.XDG_CONFIG_HOME, env.XDG_DATA_HOME,
           env.XDG_CACHE_HOME, env.XDG_STATE_HOME, env.XDG_RUNTIME_DIR, adventureRoot,
         ].map((path) => mkdir(path, { mode: 0o700 })));
         await writeFile(env.TABLE_CONFIG_PATH, JSON.stringify({
-          adventureID: "native-login-test",
+          adventureID,
           adventureRoot,
-          system: "freeform",
+          system,
+          packageDirectories: [systemPackage],
           participants: [
             { id: "gm", name: "GM", role: "gm", controller: "agent" },
             { id: "player", name: "Player", role: "character", controller: "human" },
@@ -353,7 +419,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
           process.execPath, "--no-install", "--no-env-file", import.meta.path, "--fixture-host",
         ], {
           cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-          signal: AbortSignal.timeout(50_000), killSignal: "SIGKILL",
+          signal: AbortSignal.timeout(70_000), killSignal: "SIGKILL",
         });
         const [code, stdout, stderr] = await Promise.all([
           fixture.exited, new Response(fixture.stdout).text(), new Response(fixture.stderr).text(),
@@ -364,6 +430,6 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
-    }, 55_000,
+    }, 75_000,
   );
 }

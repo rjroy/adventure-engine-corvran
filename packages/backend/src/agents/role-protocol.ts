@@ -1,5 +1,37 @@
 import { z } from "zod";
-import { tableTool, type Tool } from "../table/protocol";
+import { sceneArtTool, tableTool, type Tool } from "../table/protocol";
+
+const characterNameLimit = 120;
+export const sessionZeroReplyLimit = 1000;
+const narrativeEdit = z.string().trim().refine((text) => !text.startsWith("+=") || text.slice(2).trim().length > 0);
+
+// The wire proposal is not the saved draft. Session Zero validates the size
+// after applying edits against the current revision so it can report overflow.
+const sessionZeroProposal = z.strictObject({
+  title: z.string().max(120),
+  character: z.string().max(characterNameLimit),
+  sheet: narrativeEdit,
+  world: narrativeEdit,
+  artStyle: z.string().max(240),
+  reply: z.string().trim().min(1).max(sessionZeroReplyLimit),
+});
+
+const sessionZeroBiographySpill = sessionZeroProposal.extend({
+  // Require a sentence or paragraph boundary inside the text, not just an overlong label.
+  character: z.string().trim().min(characterNameLimit + 1)
+    .regex(/(?:\p{L}{2}[.!?]["'”’)]?\s+|\n\s*\n)\S/u),
+});
+
+export function readSessionZeroProposal(input: unknown) {
+  const ordinary = sessionZeroProposal.safeParse(input);
+  if (ordinary.success) return { ...ordinary.data, biography: "" };
+
+  const spill = sessionZeroBiographySpill.safeParse(input);
+  if (!spill.success) return;
+  const { character: biography, sheet, ...fields } = spill.data;
+  // Keep the misplaced prose and leave the saved name unchanged.
+  return { ...fields, character: "", sheet, biography };
+}
 
 export const roleTools = {
   ask_gm: { description: "Ask the GM a private question.", fields: ["question"] },
@@ -21,22 +53,55 @@ export const roleTools = {
     description: "Save the replacement private continuity for this role.",
     fields: ["text"],
   },
+  session_zero: {
+    description: `Propose Session Zero edits and keep the player-facing reply brief (at most ${sessionZeroReplyLimit} characters). Put only the chosen name in character. Put biography, aliases and traits in sheet. For sheet and world, prefix new prose with += to append it; other nonempty text replaces the field. Use an empty string for unchanged or undecided fields.`,
+    fields: sessionZeroProposal.keyof().options,
+  },
 } as const;
 
 export type RoleTool = keyof typeof roleTools;
 
 const roleTool = z.custom<RoleTool>((name) => typeof name === "string" && Object.hasOwn(roleTools, name));
 const batch = z.array(tableTool).min(1).max(64);
+const rawBatch = z.array(z.unknown()).min(1).max(64);
+const sceneArtMarker = z.object({ name: z.literal("update_scene_art") });
+type TableOperation = Exclude<Tool, { name: "update_scene_art" }>;
 
-export function turnCalls(input: unknown): Tool[] {
+function decodeCalls(input: unknown): unknown {
   const { calls } = z.object({ calls: z.string() }).strict().parse(input);
-  return batch.parse(JSON.parse(calls));
+  return JSON.parse(calls);
+}
+
+function gameplayCalls(input: unknown): TableOperation[] {
+  return batch.parse(input).map((call) => {
+    if (call.name === "update_scene_art") throw new Error("Artwork selection is only available in GM batches");
+    return call;
+  });
+}
+
+export function characterTurn(input: unknown): TableOperation[] {
+  return gameplayCalls(decodeCalls(input));
+}
+
+export function gmTurn(input: unknown) {
+  const operations: unknown[] = [];
+  const selections: unknown[] = [];
+  for (const call of rawBatch.parse(decodeCalls(input))) {
+    if (sceneArtMarker.safeParse(call).success) selections.push(call);
+    else operations.push(call);
+  }
+  // Malformed or multiple art selections don't invalidate otherwise valid gameplay.
+  // Count every selection before parsing so a malformed second one can't be ignored.
+  const choice = selections.length === 1 ? sceneArtTool.safeParse(selections[0]) : undefined;
+  return { calls: gameplayCalls(operations), scene: choice?.success ? choice.data.scene : undefined };
 }
 
 export function validInput(name: RoleTool, input: unknown): boolean {
+  if (name === "session_zero") return readSessionZeroProposal(input) !== undefined;
   if (name === "gm_turn" || name === "character_turn") {
     try {
-      turnCalls(input);
+      if (name === "gm_turn") gmTurn(input);
+      else characterTurn(input);
       return true;
     } catch {
       return false;
@@ -56,7 +121,10 @@ export function validInput(name: RoleTool, input: unknown): boolean {
 export const rolePrompt = z.strictObject({
   instructions: z.string().min(1),
   context: z.string().min(1),
-  grants: z.array(roleTool).max(Object.keys(roleTools).length).readonly(),
+  grants: z.array(roleTool).max(Object.keys(roleTools).length).readonly().refine(
+    (grants) => !grants.includes("session_zero") || grants.length === 1,
+    "Session Zero cannot be combined with other tools",
+  ),
   model: z.string().min(1),
   contextTokens: z.number().int().positive().safe(),
   outputTokens: z.number().int().positive().safe(),

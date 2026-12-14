@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { RoleDispatch } from "../agents/opencode";
-import { turnCalls, type RoleTool } from "../agents/role-protocol";
+import { gmTurn, type RoleTool } from "../agents/role-protocol";
 import type { Activation, TableState, Tool } from "../table";
 
 export type AskRole = (grants: readonly RoleTool[], instructions: string, context: string) =>
@@ -50,7 +50,7 @@ export async function runNarration(turn: Activation, state: TableState, budget: 
     const priorAccounts = human?.inbox.filter(({ kind }) => kind === "observation").map(({ text }) => text) ?? [];
     const context = withContinuity({ request, world: state.world, observations }, priorAccounts, clarificationPrompt, budget);
     const proposal = await ask(["gm_turn"], clarificationPrompt, context);
-    const [reply, ...rest] = turnCalls(proposal.input);
+    const { calls: [reply, ...rest] } = gmTurn(proposal.input);
     if (rest.length || (reply.name !== "answer" && reply.name !== "refuse") || reply.request !== request.id) {
       throw new Error("Denied Narrator clarification reply");
     }

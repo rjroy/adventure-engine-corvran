@@ -1,6 +1,33 @@
 .page {
+  position: relative;
+  isolation: isolate;
   min-height: 100dvh;
   background: linear-gradient(155deg, var(--bg-elevated), var(--bg-base) 34rem);
+}
+
+.page[data-selected] {
+  --bg-base: #161f32;
+  --bg-surface: #192437;
+  --bg-elevated: #293449;
+  --accent-hover: #ffe4ac;
+  --accent-border: #695d59;
+  --font-serif: "Palatino Linotype", "Book Antiqua", Palatino, "URW Palladio L", Georgia, serif;
+}
+
+.atmosphere {
+  position: absolute;
+  inset: 5.5rem 0 auto;
+  height: clamp(18rem, 49vw, 34rem);
+  z-index: -1;
+  opacity: .22;
+  mask-image: linear-gradient(#000 5%, #000 24%, transparent);
+  pointer-events: none;
+}
+
+.atmosphereStatus {
+  margin-bottom: .75rem;
+  font-size: .9rem;
+  color: var(--text-secondary);
 }
 
 .header {

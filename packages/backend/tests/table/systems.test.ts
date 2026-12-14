@@ -1,9 +1,39 @@
 import { describe, expect, test } from "bun:test";
+import { resolveSystem } from "../../src/table/systems";
 import { openTable } from "./driver";
 import { drain, type PackageFixture } from "./contract";
 import { openLibrary } from "./library";
 
 describe("Table system selection", () => {
+  for (const { id, name, dice, sheet } of [
+    { id: "d20", name: /d20/i, dice: [{ label: "d20", sides: 20 }], sheet: /proficiency bonus/i },
+    {
+      id: "daggerheart", name: /daggerheart/i,
+      dice: [{ label: "hope", sides: 12 }, { label: "fear", sides: 12 }], sheet: /evasion/i,
+    },
+  ]) {
+    test(`discovers ${id} with its own check dice and scoped references`, async () => {
+      const system = await resolveSystem(id);
+      expect(system.id).toBe(id);
+      expect(system.checkDice).toEqual(dice);
+      for (const role of ["gm", "character"] as const) {
+        expect(system.introduction(role)).toMatch(name);
+        expect(system.introduction(role)).not.toContain("mcp__corvran__roll_dice");
+        expect(system.reference(role, "character-sheet")).toMatch(sheet);
+      }
+
+      const characterRefs = new Set(system.references("character").map((ref) => ref.id));
+      const privateRefs = system.references("gm").filter((ref) => !characterRefs.has(ref.id));
+      expect(privateRefs.length).toBeGreaterThan(0);
+      for (const { id: refId, text } of privateRefs) {
+        expect(system.reference("gm", refId)).toBe(text);
+        expect(system.reference("character", refId)).toBeNull();
+      }
+      expect(system.references("narrator")).toEqual([]);
+      expect(system.reference("narrator", "character-sheet")).toBeNull();
+    });
+  }
+
   test("explicit freeform needs no package", async () => {
     const table = await openLibrary(openTable, { system: "freeform", packages: [] });
     expect((await table.submit({ kind: "wait" })).ok).toBe(true);

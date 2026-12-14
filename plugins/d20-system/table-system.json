@@ -1,0 +1,15 @@
+{
+  "id": "d20",
+  "name": "d20 System",
+  "description": "Heroic fantasy using a single d20 for uncertain checks.",
+  "version": 1,
+  "bootstrap": "table/bootstrap.md",
+  "introductions": { "character": "table/player.md" },
+  "capabilities": ["dice"],
+  "checkDice": [{ "label": "d20", "sides": 20 }],
+  "references": [
+    { "id": "player-rules", "path": "table/player-rules.md", "roles": ["gm", "character"] },
+    { "id": "character-sheet", "path": "table/character-sheet.md", "roles": ["gm", "character"] },
+    { "id": "gm-rules", "path": "table/gm-rules.md", "roles": ["gm"] }
+  ]
+}

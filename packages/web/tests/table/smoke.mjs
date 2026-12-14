@@ -108,8 +108,8 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   const firstSnapshot = playerResponse("snapshot");
   // Diagnose a wrong landing page before waiting for the Table API.
   void firstSnapshot.catch(() => {});
-  const navigation = await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
-  assert.equal(navigation?.status(), 200, "GET / must open the playable Table");
+  const navigation = await page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" });
+  assert.equal(navigation?.status(), 200, "GET /table must open the direct-config Table");
   await expect(page.getByRole("heading", { name: "The Table", level: 1 })).toBeVisible();
   const initial = await readPlayerResponse(await firstSnapshot, 200);
   assert.equal(initial.character.id, "kael");
@@ -361,7 +361,7 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
   const resume = page.getByRole("button", { name: "Resume", exact: true });
   const snapshotUrl = `${origin}/api/player/snapshot`;
 
-  await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" });
   await expect.poll(async () => (await fixture.inspect()).views[0]?.after).toBe("16");
   await oldest.scrollIntoViewIfNeeded();
   await expect(oldest).toBeInViewport({ ratio: 0.9 });
@@ -417,7 +417,7 @@ async function exercisePausedSave(page, fixture, origin) {
 
   const [response] = await Promise.all([
     page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
-    page.goto(`${origin}/`, { waitUntil: "domcontentloaded" }),
+    page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" }),
   ]);
   const saved = await readPlayerResponse(response, 200);
   assert.equal(saved.floor, "paused");
@@ -481,7 +481,7 @@ async function exercisePauseFromComposer(page, fixture, origin) {
 
   const [opened] = await Promise.all([
     page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
-    page.goto(`${origin}/`, { waitUntil: "domcontentloaded" }),
+    page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" }),
   ]);
   const initial = await readPlayerResponse(opened, 200);
   assert.equal(initial.floor, "human");

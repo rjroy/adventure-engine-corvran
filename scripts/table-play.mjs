@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { get } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { backend, checkDotenv, checkPrerequisites, localEnv, repo, run, selectedEnv, StartupError, web } from "./table-common.mjs";
@@ -56,10 +56,10 @@ async function waitForHealth({ authority, socketPath, port, signal }) {
     signal.throwIfAborted();
     if (!daemonReady) {
       daemonReady = (await statusOf({
-        socketPath, path: "/player/snapshot", headers: { Host: authority },
+        socketPath, path: "/library", headers: { Host: authority },
       }, signal)) === 200;
     }
-    if (daemonReady && (await statusOf({ host, port, path: "/api/player/snapshot" }, signal)) === 200) {
+    if (daemonReady && (await statusOf({ host, port, path: "/api/library" }, signal)) === 200) {
       const status = await statusOf({ host, port, path: "/" }, signal);
       if (status === 200 || [301, 302, 303, 307, 308].includes(status)) {
         signal.throwIfAborted();
@@ -69,7 +69,7 @@ async function waitForHealth({ authority, socketPath, port, signal }) {
     if (performance.now() >= deadline) {
       throw new StartupError(daemonReady
         ? "The daemon is ready, but the web Table did not pass its health check. Rerun ./setup and ./play."
-        : "The daemon did not serve a player snapshot. Check the daemon's messages above, then retry ./play.");
+        : "The daemon did not serve the adventure library. Check the daemon's messages above, then retry ./play.");
     }
     await sleep(150, undefined, { signal });
   }
@@ -180,6 +180,10 @@ await run("play", async () => {
       ...localEnv,
       ...tableEnv,
       TABLE_CONFIG_PATH: config,
+      TABLE_LIBRARY_ROOT: dirname(config),
+      ...Object.fromEntries(Object.entries(selectedEnv("CORVRAN_HOME", "ADVENTURES_PATH"))
+        .filter(([, path]) => path).map(([name, path]) => [name, resolve(path)])),
+      ...(!fixture ? selectedEnv("CODEX_HOME") : {}),
       ...(fixture ? { CORVRAN_TEST_FIXTURE: "1" } : {}),
     };
 

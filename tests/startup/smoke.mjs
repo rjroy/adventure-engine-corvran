@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { constants, existsSync } from "node:fs";
 import {
-  access, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, statfs, symlink, writeFile,
+  access, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -13,7 +13,6 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
-const tmp = existsSync("/tmp/opencode") ? "/tmp/opencode" : "/tmp";
 const interrupted = new AbortController();
 const children = new Set();
 const exec = promisify(execFile);
@@ -113,13 +112,32 @@ function request(url, options) {
   });
 }
 
-async function snapshot(origin) {
-  const response = await request(`${origin}/api/player/snapshot`);
+async function library(origin) {
+  const response = await request(`${origin}/api/library`);
   if (response.status !== 200) {
     await response.body?.cancel();
     if ([502, 503].includes(response.status)) return;
-    assert.fail(`Table snapshot returned HTTP ${response.status}`);
+    assert.fail(`Adventure library returned HTTP ${response.status}`);
   }
+  return response.json();
+}
+
+async function openAdventure(origin, id) {
+  const response = await request(`${origin}/api/library`, {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" },
+    body: JSON.stringify({ kind: "open", id }),
+  });
+  assert.equal(response.status, 200, `Opening the installed sample returned HTTP ${response.status}`);
+  const { adventure, selection } = await response.json();
+  assert.equal(adventure.id, id);
+  assert.match(selection, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+  return new URLSearchParams({ adventure: id, selection }).toString();
+}
+
+async function snapshot(origin, query) {
+  const response = await request(`${origin}/api/player/snapshot?${query}`);
+  assert.equal(response.status, 200, `Selected Table snapshot returned HTTP ${response.status}`);
   return response.json();
 }
 
@@ -129,48 +147,45 @@ async function startTable(checkout, env) {
     assertRunning(run);
     return run.output.match(/(?:^|\s)(http:\/\/127\.0\.0\.1:[1-9]\d{0,4})\/?(?=\s)/)?.[1];
   });
-  const initial = await waitFor("the same-origin player snapshot", 30_000, async () => {
+  const catalog = await waitFor("the same-origin adventure library", 30_000, async () => {
     assertRunning(run);
     try {
-      return await snapshot(origin);
+      return await library(origin);
     } catch (error) {
       // The announced HTTP listener can still be coming up.
       if (!(error instanceof TypeError) || error.cause?.code !== "ECONNREFUSED") throw error;
     }
   });
+  const sample = catalog.adventures.find(({ id }) => id === "council-library");
+  assert.ok(sample, "The installed sample must be in the catalog before opening it");
+  const query = await openAdventure(origin, sample.id);
+  const initial = await snapshot(origin, query);
   assert.equal(initial.version, 1);
   assert.ok(initial.character.id && initial.character.name, "Expected a playable character");
   assert.equal(initial.floor, "human");
   assert.equal(initial.pending, false);
   assert.ok(Number.isSafeInteger(initial.sceneRevision) && initial.sceneRevision >= 0);
   assert.ok(Number.isSafeInteger(initial.cursor) && initial.cursor >= 0);
-  return { run, origin, initial };
+  return { run, origin, initial, query };
 }
 
-async function assertTableRoot(origin, note) {
+async function assertLibraryRoot(origin, note) {
   const root = await request(`${origin}/`);
-  let page = root;
-  if ([301, 302, 303, 307, 308].includes(root.status)) {
-    const location = root.headers.get("location");
-    await root.body?.cancel();
-    assert.ok(location, "The root redirect must name a destination");
-    assert.equal(new URL(location, origin).href, `${origin}/table`, "The root must stay on the Table origin");
-    page = await request(`${origin}/table`);
-  }
-  assert.equal(page.status, 200, "The root must serve the Table");
-  assert.match(page.headers.get("content-type") ?? "", /^text\/html\b/);
-  const html = await page.text();
-  assert.match(html, /<h1[^>]*>The Table<\/h1>/);
-  assert.ok(!html.includes(note), "A private note must not appear in the page shell");
+  assert.equal(root.status, 200, "The root must serve the library rather than redirecting into a save");
+  assert.match(root.headers.get("content-type") ?? "", /^text\/html\b/);
+  assert.ok(!(await root.text()).includes(note), "A private note must not appear in the page shell");
+  const catalog = await library(origin);
+  assert.ok(catalog, "The adventure library must remain available after opening a save");
+  assert.ok(!JSON.stringify(catalog).includes(note), "A private note must not appear in the catalog");
 
   const legacy = await request(`${origin}/api/daemon/adventures`);
   await legacy.body?.cancel();
   assert.ok(legacy.status >= 400, "The legacy adventures API must not be available");
 }
 
-async function saveNote(origin, initial, text) {
+async function saveNote(origin, query, initial, text) {
   const key = randomUUID();
-  const response = await request(`${origin}/api/player/commands`, {
+  const response = await request(`${origin}/api/player/commands?${query}`, {
     method: "POST",
     headers: { Origin: origin, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" },
     body: JSON.stringify({
@@ -182,8 +197,8 @@ async function saveNote(origin, initial, text) {
   assert.equal(receipt.key, key);
   assert.equal(receipt.status, "accepted");
   await waitFor("the committed note", 10_000, async () => {
-    const current = await snapshot(origin);
-    if (current?.memory.includes(text)) {
+    const current = await snapshot(origin, query);
+    if (current.memory.includes(text)) {
       assert.deepEqual(current.memory, [text]);
       assert.ok(!JSON.stringify(current.transcript).includes(text), "The note must stay out of the transcript");
       return true;
@@ -213,7 +228,8 @@ async function copyCheckout(source, checkout) {
   const { stdout } = await exec("git", [
     "--no-optional-locks", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     "play", "setup", "package.json", "bun.lock", "bunfig.toml", "tsconfig.json",
-    "scripts", "packages/backend", "packages/shared", "packages/web", "plugins/apocrypha-system",
+    "scripts", "packages/backend", "packages/shared", "packages/web",
+    "plugins/apocrypha-system", "plugins/d20-system", "plugins/daggerheart-system",
   ], { cwd: source, maxBuffer: 8 * 1024 * 1024, signal: interrupted.signal });
   await mkdir(checkout, { mode: 0o700 });
   for (const path of new Set(stdout.split("\0").filter(Boolean))) {
@@ -296,10 +312,7 @@ async function isolatedEnvironment(dir, deniedProxy) {
 async function main() {
   assert.equal(process.platform, "linux", "The Table launcher requires Linux");
   const source = await realpath(repo);
-  const { files, ffree } = await statfs(tmp);
-  // Package extraction needs many inodes even when tmpfs has room in bytes.
-  const scratch = files > 0 && ffree < 100_000 ? "/var/tmp" : tmp;
-  const dir = await mkdtemp(join(scratch, "table-startup-"));
+  const dir = await mkdtemp("/tmp/opencode/table-startup-");
   let blockedConnections = 0;
   // Clients honoring proxy variables cannot accidentally reach a registry or provider.
   const deny = createServer((socket) => {
@@ -323,8 +336,8 @@ async function main() {
     await runSetup(checkout, env, lockfile);
     const first = await startTable(checkout, env);
     assert.deepEqual(first.initial.memory, [], "A disposable profile must start with no notes");
-    await assertTableRoot(first.origin, note);
-    await saveNote(first.origin, first.initial, note);
+    await assertLibraryRoot(first.origin, note);
+    await saveNote(first.origin, first.query, first.initial, note);
     await stopTable(first.run);
 
     await runSetup(checkout, env, lockfile);
@@ -332,12 +345,15 @@ async function main() {
     assert.deepEqual(second.initial.character, first.initial.character, "Relaunch must restore the same character");
     assert.deepEqual(second.initial.memory, [note], "The private note must survive stopping, setup, and relaunching");
     assert.ok(!JSON.stringify(second.initial.transcript).includes(note), "The restored note must stay out of the transcript");
-    await assertTableRoot(second.origin, note);
+    const stale = await request(`${second.origin}/api/player/snapshot?${first.query}`);
+    await stale.body?.cancel();
+    assert.ok(stale.status >= 400 && stale.status < 500, "Relaunch must reject the old selection");
+    await assertLibraryRoot(second.origin, note);
     await stopTable(second.run);
 
     assert.ok(!existsSync(opened), "./play invoked a browser opener despite TABLE_NO_BROWSER=1");
     assert.equal(blockedConnections, 0, "./setup or ./play attempted external traffic");
-    console.log("Startup smoke passed: setup, Table root, and private note after setup and relaunch.");
+    console.log("Startup smoke passed: setup, library root, and private note after reopening the sample.");
   } catch (error) {
     for (const { command, output } of children) console.error(`${command} output:\n${output}`);
     if (blockedConnections) console.error(`Blocked ${blockedConnections} outbound proxy connection(s).`);
@@ -346,6 +362,7 @@ async function main() {
     try {
       await Promise.all([...children].map(cleanup));
       await rm(dir, { recursive: true, force: true });
+      await assert.rejects(lstat(dir), { code: "ENOENT" });
     } finally {
       if (deny.listening) await new Promise((resolve) => deny.close(resolve));
       process.off("SIGINT", onInterrupt);

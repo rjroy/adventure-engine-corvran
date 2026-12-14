@@ -5,14 +5,14 @@ Monorepo with three packages: `packages/shared`, `packages/backend`, `packages/w
 ## Architecture
 
 - Daemon-first: the backend is the application, web is just a client
-- The [Table daemon](packages/backend/src/table-daemon.ts) owns the game. See [Table internals](docs/table.md) for the runtime, OpenCode service requirements, and player transport.
-- The [player API factory](packages/backend/src/player-api/index.ts) takes a game dependency. The [Next.js player proxy](packages/web/app/api/player/forward.ts) forwards the allowlisted routes over the Table socket.
+- The [Table daemon](packages/backend/src/table-daemon.ts) owns the adventure library and the active game. See [Table internals](docs/table.md) for the runtime, subscription requirements, and transport.
+- Next.js proxies only the [library](packages/web/app/api/library/route.ts) and [player](packages/web/app/api/player/forward.ts) routes over the Table socket. The [player API factory](packages/backend/src/player-api/index.ts) supports a library selection or a direct game.
 - [OpenCode service discovery and model selection](packages/backend/src/launcher/opencode-service.ts) are separate from [role execution](packages/backend/src/agents/role-service.ts).
-- [Shared Zod schemas](packages/shared/src/player.ts) in `@corvran/shared` define the player API for both backend and web. [Table tool schemas](packages/backend/src/table/protocol.ts) are separate.
+- Shared Zod schemas in `@corvran/shared` define the [library](packages/shared/src/library.ts) and [player](packages/shared/src/player.ts) APIs. [Table tool schemas](packages/backend/src/table/protocol.ts) are separate.
 
 ## Testing
 
-- Use `bun test` for all tests
+- Use `bun test` for Bun suites. See [Table tests](docs/testing/table.md) for the Node startup and browser harnesses.
 - **Do not use `mock.module()`** - it causes infinite loops in bun and creates brittle tests
 - Use dependency injection: pass dependencies as parameters, not imports
 - Tests live alongside source in `tests/` directories within each package
@@ -21,12 +21,12 @@ Monorepo with three packages: `packages/shared`, `packages/backend`, `packages/w
 
 See [Table save location](docs/table.md#save-location) for the persistent profile. The launch scripts manage the private Unix socket.
 
-Plugins remain in the repo (`plugins/`) since they're application code, not user data.
+Rules packages are application code discovered under `plugins/`, not user data.
 
 ## Development
 
 - Follow the [launch guide](docs/USAGE.md) and invoke `./play` directly.
-- Root `bun run dev` and `bun run start` are compatibility aliases for `./play`. Both launch the production Table, not a Next.js dev server.
+- Root `bun run dev` and `bun run start` are compatibility aliases for `./play`. Both launch the production Adventure Library, not a Next.js dev server.
 - `bun run build` typechecks, then builds web for production.
 
 ## Building

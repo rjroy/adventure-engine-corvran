@@ -47,9 +47,16 @@ export type HumanCommand = z.infer<typeof humanCommand>;
 export type HumanIntent = HumanCommand["intent"];
 
 const targetedText = z.strictObject({ to: participantId, text });
+export const sceneArtLimit = 600;
+export const sceneArtExcerpt = text.max(sceneArtLimit);
+export const sceneArtTool = z.strictObject({
+  name: z.literal("update_scene_art"),
+  scene: sceneArtExcerpt,
+});
 
 export const tableTool = z.discriminatedUnion("name", [
   targetedText.extend({ name: z.literal("observe") }),
+  sceneArtTool,
   z.strictObject({ name: z.literal("answer"), request: id, text }),
   z.strictObject({ name: z.literal("refuse"), request: id, reason: text }),
   z.strictObject({

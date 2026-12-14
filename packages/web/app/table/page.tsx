@@ -1,9 +1,12 @@
 "use client";
 
-import type { PlayerDelivery, PlayerIntent, PlayerSnapshot } from "@corvran/shared";
+import { LibraryAdventureSchema, LibraryOpenSchema, type PlayerDelivery, type PlayerIntent, type PlayerSnapshot } from "@corvran/shared";
 import Image from "next/image";
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import ReactMarkdown from "react-markdown";
+import { TableAtmosphere } from "./table-atmosphere";
 import { awaitingUpdate, narrationFallbackId, useCommand, usePlayer, type Submission } from "./player-session";
 import styles from "./table.module.css";
 
@@ -22,10 +25,61 @@ const deliveryLabels = {
 } satisfies Record<PlayerDelivery["kind"], string>;
 
 export default function TablePage() {
-  const { view, playbackSync, connection, refresh } = usePlayer();
-  const turn = useCommand(refresh);
-  const playback = useCommand(refresh, playbackSync);
-  const journal = useCommand(refresh);
+  return <Suspense fallback={<TableNotice loading />}><TableRoute /></Suspense>;
+}
+
+function TableRoute() {
+  const params = useSearchParams();
+  const adventures = params.getAll("adventure");
+  const selections = params.getAll("selection");
+  if (!adventures.length && !selections.length) return <PlayableTable playerQuery="" />;
+
+  if (adventures.length !== 1 || selections.length !== 1) return <TableNotice />;
+  const adventure = LibraryAdventureSchema.shape.id.safeParse(adventures[0]);
+  const selection = LibraryOpenSchema.shape.selection.safeParse(selections[0]);
+  if (!adventure.success || !selection.success) return <TableNotice />;
+  const playerQuery = new URLSearchParams({ adventure: adventure.data, selection: selection.data }).toString();
+  return <PlayableTable key={playerQuery} playerQuery={playerQuery} adventureId={adventure.data} />;
+}
+
+function TableIdentity() {
+  return (
+    <div className={styles.identity}>
+      <Image src="/logo.png" width={36} height={36} alt="" className={styles.mark} />
+      <div>
+        <p className={styles.eyebrow}>Adventure Engine of Corvran</p>
+        <h1>The Table</h1>
+      </div>
+    </div>
+  );
+}
+
+function TableNotice({ loading = false }: { loading?: boolean }) {
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (!loading) title.current?.focus(); }, [loading]);
+  return (
+    <main className={styles.page}>
+      <header className={styles.header}><TableIdentity /></header>
+      <div className={styles.workspace}>
+        <div className={styles.play}>
+          {loading ? <p role="status">Connecting to the Table</p> : (
+            <section className={styles.playback} aria-labelledby="table-selection">
+              <h2 id="table-selection" tabIndex={-1} ref={title}>Open an adventure from the library</h2>
+              <p className={styles.pauseReason}>This Table link is no longer active or is missing a selection. Your place is saved.</p>
+              <Link href="/" className={styles.quietButton}>Return to library</Link>
+            </section>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; playerQuery: string }) {
+  const { view, playbackSync, connection, refresh } = usePlayer(playerQuery);
+  const turn = useCommand(refresh, playerQuery);
+  const playback = useCommand(refresh, playerQuery, playbackSync);
+  const journal = useCommand(refresh, playerQuery);
   const [mode, setMode] = useState(0);
   const [draft, setDraft] = useState("");
   const [change, setChange] = useState("");
@@ -127,33 +181,33 @@ export default function TablePage() {
   const pauseReason = paused && !resuming ? view.pauseReason ?? "Select Resume to continue." : undefined;
   const playbackButtonDisabled = changingPlayback || (paused && !isLive);
 
+  if (connection === "selection-required") return <TableNotice />;
+
   return (
-    <main className={styles.page}>
+    <main className={styles.page} data-selected={adventureId ? true : undefined}>
       <header className={styles.header}>
-        <div className={styles.identity}>
-          <Image src="/logo.png" width={36} height={36} alt="" className={styles.mark} />
-          <div>
-            <p className={styles.eyebrow}>Adventure Engine of Corvran</p>
-            <h1>The Table</h1>
-          </div>
-        </div>
-        {view && (
+        <TableIdentity />
+        {(view || adventureId) && (
           <div className={styles.headerActions}>
-            <span className={styles.character}>Playing as <strong>{view.character.name}</strong></span>
-            <button
-              type="button"
-              className={styles.quietButton}
-              ref={journalButton}
-              aria-expanded={journalOpen}
-              onClick={() => journalOpen ? closeJournal() : setJournalOpen(true)}
-            >
-              Private journal
-            </button>
+            {adventureId && <Link href="/" className={styles.quietButton}>Library</Link>}
+            {view && <>
+              <span className={styles.character}>Playing as <strong>{view.character.name}</strong></span>
+              <button
+                type="button"
+                className={styles.quietButton}
+                ref={journalButton}
+                aria-expanded={journalOpen}
+                onClick={() => journalOpen ? closeJournal() : setJournalOpen(true)}
+              >
+                Private journal
+              </button>
+            </>}
           </div>
         )}
       </header>
       <div className={styles.workspace}>
         <div className={styles.play}>
+          {view && adventureId && <TableAtmosphere adventureId={adventureId} />}
           <section ref={playbackPanel} className={styles.playback} aria-label="Playback" data-attention={paused || resuming}>
             <div className={styles.rail}>
               <p role="status" className={styles.floor} data-floor={view?.floor}>

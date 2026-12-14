@@ -1,6 +1,6 @@
 # Table tests
 
-Run from the repository root on Linux with glibc and an accessible `/proc`. Install the locked workspace dependencies with `bun install --frozen-lockfile`; the OpenCode client, SDK, and plugin are pinned to 2.5.1. Tests that load the SDK in isolation need a host without `/etc/opencode`. See [startup tests](startup.md) for the `./setup` and `./play` checks and [Table internals](../table.md) for the library and wire contracts.
+Run from the repository root on Linux with glibc, an accessible `/proc`, and writable `/tmp/opencode` for test fixtures. Install the locked workspace dependencies with `bun install --frozen-lockfile`; the OpenCode client, SDK, and plugin are pinned to 2.5.1. Tests that load the SDK in isolation need a host without `/etc/opencode`. See [startup tests](startup.md) for the `./setup` and `./play` checks and [Table internals](../table.md) for the library and wire contracts.
 
 ## Scripted Table and system packages
 
@@ -8,7 +8,18 @@ Run from the repository root on Linux with glibc and an accessible `/proc`. Inst
 bun test packages/backend/tests/table
 ```
 
-The [driver](../../packages/backend/tests/table/driver.ts) calls the production Table library with scripted agents instead of a model. Normal play loads bundled Apocrypha; invalid packages use isolated directories and the same resolver. The [test contract](../../packages/backend/tests/table/contract.ts) describes fixture vocabulary, not HTTP endpoints. The scripts exercise actual tool dispatch and assert on real requests, deliveries, private memory, floor changes, and check receipts. `inspect()` is a trusted audit surface; agent activations and system views are scoped to the participant's permissions.
+The [driver](../../packages/backend/tests/table/driver.ts) calls the production Table runtime with scripted agents instead of a model. [System tests](../../packages/backend/tests/table/systems.test.ts) check discovery of Apocrypha, d20 System, and Daggerheart, their dice and scoped references, and rejection of invalid packages from isolated directories. The [test contract](../../packages/backend/tests/table/contract.ts) describes fixture vocabulary, not HTTP endpoints. The scripts exercise actual tool dispatch and assert on real requests, deliveries, private memory, floor changes, and check receipts. `inspect()` is a trusted audit surface; agent activations and system views are scoped to the participant's permissions.
+
+## Adventure library
+
+```sh
+bunx tsc --build packages/shared
+bun test packages/backend/tests/library
+```
+
+The [catalog tests](../../packages/backend/tests/library/catalog.test.ts) exercise the real daemon socket with disposable profiles. They check that the original Table save is listed, imports include directly referenced Markdown without copying unsafe or unrelated files, and an oversized setup leaves the draft and list of saves unchanged. The [handoff test](../../packages/backend/tests/library/handoff.test.ts) uses a loopback model fixture to draft an adventure, resume after restart, save reviewed edits, and play a turn in the selected save.
+
+The [artwork tests](../../packages/backend/tests/library/art.test.ts) use a test-owned `codex` executable. They check opt-in, rejection of API-key and missing logins, no automatic retries or fallback, and rejection of unsafe staging and invalid output. They also check that the filtered scene description reaches Codex through standard input without incidental actions. They do not use a real Codex login or generate live images.
 
 ## Durable storage
 
@@ -30,7 +41,7 @@ bun test packages/backend/tests/launcher
 
 The [player API transport tests](../../packages/backend/tests/player-api/player-api.test.ts) call Hono directly with a fake game bound to one human. They check route restrictions, framing and replay, viewer cancellation, and sanitized errors. The [rules tests](../../packages/backend/tests/player-api/rules.test.ts) use real Table games to verify the player rules projection. Neither exercises the Next socket proxy.
 
-The [daemon launcher tests](../../packages/backend/tests/launcher/table-daemon.test.ts) make real HTTP requests over the daemon's private Unix socket. With `TABLE_OFFLINE=1` they test host and origin restrictions, socket permissions, second-launch rejection, and stale socket reclaim after `SIGKILL`. That mode uses a fresh temporary save per launch. A separate `CORVRAN_TEST_FIXTURE=1` case keeps a disposable save across a relaunch and checks that the private journal survives without a provider. Use the fixture flag only in tests under an isolated, disposable profile. The [missing service test](../../packages/backend/tests/launcher/opencode-service.test.ts) also verifies that normal startup fails with OpenCode guidance, not a request for provider credentials, when no managed service is available.
+The [daemon launcher tests](../../packages/backend/tests/launcher/table-daemon.test.ts) make real HTTP requests over the daemon's private Unix socket. With `TABLE_OFFLINE=1` they test host and origin restrictions, socket permissions, second-launch rejection, and stale socket reclaim after `SIGKILL`. That mode uses a fresh temporary save per launch. A separate `CORVRAN_TEST_FIXTURE=1` case keeps a disposable save across a relaunch and checks that the private journal survives without a provider. Use the fixture flag only in tests under an isolated, disposable profile. The [missing service test](../../packages/backend/tests/launcher/opencode-service.test.ts) checks that a direct, single-config launch fails with OpenCode guidance, not a request for provider credentials, when no managed service is available.
 
 ### Synthetic OpenCode login
 
@@ -46,13 +57,22 @@ The test needs working Bubblewrap at `/usr/bin/bwrap` with network and PID names
 
 ## Browser and production smokes
 
-Both smokes use Node.js 20.9 or later, Chromium, and a test-owned Playwright installation pinned to 1.56.1. Install it outside the repository:
+The browser smokes use Node.js 20.9 or later, Chromium, and a test-owned Playwright installation. To install the pinned test tools outside the repository:
 
 ```sh
 npm install --prefix /tmp/opencode/table-browser-tools --no-audit --no-fund @playwright/test@1.56.1
 ```
 
-Both harnesses need a writable `/tmp/opencode` for their socket fixtures. `TABLE_BROWSER_TOOLS` overrides the Playwright directory and `TABLE_CHROMIUM` selects the Chromium executable (default `/usr/bin/chromium`). Do not run another Next build or dev server against the same web checkout during a smoke.
+`TABLE_BROWSER_TOOLS` overrides the Playwright directory and `TABLE_CHROMIUM` selects the Chromium executable (default `/usr/bin/chromium`). Do not run another Next build or dev server against the same web checkout during a smoke.
+
+### Library browser against a scripted socket
+
+```sh
+bunx tsc --build packages/shared
+node packages/web/tests/library/smoke.mjs
+```
+
+The [library smoke](../../packages/web/tests/library/smoke.mjs) runs Chromium against Next and a scripted library socket. It checks Continue and reload, explicit import, mobile Session Zero and draft review in a fresh browser context, gameplay while artwork is pending, and fetching the ready image. It checks browser and proxy behavior, not daemon persistence or image generation.
 
 ### Browser against a scripted socket
 
@@ -62,7 +82,7 @@ node packages/web/tests/table/smoke.mjs
 
 The [browser smoke](../../packages/web/tests/table/smoke.mjs) starts a loopback Next dev server and a scripted Unix-socket fixture. It sets `TABLE_SOCKET_PATH` and `TABLE_BROWSER_ORIGIN` for Next. It checks refresh during a pending Ask, replay after disconnect, Say and Act, journal privacy, pause and resume, and the **Use GM response** narration fallback. It tests a later pause after Resume both over a live feed and when the browser has to refresh its snapshot, and checks that reconnect does not resubmit the earlier command. It also opens the player rules by keyboard, checks the browser JSON, SSE, and DOM for GM-only reference canaries, and verifies the removed routes return 404.
 
-The fixture provides already-scoped rules and player state. This verifies browser and proxy behavior, not daemon persistence or actual participant projection.
+The fixture goes directly to `/table` in single-config mode and provides already-scoped rules and player state. This verifies browser and proxy behavior, not daemon persistence or actual participant projection.
 
 ### Browser against the real daemon
 
@@ -73,7 +93,7 @@ NEXT_TELEMETRY_DISABLED=1 bun run build
 node packages/web/tests/table-integration/smoke.mjs
 ```
 
-The [production smoke](../../packages/web/tests/table-integration/smoke.mjs) runs production Next and the real Linux Table daemon. The harness sets `CORVRAN_TEST_PROVIDER=1` with its own loopback Chat Completions fixture and disposable adventure data. It does not use the normal OpenCode profile or a live subscription. `TABLE_BUN` can select a Bun executable other than `bun`.
+The [production smoke](../../packages/web/tests/table-integration/smoke.mjs) runs production Next and the real Linux Table daemon in single-config mode. The harness sets `CORVRAN_TEST_PROVIDER=1` with its own loopback Chat Completions fixture and disposable adventure data. It does not use the normal OpenCode profile or a live subscription. `TABLE_BUN` can select a Bun executable other than `bun`.
 
 The browser saves a private note, plays a council library exchange, and negotiates an Apocrypha check. The harness kills the daemon after the revised offer commits. Chromium keeps the same document, receives a sanitized reconnect failure, then resumes at the committed cursor when the daemon restarts against the same adventure. It accepts the restored check and asks a fresh question. The harness checks output privacy and verifies that the Hope/Fear operation is recorded once.
 

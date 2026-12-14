@@ -5,13 +5,14 @@ import { z } from "zod";
 import { nativeModel } from "./role-rpc";
 import { nativeTurn, type RoleService } from "./role-service";
 import {
-  roleTools, validInput, workerMessage, type RolePrompt, type RoleResult,
+  rolePrompt, roleTools, validInput, workerMessage, type RolePrompt, type RoleResult,
   type RoleTool, type WorkerInput,
 } from "./role-protocol";
 
 type Budget = {
   model: string;
   contextTokens?: number;
+  inputTokens?: number;
   outputTokens?: number;
 };
 
@@ -278,11 +279,12 @@ export function openOpenCode<Participant extends string = string>(
       signal.throwIfAborted();
       if (running || consumed.has(key)) throw new Error("Busy or stale Table activation");
       const grants: RoleTool[] = [...input.grants];
+      const parsed = rolePrompt.safeParse({ instructions, context, grants, model, contextTokens, outputTokens });
       if (!activationID || !adventureID || !participantID || !instructions.trim() || !context.trim()
-        || new Set(grants).size !== grants.length || grants.some((name) => !Object.hasOwn(roleTools, name))) {
+        || new Set(grants).size !== grants.length || !parsed.success) {
         throw new Error("Invalid Table activation");
       }
-      const prompt = { instructions, context, grants, model, contextTokens, outputTokens };
+      const prompt = parsed.data;
       checkBudget(instructions + context, prompt);
       consumed.add(key);
       running = "service" in provider

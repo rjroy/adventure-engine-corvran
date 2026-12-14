@@ -64,13 +64,14 @@ function readTokenLimit(value: string, setting: string): number {
   return tokens;
 }
 
-async function readScenario(path: string) {
+async function readScenario(path: string, privateOnly: boolean) {
   let input: unknown;
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
-      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) {
+      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & (privateOnly ? 0o077 : 0o022)) !== 0
+        || (privateOnly && info.nlink !== 1)) {
         throw new LaunchError("The Table config must be a regular file owned and writable only by the daemon user");
       }
       input = JSON.parse(await file.readFile("utf8"));
@@ -127,7 +128,47 @@ function checkTestIsolation(env: NodeJS.ProcessEnv, configPath: string, root: st
     || liveLibraries.some((library) => inside(library, adventure) || inside(adventure, library))) {
     throw new LaunchError("The fixture config and save must be inside its private TMPDIR and separate from the live library");
   }
+  return testRoot;
 }
+
+const checkoutAdventures = resolve(import.meta.dir, "../../../../adventures");
+
+function readLibrary(env: NodeJS.ProcessEnv, config: string, save: string | undefined, legacyHome: string,
+  test: boolean) {
+  if (env.TABLE_LIBRARY_ROOT === undefined) return;
+  const root = required(env, "TABLE_LIBRARY_ROOT");
+  const info = lstatSync(root, { throwIfNoEntry: false });
+  if (!save || root !== resolve(root) || !info?.isDirectory() || info.uid !== process.getuid?.()
+    || (info.mode & 0o077) !== 0 || dirname(config) !== root || dirname(save) !== root
+    || ["art", "saves", "catalog.json"].some((name) => name === basename(save) || name === basename(config))) {
+    throw new LaunchError("Use a private Table library profile containing its config and a separate save directory");
+  }
+  const profile = realpathSync(root);
+  const legacy = resolve(env.ADVENTURES_PATH || join(legacyHome, "adventures"));
+  for (const path of [legacyHome, join(homedir(), ".corvran"), legacy, checkoutAdventures]) {
+    const source = canonicalIfExists(path);
+    if (inside(source, profile) || inside(profile, source)) {
+      throw new LaunchError("The Table library must be separate from legacy adventures");
+    }
+  }
+  const testRoot = test ? checkTestIsolation(env, config, root) : undefined;
+  const sources = [checkoutAdventures];
+  if (!testRoot || inside(testRoot, canonicalIfExists(legacy))) sources.push(legacy);
+  // A fixture's standalone Table config is not an installed library adventure.
+  return { root: profile, sources, testRoot, hasProfileSave: basename(config) === "library.json" };
+}
+
+export function allowsArtwork(testRoot: string | undefined): boolean {
+  if (!testRoot) return true;
+  // Synthetic providers/fixtures must not reach the user's Codex executable or login.
+  const home = homedir();
+  const codexHome = process.env.CODEX_HOME || join(home, ".codex");
+  const path = (process.env.PATH ?? "").split(":").filter(isAbsolute).join(":");
+  const cli = path && Bun.which("codex", { PATH: path });
+  return Boolean(cli && [home, codexHome, cli].every((file) => inside(testRoot, canonicalIfExists(resolve(file)))));
+}
+
+export type LaunchConfig = Awaited<ReturnType<typeof readConfig>>;
 
 export async function readConfig(env: NodeJS.ProcessEnv) {
   if (process.platform !== "linux") throw new LaunchError("The Table daemon requires Linux");
@@ -160,7 +201,7 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
   }
 
   const path = resolve(required(env, "TABLE_CONFIG_PATH"));
-  const { adventureRoot, adventureID, packageDirectories, ...table } = await readScenario(path);
+  const { adventureRoot, adventureID, packageDirectories, ...table } = await readScenario(path, env.TABLE_LIBRARY_ROOT !== undefined);
   if (ephemeral && adventureRoot !== undefined) throw new LaunchError("TABLE_OFFLINE cannot open a persistent adventure");
   if (!ephemeral && (!adventureRoot || !adventureID)) {
     throw new LaunchError("Persistent Table config must set adventureRoot and adventureID");
@@ -181,6 +222,7 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
   }
   return {
     socketPath, legacySocket, browserOrigin, authority, root,
+    library: readLibrary(env, path, root, legacyHome, fixture || testProvider),
     ...(mode === "test-provider" ? { mode, provider: readTestProvider(env, table.system) } as const : { mode } as const),
     game: {
       ...table,

@@ -150,8 +150,8 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   const live = page.waitForResponse((response) =>
     isStream(response.url()) && response.status() === 200);
   void live.catch(() => {});
-  const navigation = await page.goto(`${origin}/`);
-  assert.equal(navigation?.status(), 200, "Production GET / must open the playable Table");
+  const navigation = await page.goto(`${origin}/table`);
+  assert.equal(navigation?.status(), 200, "Production GET /table must open the direct-config Table");
   assertPrivateFree(await navigation.text(), "production HTML");
   await expect(page.getByRole("heading", { name: "The Table", level: 1 })).toBeVisible();
   await live;

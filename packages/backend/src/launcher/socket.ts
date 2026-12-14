@@ -133,7 +133,11 @@ export function listenOnSocket(path: string, handle: (request: Request) => Respo
       return Bun.serve({
         unix: path,
         development: false,
-        fetch(request) {
+        fetch(request, server) {
+          // The library owns the longer, abortable Session Zero request deadline.
+          if (request.method === "POST" && new URL(request.url).pathname === "/library") {
+            server.timeout(request, 90);
+          }
           const response: Promise<Response> = Promise.try(() => handle(request));
           handlers.add(response);
           return response.finally(() => { handlers.delete(response); });

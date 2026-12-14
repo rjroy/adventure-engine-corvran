@@ -1,3 +1,5 @@
+export * from "./library";
+
 export {
   PlayerIntentSchema,
   PlayerCommandSchema,

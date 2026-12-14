@@ -45,7 +45,7 @@ async function prepareSandbox(tmp) {
     const { dirname, join } = require("node:path");
     ${parseProcStat}
     function record(role) {
-      const values = Object.fromEntries(${JSON.stringify([...blocked, ...preserved])}
+      const values = Object.fromEntries(${JSON.stringify([...blocked, ...preserved, "TABLE_CONFIG_PATH", "TABLE_LIBRARY_ROOT"])}
         .map((name) => [name, process.env[name]]));
       const root = ${JSON.stringify(tmp)};
       const file = join(root, role + ".json");
@@ -65,8 +65,9 @@ async function prepareSandbox(tmp) {
       }, 25);
       setTimeout(() => process.exit(1), 25_000);
       const server = createServer((req, res) => {
-        const paths = role === "daemon" ? ["/player/snapshot"] : ["/", "/api/player/snapshot"];
-        res.writeHead(paths.includes(req.url) ? 200 : 404).end("{}");
+        const paths = role === "daemon" ? ["/library"] : ["/", "/api/library"];
+        const catalog = JSON.stringify({ adventures: [], systems: [], legacy: [], draft: null });
+        res.writeHead(paths.includes(req.url) ? 200 : 404, { "Content-Type": "application/json" }).end(catalog);
       });
       if (role === "daemon") server.listen(socketPath);
       else server.listen(Number(new URL(process.env.TABLE_BROWSER_ORIGIN).port), "127.0.0.1");
@@ -88,8 +89,12 @@ async function prepareSandbox(tmp) {
     env: {
       PATH: `${bin}:/usr/bin:/bin`,
       HOME: home,
+      XDG_CONFIG_HOME: join(tmp, "config"),
       XDG_DATA_HOME: join(tmp, "data"),
+      XDG_CACHE_HOME: join(tmp, "cache"),
       XDG_STATE_HOME: state,
+      XDG_RUNTIME_DIR: tmp,
+      TMPDIR: tmp,
       TABLE_NO_BROWSER: "1",
       CORVRAN_TEST_FIXTURE: "1",
       ...Object.fromEntries(blocked.map((name) => [name, `test-canary-${name}`])),
@@ -149,7 +154,7 @@ async function removeOwnedSocketDirectory({ socketPath, socketDirectory }) {
 }
 
 async function withPlay(run) {
-  const tmp = await mkdtemp(join(existsSync("/tmp/opencode") ? "/tmp/opencode" : "/tmp", "table-env-"));
+  const tmp = await mkdtemp("/tmp/opencode/table-env-");
   try {
     const { checkout, env } = await prepareSandbox(tmp);
     const child = spawn("./play", [], { cwd: checkout, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -191,6 +196,7 @@ async function withPlay(run) {
     }
   } finally {
     await rm(tmp, { recursive: true, force: true });
+    await assert.rejects(lstat(tmp), { code: "ENOENT" });
   }
 }
 
@@ -201,6 +207,9 @@ test("./play strips ambient secrets from the Bun probe, daemon, and web environm
       blocked.filter((name) => Object.hasOwn(values, name)).map((name) => `${roles[i]}: ${name}`));
     assert.deepEqual(leaks, [], "Child processes must not inherit the secret variables");
     for (const name of preserved) assert.equal(records[1].values[name], env[name], `Daemon must receive ${name}`);
+    const daemon = records[1].values;
+    assert.ok(daemon.TABLE_CONFIG_PATH, "Daemon must receive the selected config");
+    assert.equal(daemon.TABLE_LIBRARY_ROOT, dirname(daemon.TABLE_CONFIG_PATH));
   });
 });
 

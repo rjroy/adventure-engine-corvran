@@ -3,6 +3,7 @@ import { tableTool, type CharacterIntent, type Tool } from "../../src/table/inde
 
 const tools: readonly Tool[] = [
   { name: "observe", to: "kael", text: "You see a key." },
+  { name: "update_scene_art", scene: "Paper moons hang from gilded trapezes." },
   { name: "answer", request: "request", text: "Yes." },
   { name: "refuse", request: "request", reason: "The drawer is locked." },
   { name: "adjudicate", request: "request", world: "The drawer opens." },
@@ -51,4 +52,12 @@ test("adjudication rejects unexpected fields inside targeted observations", () =
   expect(tableTool.safeParse({
     ...tool, observations: [observation, { ...observation, alsoTo: "caldris" }],
   }).success).toBe(false);
+});
+
+test("scene art accepts 600 characters after trimming, but rejects blank or oversized excerpts", () => {
+  const scene = "x".repeat(600);
+  expect(tableTool.parse({ name: "update_scene_art", scene: ` ${scene} ` }))
+    .toEqual({ name: "update_scene_art", scene });
+  expect(tableTool.safeParse({ name: "update_scene_art", scene: " " }).success).toBe(false);
+  expect(tableTool.safeParse({ name: "update_scene_art", scene: `${scene}!` }).success).toBe(false);
 });

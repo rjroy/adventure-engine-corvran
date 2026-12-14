@@ -14,13 +14,16 @@ Use an executable Bun on `PATH` that works with a disposable `HOME`. If your
 version manager uses a shim that needs your real profile, put the directory
 containing the actual Bun executable on `PATH` first.
 
-The [smoke script](../../tests/startup/smoke.mjs) invokes `./setup` and `./play`.
-It uses the announced loopback address to check the Table page and player
-API without a browser. It saves a private note, stops Play, reruns Setup,
-and checks that the note survives without appearing in the transcript.
-Setup may update dependency and build artifacts; game data is disposable.
+The [smoke script](../../tests/startup/smoke.mjs) invokes `./setup` and `./play`
+in a disposable checkout with a copy of the installed dependencies. Without
+opening a browser, it checks the library at `/`, opens the Council Library
+sample through `/api/library`, and saves a private note. After stopping,
+rerunning Setup, and reopening the sample, it checks that the note survives
+without appearing in the transcript or library. It also checks that the
+daemon rejects the previous selection.
 
-The harness supplies disposable `HOME`, XDG directories, and `TMPDIR`. It sets
+The harness uses a private directory under `/tmp/opencode` for the checkout,
+`HOME`, XDG directories, and `TMPDIR`. It sets
 `CORVRAN_TEST_FIXTURE=1` to save under `$XDG_DATA_HOME/corvran-table/library-fixture/`
 without a live model and `TABLE_NO_BROWSER=1` to skip opening a browser. Use
 the fixture flag only in tests under an isolated, disposable profile, never
@@ -34,8 +37,8 @@ node --test tests/startup/play-env.test.mjs
 ```
 
 This [test](../../tests/startup/play-env.test.mjs) runs `./play` in a
-disposable checkout with stand-ins for Bun and Next. It verifies that Play
-passes through the daemon's local profile settings without forwarding ambient
+disposable checkout with stand-ins for Bun and Next. It checks the daemon's
+library profile settings and verifies that Play does not forward ambient
 secrets or the test-provider flag. It does not need a production build.
 
 See also the [synthetic OpenCode login test](table.md#synthetic-opencode-login)
