@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   action, actionResult, artVersion, createdId, firstMessage, firstReply,
+  latestScene, layoutAdventure, layoutTranscript,
   playerLine, redrawAnswer, saved, secondMessage, secondReply, suggestion, systems, unfinishedTurn, untitledTurn, uuid,
 } from "./fixture.mjs";
 import { expect, withLibraryBrowser } from "./harness.mjs";
@@ -12,10 +13,10 @@ const text = (scope, name) => scope.getByRole("textbox", { name, exact: true });
 const artOptIn = (scope) => scope.getByRole("checkbox", { name: /art|background/i });
 const redrawScene = (scope) => button(scope, "Redraw scene");
 
-function tableBackground(page, adventure) {
+function artworkImage(page, adventure, scope = page) {
   const path = `/api/library?${new URLSearchParams({ art: adventure.id, version: artVersion })}`;
   const url = new URL(path, page.url()).href;
-  return page.locator(`img:is([src="${path}"], [src="${url}"])`);
+  return scope.locator(`img:is([src="${path}"], [src="${url}"])`);
 }
 
 function control(scope, name) {
@@ -227,16 +228,142 @@ async function playWhileArtIsPending(page, origin, fixture, adventure) {
 
   fixture.finishArt(adventure.id);
   await loadLibrary(page, origin);
-  await expect(card.getByText(/\bready\b/i)).toBeVisible();
+  await expect(artworkImage(page, adventure, card)).toHaveAttribute("data-loaded", "true");
+  await expect(card.getByText("Artwork ready", { exact: true })).toBeHidden();
   await expect.poll(() => fixture.images.some(({ id, version }) => id === adventure.id && version === artVersion),
     { message: "The browser must request the known ready background and its version" }).toBe(true);
   await noHorizontalOverflow(page, "Library with ready artwork");
 }
 
+async function compactLibraryRows(page, origin, fixture, adventure) {
+  await loadLibrary(page, origin);
+  const collection = page.getByRole("region", { name: "Saved adventures" });
+  const entries = collection.getByRole("listitem");
+  const books = [layoutAdventure, adventure].map((book) => ({
+    book, row: entries.filter({ has: heading(page, book.title) }),
+  }));
+  for (const { book, row } of books) {
+    await expect(row).toHaveCount(1);
+    const title = heading(row, book.title);
+    const cover = artworkImage(page, book, row);
+    await expect(title).toBeVisible();
+    await expect(cover).toHaveAttribute("data-loaded", "true");
+    await expect(button(row, "Continue")).toBeEnabled();
+    const settings = button(row, "Artwork settings");
+    await expect(settings).toBeEnabled();
+    await expect(settings.locator("svg")).toBeVisible();
+    await expect(settings).toHaveText("", { useInnerText: true });
+    await expect.poll(async () => (await row.boundingBox())?.height ?? Infinity,
+      { message: `${book.title} should fit in a compact book entry` }).toBeLessThanOrEqual(240);
+    const [imageBox, titleBox] = await Promise.all([cover.boundingBox(), title.boundingBox()]);
+    assert.ok(imageBox && titleBox && imageBox.y + imageBox.height <= titleBox.y + 1,
+      `${book.title} should place its cover above its title`);
+  }
+  if (page.viewportSize().width === 1366) {
+    const [first, second] = await Promise.all(books.map(({ row }) => row.boundingBox()));
+    assert.ok(first && second && Math.abs(first.y - second.y) <= 1
+      && (first.x + first.width <= second.x + 1 || second.x + second.width <= first.x + 1),
+      `${layoutAdventure.title} and ${adventure.title} should share a desktop row`);
+  }
+  const [{ row }] = books;
+  await expect(row).toContainText(layoutAdventure.character);
+  await expect(row).toContainText("d20");
+  await expect(row.locator("time")).toHaveAttribute("datetime", layoutAdventure.lastPlayed);
+  await expect(row.getByText("Artwork ready", { exact: true })).toBeHidden();
+  await noHorizontalOverflow(page, "Library with multiple saved adventures");
+
+  const count = fixture.mutations.length;
+  await button(row, "Artwork settings").press("Enter");
+  await expect(heading(page, "Artwork settings")).toBeVisible();
+  await expect(page.getByText(layoutAdventure.title, { exact: true })).toBeVisible();
+  await expect(artOptIn(page)).toBeChecked();
+  assert.equal(fixture.mutations.length, count, "Opening artwork settings must not save changes");
+  await button(page, "Library").click();
+  await expect(collection).toBeVisible();
+}
+
+async function sceneAndComposerInView(page, origin, fixture) {
+  await loadLibrary(page, origin);
+  await openAdventure(page, fixture, layoutAdventure);
+  const header = page.locator("header").filter({ has: heading(page, "The Table") });
+  const library = header.getByRole("link", { name: "Library", exact: true });
+  await expect(library).toBeInViewport({ ratio: 0.9 });
+  await expect(library).toHaveAttribute("href", "/");
+  await expect(header.getByText("Your turn", { exact: true })).toBeInViewport({ ratio: 0.9 });
+  for (const name of ["Private journal", "Pause", "Redraw scene"]) {
+    const action = button(header, name);
+    await expect(action).toBeEnabled();
+    await expect(action).toBeInViewport({ ratio: 0.9 });
+  }
+  const artwork = artworkImage(page, layoutAdventure);
+  await expect(artwork).toHaveAttribute("data-loaded", "true");
+  await expect(page.getByText("Artwork ready", { exact: true })).toBeHidden();
+
+  const transcript = page.getByRole("region", { name: /transcript/i });
+  await expect(transcript.getByRole("listitem")).toHaveCount(layoutTranscript.length);
+  const scene = transcript.getByText(latestScene, { exact: true });
+  const message = text(page, "Message");
+  const submit = button(page, "Submit");
+  for (const part of [artwork, scene, message, submit]) await expect(part).toBeVisible();
+  await expect(message).toBeEditable();
+  const content = artwork.or(scene).or(message).or(submit);
+  await expect(content).toHaveCount(4);
+  const { width, height } = page.viewportSize();
+  // Observe all four in the same viewport sample without scrolling any of
+  // them into view. IntersectionObserver also accounts for transcript clipping.
+  await expect.poll(() => content.evaluateAll((nodes) => new Promise((resolve) => {
+    if (nodes.length !== 4) return resolve(null);
+    const ratios = new Map();
+    const observer = new IntersectionObserver((entries) => {
+      for (const { target, intersectionRatio } of entries) ratios.set(target, intersectionRatio);
+      if (ratios.size === nodes.length) {
+        observer.disconnect();
+        const image = nodes.find((node) => node instanceof HTMLImageElement);
+        resolve({
+          artwork: ratios.get(image),
+          storyAndComposerVisible: nodes.filter((node) => node !== image).every((node) => ratios.get(node) >= 0.9),
+        });
+      }
+    });
+    for (const node of nodes) observer.observe(node);
+  })), {
+    message: `Artwork must be fully visible alongside the latest scene, Message, and Submit at ${width}×${height}`,
+  }).toEqual({ artwork: 1, storyAndComposerVisible: true });
+}
+
+async function pausedNarrationHeaderDoesNotOverlap(page, fixture) {
+  fixture.pauseForNarration();
+  const title = heading(page, "The Table");
+  const header = page.locator("header").filter({ has: title });
+  const library = header.getByRole("link", { name: "Library", exact: true });
+  const fallback = button(header, "Use GM response");
+  await expect(fallback).toBeEnabled();
+  await expect(fallback).toBeInViewport();
+  await expect(button(header, "Resume")).toBeEnabled();
+  await expect(button(header, "Redraw scene")).toBeDisabled();
+  await expect(artworkImage(page, layoutAdventure)).toHaveAttribute("data-loaded", "true");
+  await expect(title).toBeInViewport();
+  await expect(library).toBeInViewport();
+
+  await expect.poll(() => title.or(library).evaluateAll((nodes) => {
+    const heading = nodes.find((node) => node.tagName === "H1");
+    const link = nodes.find((node) => node.tagName === "A");
+    if (!heading || !link) return Infinity;
+    const linkRect = link.getBoundingClientRect();
+    // Use the title text bounds, including text spilling outside its grid cell.
+    const titleText = document.createRange();
+    titleText.selectNodeContents(heading);
+    return Math.max(0, ...Array.from(titleText.getClientRects(), (line) =>
+      line.top < linkRect.bottom && linkRect.top < line.bottom
+        ? Math.min(line.right, linkRect.right) - Math.max(line.left, linkRect.left)
+        : 0));
+  }), { message: "The Table title must not overlap the Library link at 667×375 during a narration pause" }).toBe(0);
+}
+
 async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
   const selection = await openAdventure(page, fixture, adventure);
   const redraw = redrawScene(page);
-  await expect(tableBackground(page, adventure)).toHaveAttribute("data-loaded", "true");
+  await expect(artworkImage(page, adventure)).toHaveAttribute("data-loaded", "true");
   await expect(redraw).toBeEnabled();
 
   const releaseIndex = fixture.holdLibraryIndex();
@@ -262,7 +389,7 @@ async function redrawCurrentScene(page, fixture, adventure) {
   const act = page.getByRole("radio", { name: "Act", exact: true });
   const message = text(page, "Message");
   const draft = "I ask the market keeper to read the waxed ledger.";
-  const background = tableBackground(page, adventure);
+  const background = artworkImage(page, adventure);
   const replies = page.getByRole("region", { name: /transcript/i }).getByText(redrawAnswer, { exact: true });
   const commandCount = () => fixture.playerRequests.filter(
     (request) => request.path === "/player/commands" && request.selection === selection,
@@ -480,6 +607,22 @@ await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   const resumed = await newPage(mobile);
   const adventure = await resumeReviewAndCreate(resumed, origin, fixture);
   await playWhileArtIsPending(resumed, origin, fixture, adventure);
+  fixture.addLayoutAdventure();
+  await compactLibraryRows(resumed, origin, fixture, adventure);
+
+  for (const viewport of [
+    { width: 1366, height: 768 },
+    { width: 900, height: 1200 },
+    { width: 667, height: 375 },
+    { width: 844, height: 390 },
+  ]) {
+    const table = await newPage({ viewport });
+    if (viewport.width === 1366) await compactLibraryRows(table, origin, fixture, adventure);
+    await sceneAndComposerInView(table, origin, fixture);
+    if (viewport.width === 667) await pausedNarrationHeaderDoesNotOverlap(table, fixture);
+    await table.context().close();
+  }
+
   await redrawWhileSceneArtIsPending(resumed, origin, fixture, adventure);
   await redrawCurrentScene(resumed, fixture, adventure);
   await resumed.context().close();
@@ -497,4 +640,4 @@ await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   await untitled.context().close();
 });
 
-console.log("Library Chromium smoke passed: Continue and reload, mobile Session Zero, background art and redraw, selected gameplay, and library and draft restoration.");
+console.log("Library Chromium smoke passed: compact rows, mobile Session Zero, artwork and redraw, selected Table layouts, and library and draft restoration.");

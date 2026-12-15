@@ -35,6 +35,14 @@ function Arrow() {
   </svg>;
 }
 
+function Gear() {
+  return <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+    strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="m10 3-.5 2.3-1.2.7-2.3-.7-2 3.4 1.8 1.6v1.4L4 13.3l2 3.4 2.3-.7 1.2.7.5 2.3h4l.5-2.3 1.2-.7 2.3.7 2-3.4-1.8-1.6v-1.4L20 8.7l-2-3.4-2.3.7-1.2-.7L14 3z" transform="translate(0 1)" />
+    <circle cx="12" cy="12" r="2.7" />
+  </svg>;
+}
+
 function Brand() {
   return (
     <header className={styles.masthead}>
@@ -60,37 +68,40 @@ function Seal() {
   </svg>;
 }
 
-function Entry({ adventure, system, featured, disabled, open, settings }: {
+function Entry({ adventure, system, disabled, open, settings }: {
   adventure: LibraryAdventure;
   system: string;
-  featured?: boolean;
   disabled: boolean;
   open(): void;
   settings(): void;
 }) {
-  const Title = featured ? "h2" : "h3";
   return (
-    <article className={styles.entry} data-featured={featured || undefined} data-system={adventure.system}>
+    <article className={styles.entry} data-system={adventure.system}>
       <div className={styles.cover} aria-hidden="true">
         <Seal />
         <div className={styles.coverImage}>
-          <Artwork id={adventure.id} art={adventure.art} sizes={featured ? "(max-width: 680px) 90vw, 530px" : "140px"} />
+          <Artwork id={adventure.id} art={adventure.art} sizes="(max-width: 390px) 90vw, 280px" />
         </div>
         <Bookmark />
       </div>
       <div className={styles.entryContent}>
-        <Title>{adventure.title}</Title>
+        <h3>{adventure.title}</h3>
         <p className={styles.entryMeta}>{system}<span className={styles.bullet} aria-hidden="true" />{adventure.character}</p>
         <p className={styles.entryDate}>
           {adventure.lastPlayed ? <>Last played <time dateTime={adventure.lastPlayed}>{date.format(new Date(adventure.lastPlayed))}</time></> : "Not played yet"}
         </p>
-        <div className={styles.actions}>
-          <button type="button" className={featured ? styles.primary : styles.button} disabled={disabled} onClick={open}>
+        {adventure.art.status !== "ready" && (
+          <p className={styles.artState} data-state={adventure.art.status}>{artStatus[adventure.art.status]}</p>
+        )}
+        <div className={styles.entryActions}>
+          <button type="button" className={styles.textButton} disabled={disabled} onClick={open}>
             Continue <Arrow />
           </button>
-          <button type="button" className={styles.textButton} disabled={disabled} onClick={settings}>Artwork settings</button>
+          <button type="button" className={styles.settings} aria-label="Artwork settings" title="Artwork settings"
+            disabled={disabled} onClick={settings}>
+            <Gear />
+          </button>
         </div>
-        <p className={styles.artState} data-state={adventure.art.status}>{artStatus[adventure.art.status]}</p>
       </div>
     </article>
   );
@@ -407,10 +418,6 @@ export function Library() {
 
   const adventures = index?.adventures.toSorted((a, b) => (b.lastPlayed ?? "").localeCompare(a.lastPlayed ?? "")) ?? [];
   const systemName = (id: string) => index?.systems.find((system) => system.id === id)?.name ?? id;
-  function entry(adventure: LibraryAdventure, featured = false) {
-    return <Entry adventure={adventure} system={systemName(adventure.system)} featured={featured} disabled={locked}
-      open={() => openAdventure(adventure.id)} settings={() => show({ kind: "art", id: adventure.id })} />;
-  }
 
   return (
     <div className={styles.shell}>
@@ -430,28 +437,32 @@ export function Library() {
               </div>
               {draft && <p className={styles.draftNote}>Saved draft · {draft.title || systemName(draft.system)}</p>}
             </div>
-            {adventures[0] ? entry(adventures[0], true) : index ? (
-              <div className={styles.empty}>
-                <Bookmark />
-                <p>No saved adventures yet.</p>
-                <span>{draft ? "Resume Session Zero to finish your first adventure." : "Start a new adventure with Session Zero."}</span>
-              </div>
-            ) : (
-              <div className={styles.loading}>
-                {loadingError ? <>
-                  <p role="alert">The library could not be loaded.</p>
-                  <button className={styles.button} type="button" onClick={retryIndex}>Try again</button>
-                </> : <p role="status">Loading the library…</p>}
-              </div>
-            )}
           </div>
           {refreshNotice}
           <Notice busy={busy} error={error} />
-          {adventures.length > 1 && (
+          {adventures.length ? (
             <section className={styles.collection} aria-labelledby="saved-adventures">
               <h2 id="saved-adventures">Saved adventures</h2>
-              <ul>{adventures.slice(1).map((adventure) => <li key={adventure.id}>{entry(adventure)}</li>)}</ul>
+              <ul>{adventures.map((adventure) => (
+                <li key={adventure.id}>
+                  <Entry adventure={adventure} system={systemName(adventure.system)} disabled={locked}
+                    open={() => openAdventure(adventure.id)} settings={() => show({ kind: "art", id: adventure.id })} />
+                </li>
+              ))}</ul>
             </section>
+          ) : index ? (
+            <div className={styles.empty}>
+              <Bookmark />
+              <p>No saved adventures yet.</p>
+              <span>{draft ? "Resume Session Zero to finish your first adventure." : "Start a new adventure with Session Zero."}</span>
+            </div>
+          ) : (
+            <div className={styles.loading}>
+              {loadingError ? <>
+                <p role="alert">The library could not be loaded.</p>
+                <button className={styles.button} type="button" onClick={retryIndex}>Try again</button>
+              </> : <p role="status">Loading the library…</p>}
+            </div>
           )}
           <footer className={styles.footer}>Adventure Engine of Corvran</footer>
         </main>

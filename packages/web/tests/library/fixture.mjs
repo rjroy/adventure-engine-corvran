@@ -37,6 +37,21 @@ export const action = "I check the first milepost.";
 export const actionResult = "A small brass plate lists the names of the drowned.";
 export const redrawAnswer = "I’ll redraw the current scene without changing it.";
 
+export const layoutAdventure = {
+  id: "harbor-lights", title: "Harbor Lights", system: "d20", character: "Mara",
+  artStyle: "Woodcut", lastPlayed: "2026-06-01T12:00:00.000Z",
+  art: { enabled: true, status: "ready", version: artVersion },
+};
+export const latestScene = "Beyond the harbor wall, a lantern flashes twice.";
+export const layoutTranscript = [
+  { id: "intro", kind: "observation", text: playerLine(layoutAdventure.title) },
+  ...Array.from({ length: 24 }, (_, index) => ({
+    id: `harbor-${index + 1}`, kind: "observation",
+    text: `Watch ${index + 1}: Mara checks the mooring ropes and watches the tide creep up the sea wall.`,
+  })),
+  { id: "latest", kind: "observation", text: latestScene },
+];
+
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 // Small in-memory PNG response. No files, provider, or generated art.
@@ -141,12 +156,13 @@ export async function startFixture(socketPath) {
         const adventure = adventures.get(command.id);
         assert.ok(adventure, "Opening must name a saved adventure");
         const selection = `00000000-0000-4000-8000-${String(++opens).padStart(12, "0")}`;
+        const transcript = adventure.id === layoutAdventure.id ? [...layoutTranscript] :
+          [{ id: "intro", kind: "observation", text: playerLine(adventure.title) }];
         active = {
           id: adventure.id, selection,
           snapshot: {
             version: 1, cursor: 1, character: { id: "player", name: adventure.character },
-            sceneRevision: 4, floor: "human", pending: false, memory: [],
-            transcript: [{ id: "intro", kind: "observation", text: playerLine(adventure.title) }],
+            sceneRevision: 4, floor: "human", pending: false, memory: [], transcript,
           },
         };
         return { adventure, selection };
@@ -195,8 +211,10 @@ export async function startFixture(socketPath) {
 
   function setPlayerState(table, updates) {
     Object.assign(table.snapshot, updates);
-    const { character, sceneRevision, floor, pending, memory } = table.snapshot;
-    emit(table, { kind: "state", state: { character, sceneRevision, floor, pending, memory } });
+    const { character, sceneRevision, floor, pending, memory, pauseReason, canSkipNarration, narrationId } = table.snapshot;
+    emit(table, { kind: "state", state: {
+      character, sceneRevision, floor, pending, memory, pauseReason, canSkipNarration, narrationId,
+    } });
   }
 
   async function servePlayer(request, response, url) {
@@ -280,6 +298,16 @@ export async function startFixture(socketPath) {
     redraws,
     images,
     get selection() { return active?.selection; },
+    addLayoutAdventure() {
+      adventures.set(layoutAdventure.id, layoutAdventure);
+    },
+    pauseForNarration() {
+      assert.equal(active?.id, layoutAdventure.id, "The layout adventure must be open before pausing narration");
+      setPlayerState(active, {
+        floor: "paused", pending: true, pauseReason: "Scene narration is paused.",
+        canSkipNarration: true, narrationId: "00000000-0000-4000-8000-000000000101",
+      });
+    },
     recordLastPlayed(id, lastPlayed) {
       const adventure = adventures.get(id);
       assert.ok(adventure, "Only saved adventures have a last-played time");

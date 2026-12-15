@@ -6,7 +6,8 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import ReactMarkdown from "react-markdown";
-import { TableAtmosphere } from "./table-atmosphere";
+import { artStatus } from "../library/artwork";
+import { TableAtmosphere, useSceneArtwork } from "./table-atmosphere";
 import { awaitingUpdate, narrationFallbackId, useCommand, usePlayer, type Submission } from "./player-session";
 import styles from "./table.module.css";
 
@@ -47,13 +48,14 @@ function TableRoute() {
   return <PlayableTable key={playerQuery} playerQuery={playerQuery} adventureId={adventure.data} />;
 }
 
-function TableIdentity() {
+function TableIdentity({ character }: { character?: string }) {
   return (
     <div className={styles.identity}>
-      <Image src="/logo.png" width={36} height={36} alt="" className={styles.mark} />
+      <Image src="/logo.png" width={36} height={36} alt={character ? "Adventure Engine of Corvran" : ""} className={styles.mark} />
       <div>
-        <p className={styles.eyebrow}>Adventure Engine of Corvran</p>
         <h1>The Table</h1>
+        {character ? <p className={styles.character}>Playing as <strong>{character}</strong></p>
+          : <p className={styles.character}>Adventure Engine of Corvran</p>}
       </div>
     </div>
   );
@@ -91,10 +93,10 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   const [note, setNote] = useState("");
   const [journalOpen, setJournalOpen] = useState(false);
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
-  const playbackPanel = useRef<HTMLElement>(null);
-  const revealedPause = useRef<Submission | null>(null);
   const journalButton = useRef<HTMLButtonElement>(null);
   const journalHeading = useRef<HTMLHeadingElement>(null);
+  const { art, checkingArt } = useSceneArtwork(view ? adventureId : undefined, view?.transcript.at(-1)?.id ?? null);
+  const artworkStatus = checkingArt ? "Checking artwork…" : art && art.status !== "ready" ? artStatus[art.status] : null;
   const selected = modes[mode];
   const isLive = connection === "live";
   const holdingTurn = awaitingUpdate(turn.submission, view);
@@ -111,8 +113,6 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   // request link if the receipt has one, otherwise look for newly visible entries.
   const deliveredTurn = view && acceptedTurn && view.transcript.slice(acceptedTurn.basedOn.transcript.length)
     .some(({ request }) => !acceptedTurn.requestId || request === acceptedTurn.requestId) ? acceptedTurn : null;
-  const interruptedTurn = paused && acceptedTurn && view.cursor > acceptedTurn.basedOn.cursor
-    && playbackSync.observed.human <= acceptedTurn.basedOn.cursor ? acceptedTurn : null;
   const waitingForOtherUpdate = (
     (turn.submission?.status === "accepted" && holdingTurn) ||
     (journal.submission?.status === "accepted" && savingNote)
@@ -121,14 +121,6 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   useLayoutEffect(() => {
     if (journalOpen) journalHeading.current?.focus();
   }, [journalOpen]);
-
-  useLayoutEffect(() => {
-    if (!interruptedTurn || revealedPause.current === interruptedTurn) return;
-    revealedPause.current = interruptedTurn;
-    // A matching delivery still gets the transcript's normal reveal. Without
-    // one, bring the pause and Resume to the player without moving history.
-    if (!deliveredTurn) playbackPanel.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [deliveredTurn, interruptedTurn]);
 
   useEffect(() => {
     if (!acceptedPlayback && !waitingForOtherUpdate) return;
@@ -185,18 +177,18 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   const waitingForPause = playback.submission?.status === "accepted" && playback.submission.intent.kind === "pause" && !paused;
   const pauseReason = paused && !resuming ? view.pauseReason ?? "Select Resume to continue." : undefined;
   const playbackButtonDisabled = changingPlayback || (paused && !isLive);
+  const redrawDisabled = !canCompose || checkingArt || art?.status === "pending";
 
   if (connection === "selection-required") return <TableNotice />;
 
   return (
-    <main className={styles.page} data-selected={adventureId ? true : undefined}>
+    <main className={styles.page} data-playing data-selected={adventureId ? true : undefined}>
       <header className={styles.header}>
-        <TableIdentity />
+        <TableIdentity character={view?.character.name} />
         {(view || adventureId) && (
           <div className={styles.headerActions}>
             {adventureId && <Link href="/" className={styles.quietButton}>Library</Link>}
-            {view && <>
-              <span className={styles.character}>Playing as <strong>{view.character.name}</strong></span>
+            {view && (
               <button
                 type="button"
                 className={styles.quietButton}
@@ -206,71 +198,76 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
               >
                 Private journal
               </button>
-            </>}
+            )}
           </div>
         )}
-      </header>
-      <div className={styles.workspace}>
-        <div className={styles.play}>
-          {view && adventureId && (
-            <TableAtmosphere
-              adventureId={adventureId}
-              latestDeliveryId={view.transcript.at(-1)?.id ?? null}
-              redrawDisabled={!canCompose}
-              onRedraw={() => { if (canCompose) turn.start(view, redrawIntent); }}
-            />
-          )}
-          <section ref={playbackPanel} className={styles.playback} aria-label="Playback" data-attention={paused || resuming}>
-            <div className={styles.rail}>
-              <p role="status" className={styles.floor} data-floor={view?.floor}>
-                {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
-                {connection === "reconnecting" && <span> · Reconnecting</span>}
-                {connection === "unavailable" && <span> · Not available</span>}
-              </p>
-              {view && (
-                <div className={styles.composeActions}>
-                  <button
-                    type="button"
-                    className={paused ? styles.primaryButton : styles.quietButton}
-                    aria-describedby={pauseReason ? "playback-pause-reason" : undefined}
-                    aria-disabled={playbackButtonDisabled}
-                    onClick={() => {
-                      if (!playbackButtonDisabled) controlPlayback({ kind: paused ? "resume" : "pause" });
-                    }}
-                  >
-                    {paused ? "Resume" : "Pause"}
-                  </button>
-                  {narrationId && (
-                    <button
-                      key={narrationId}
-                      type="button"
-                      className={styles.quietButton}
-                      aria-describedby="narration-fallback-help"
-                      disabled={changingPlayback || !isLive}
-                      onClick={() => controlPlayback({ kind: "skip_narration", narrationId })}
-                    >
-                      Use GM response
-                    </button>
-                  )}
-                </div>
+        <section className={styles.headerPlayback} aria-label="Playback" data-attention={paused || resuming}>
+          <p role="status" className={styles.floor} data-floor={view?.floor}>
+            {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
+            {connection === "reconnecting" && <span> · Reconnecting</span>}
+            {connection === "unavailable" && <span> · Not available</span>}
+          </p>
+          {view && (
+            <>
+              <button
+                type="button"
+                className={paused ? styles.primaryButton : styles.quietButton}
+                aria-describedby={pauseReason ? "playback-pause-reason" : undefined}
+                aria-disabled={playbackButtonDisabled}
+                onClick={() => {
+                  if (!playbackButtonDisabled) controlPlayback({ kind: paused ? "resume" : "pause" });
+                }}
+              >
+                {paused ? "Resume" : "Pause"}
+              </button>
+              {art && (
+                <button
+                  type="button"
+                  className={styles.quietButton}
+                  aria-describedby={artworkStatus ? "table-artwork-status" : undefined}
+                  aria-disabled={redrawDisabled}
+                  onClick={() => { if (!redrawDisabled) choose(redrawIntent); }}
+                >
+                  Redraw scene
+                </button>
               )}
+              {narrationId && (
+                <button
+                  key={narrationId}
+                  type="button"
+                  className={styles.quietButton}
+                  aria-describedby="narration-fallback-help"
+                  disabled={changingPlayback || !isLive}
+                  onClick={() => controlPlayback({ kind: "skip_narration", narrationId })}
+                >
+                  Use GM response
+                </button>
+              )}
+            </>
+          )}
+        </section>
+        <div className={styles.headerNotes}>
+          {pauseReason && <p className={styles.pauseReason} id="playback-pause-reason">{pauseReason}</p>}
+          {narrationId && (
+            <p className={styles.hint} id="narration-fallback-help">Read the Game Master’s original response instead of narration.</p>
+          )}
+          {art && <p role="status" id="table-artwork-status" className={styles.atmosphereStatus}>{artworkStatus}</p>}
+          {!isLive && connection !== "loading" && (
+            <div className={styles.notice}>
+              <span>{view ? "Your place is kept while live updates reconnect." : "The scene could not be loaded."}</span>
+              <button type="button" className={styles.quietButton} onClick={refresh}>Reconnect now</button>
             </div>
-            {pauseReason && <p className={styles.pauseReason} id="playback-pause-reason">{pauseReason}</p>}
-            {narrationId && (
-              <p className={styles.hint} id="narration-fallback-help">Read the Game Master’s original response instead of narration.</p>
-            )}
-            {!isLive && connection !== "loading" && (
-              <div className={styles.notice}>
-                <span>{view ? "Your place is kept while live updates reconnect." : "The scene could not be loaded."}</span>
-                <button type="button" className={styles.quietButton} onClick={refresh}>Reconnect now</button>
-              </div>
-            )}
-            <CommandFeedback submission={resuming ? null : playback.submission} retry={playback.retry} />
-          </section>
-          <Transcript view={view} deliveredTurn={deliveredTurn} />
-          <section className={styles.controls} aria-label="Scene controls">
+          )}
+          <CommandFeedback submission={resuming ? null : playback.submission} retry={playback.retry} />
+        </div>
+      </header>
+      <div className={styles.workspace} data-journal={journalOpen || undefined}>
+        <div className={styles.play} data-art={art?.version ? true : undefined}>
+          <div className={styles.stage} data-art={art?.version ? true : undefined}>
+            {adventureId && art?.version && <TableAtmosphere adventureId={adventureId} art={art} />}
+            <Transcript view={view} deliveredTurn={deliveredTurn} />
             {view && (
-              <>
+              <section className={styles.controls} aria-label="Scene controls">
                 {view.activeCheck && (
                   <CheckControls
                     key={view.activeCheck.id}
@@ -292,11 +289,11 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
                       ))}
                     </div>
                   </fieldset>
-                  <p id="message-hint" className={styles.hint}>{selected.hint}</p>
                   <label htmlFor="turn-message">Message</label>
+                  <p id="message-hint" className={styles.hint}>{selected.hint}</p>
                   <textarea
                     id="turn-message"
-                    rows={3}
+                    rows={2}
                     maxLength={4_000}
                     aria-describedby="message-hint"
                     value={draft}
@@ -314,27 +311,31 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
                   </div>
                 </form>
                 <CommandFeedback submission={paused && acceptedTurn ? null : turn.submission} retry={turn.retry} waiting={holdingTurn} />
-                <details className={styles.characterDetails}>
-                  <summary>Character</summary>
-                  {view.character.sheet && <StoryText>{view.character.sheet}</StoryText>}
-                  <form onSubmit={submitChange}>
-                    <label htmlFor="change-message">Request a character change</label>
-                    <p id="change-hint" className={styles.hint}>Describe the change and what led to it. Only this request goes to the Game Master.</p>
-                    <textarea
-                      id="change-message"
-                      aria-describedby="change-hint"
-                      rows={3}
-                      maxLength={4_000}
-                      value={change}
-                      onChange={(event) => setChange(event.target.value)}
-                    />
-                    <button className={styles.quietButton} type="submit" disabled={!canCompose || !change.trim()}>Request change</button>
-                  </form>
-                </details>
-                {view.rules && <PlayerRules rules={view.rules} />}
-              </>
+              </section>
             )}
-          </section>
+          </div>
+          {view && (
+            <div className={styles.reference}>
+              <details className={styles.characterDetails}>
+                <summary>Character</summary>
+                {view.character.sheet && <StoryText>{view.character.sheet}</StoryText>}
+                <form onSubmit={submitChange}>
+                  <label htmlFor="change-message">Request a character change</label>
+                  <p id="change-hint" className={styles.hint}>Describe the change and what led to it. Only this request goes to the Game Master.</p>
+                  <textarea
+                    id="change-message"
+                    aria-describedby="change-hint"
+                    rows={3}
+                    maxLength={4_000}
+                    value={change}
+                    onChange={(event) => setChange(event.target.value)}
+                  />
+                  <button className={styles.quietButton} type="submit" disabled={!canCompose || !change.trim()}>Request change</button>
+                </form>
+              </details>
+              {view.rules && <PlayerRules rules={view.rules} />}
+            </div>
+          )}
         </div>
         {journalOpen && view && (
           <aside className={styles.journal} aria-labelledby="journal-heading">
@@ -382,8 +383,21 @@ function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deli
   const paused = view?.floor === "paused";
 
   const jumpToLatest = () => {
+    following.current = true;
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   };
+
+  useLayoutEffect(() => {
+    const box = scroll.current;
+    if (!box) return;
+    // Reserving space for artwork, playback notices or a resized composer
+    // must not hide the latest lines while the player is following them.
+    const size = new ResizeObserver(() => {
+      if (following.current) box.scrollTop = box.scrollHeight;
+    });
+    size.observe(box);
+    return () => size.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     if (!transcript) return;
@@ -392,7 +406,6 @@ function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deli
     const ownResult = deliveredTurn && deliveredTurn !== revealed.current;
     if (ownResult) revealed.current = deliveredTurn;
     if (ownResult || openingPaused) {
-      following.current = true;
       jumpToLatest();
       // The composer can be in view while the transcript is above the viewport.
       latest.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
