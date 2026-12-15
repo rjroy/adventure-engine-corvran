@@ -23,10 +23,38 @@ const alternateModel = "gpt-6.2-astra";
 const adventureID = "native-login-test";
 const system = "d20";
 const systemPackage = join(checkout, "plugins", "d20-system");
-const gameplayBudget = 512;
-// Exercise a model ceiling above the proposal's cost but below Session Zero's allowance.
-const modelOutputLimit = 900;
+const ampleGameplayBudget = 4_096;
 const setupOutputTokens = 800;
+type BudgetCase = {
+  title: string;
+  limit: { context: number; input?: number; output: number };
+  answerTokens: number;
+  answerParagraphs: number;
+  ample?: boolean;
+  sessionZero?: boolean;
+};
+const budgetCases = new Map<string, BudgetCase>([
+  ["ample", {
+    title: "native login allows ample gameplay output with an independent input ceiling",
+    limit: { context: 32_768, input: 8_192, output: 8_192 },
+    answerTokens: 2_600,
+    answerParagraphs: 55,
+    ample: true,
+  }],
+  ["limited-output", {
+    title: "native login completes gameplay and Session Zero on a low-output model",
+    limit: { context: 32_768, output: 900 },
+    answerTokens: 700,
+    answerParagraphs: 15,
+    sessionZero: true,
+  }],
+  ["shared-context", {
+    title: "native login leaves room for gameplay input when the context window is tight",
+    limit: { context: 5_600, output: 8_192 },
+    answerTokens: 32,
+    answerParagraphs: 0,
+  }],
+]);
 // These URLs are matched by the injected transport, never fetched.
 const providerBase = "https://api.openai.com/v1";
 const localDiscoveryProbes = new Set([
@@ -40,7 +68,13 @@ const servicePassword = "synthetic-service-password-canary";
 const serviceAuth = { type: "basic", username: "opencode", password: servicePassword } as const;
 const basicHeader = Service.headers({ url: browserOrigin, auth: serviceAuth })?.authorization;
 const question = "Which door did the courier use?";
-const answer = "The courier used the blue door.";
+const shortAnswer = "The courier used the blue door.";
+function gameplayAnswer(paragraphs: number) {
+  return [shortAnswer, ...Array.from({ length: paragraphs }, (_, i) =>
+    `The lockkeeper's ledger marks lantern ${i + 1} as blue, for the couriers. `
+    + "Behind that door, a stair turns under the canal wall. At high water the courier waits on the landing."
+  )].join("\n\n");
+}
 const setupMessage = "Let's plan a d20 adventure about a canal courier.";
 const proposal = {
   reply: "Does this capture the world you want to play in?",
@@ -73,7 +107,7 @@ function completion(
       type: "function",
       function: { name: call.name, arguments: JSON.stringify(call.input) },
     }],
-  } : { role: "assistant", content: "The proposal did not fit." };
+  } : { role: "assistant", content: "The tool call did not fit." };
   const frames = [
     { ...envelope, choices: [{ index: 0, finish_reason: null, delta }] },
     { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "length" }],
@@ -84,13 +118,13 @@ function completion(
   });
 }
 
-async function startHost(fetch: NonNullable<OpenCode.CreateOptions["fetch"]>) {
+async function startHost(limit: BudgetCase["limit"], fetch: NonNullable<OpenCode.CreateOptions["fetch"]>) {
   const { OpenCode } = await import("@opencode/sdk");
   const model = {
     type: "chat",
     package: "@ai-sdk/openai-compatible",
     capabilities: { tools: true, input: ["text"], output: ["text"] },
-    limit: { context: 32_768, output: modelOutputLimit },
+    limit,
   };
   return OpenCode.create({
     app: { version: "2.5.1" },
@@ -222,12 +256,13 @@ async function signInFixture(host: OpenCode.Interface) {
     "The fixture must have an active synthetic OAuth connection");
 }
 
-async function runTable() {
+async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZero }: BudgetCase) {
+  const answer = gameplayAnswer(answerParagraphs);
   const pendingAnswer = Promise.withResolvers<string>();
   let gameplayOutputBudget: number | undefined;
   let setupOutputBudget: number | undefined;
   let unexpectedTransport = false;
-  await using host = await startHost(async (input, init) => {
+  await using host = await startHost(limit, async (input, init) => {
     const request = new Request(input, init);
     // Built-ins discover local providers at startup. Report them unavailable
     // without opening a connection or overriding the role Location's plugins.
@@ -257,6 +292,13 @@ async function runTable() {
     const budget = max_tokens ?? max_completion_tokens;
     assert.ok(typeof budget === "number" && Number.isSafeInteger(budget) && budget > 0,
       "Provider request did not set a positive output budget");
+    assert.ok(budget <= limit.output, `Requested output (${budget}) exceeds the model ceiling (${limit.output})`);
+    // The native Table budget conservatively counts request bytes, including tools.
+    const inputBytes = Buffer.byteLength(body);
+    assert.ok(inputBytes + budget <= limit.context, "The request did not leave room for input within the context window");
+    if (limit.input !== undefined) {
+      assert.ok(inputBytes <= limit.input, "The request exceeded the model's independent input ceiling");
+    }
     const grants = tools.map((tool) => tool.function.name);
     if (grants.includes("session_zero")) {
       assert.deepEqual(grants, ["session_zero"]);
@@ -269,10 +311,11 @@ async function runTable() {
     assert.deepEqual(grants, ["gm_turn"]);
     assert.ok(body.includes(question), "Expected the GM's question");
     gameplayOutputBudget = budget;
+    if (budget < answerTokens) return completion(undefined, budget);
     return completion({
       name: "gm_turn",
       input: { calls: JSON.stringify([{ name: "answer", request: await pendingAnswer.promise, text: answer }]) },
-    }, 4);
+    }, answerTokens);
   });
   await signInFixture(host);
 
@@ -307,6 +350,14 @@ async function runTable() {
       const snapshotPath = `/player/snapshot?${selection}`;
       const before = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
       assert.equal(before.floor, "human");
+      if (limit.input !== undefined) {
+        // The request fits the shared context but cannot reach the model intact.
+        const oversized = { kind: "ask_gm", text: `${question} ${"canal ".repeat(1_500).trim()}` } as const;
+        await readTable(await tableRequest(`/player/commands?${selection}`, {
+          key: crypto.randomUUID(), expectedRevision: before.sceneRevision, intent: oversized,
+        }), 409, "An oversized mandatory input should be rejected before the GM turn");
+        assert.equal(gameplayOutputBudget, undefined, "A rejected command should not reach the model");
+      }
       const key = crypto.randomUUID();
       const receipt = PlayerReceiptSchema.parse(await readTable(await tableRequest(`/player/commands?${selection}`, {
         key, expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
@@ -318,29 +369,40 @@ async function runTable() {
       const turnDeadline = performance.now() + 15_000;
       for (;;) {
         const snapshot = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
-        assert.notEqual(snapshot.floor, "paused", safeOutput(snapshot.pauseReason ?? "Game paused during the GM turn"));
-        if (snapshot.transcript.some((delivery) => delivery.kind === "answer" && delivery.text === answer)) break;
+        assert.notEqual(snapshot.floor, "paused", safeOutput(
+          `${snapshot.pauseReason ?? "Game paused during the GM turn"} `
+          + `(scripted output: ${answerTokens}; requested: ${gameplayOutputBudget ?? "none"})`,
+        ));
+        if (snapshot.transcript.some((delivery) =>
+          delivery.kind === "answer" && delivery.request === receipt.requestId && delivery.text === answer)) break;
         assert.ok(performance.now() < turnDeadline, "Timed out waiting for the GM's answer");
         await Bun.sleep(25);
       }
-      assert.equal(gameplayOutputBudget, gameplayBudget, "Gameplay must retain its output budget");
+      assert.ok(gameplayOutputBudget !== undefined && gameplayOutputBudget >= answerTokens);
+      if (ample) {
+        assert.ok(gameplayOutputBudget >= ampleGameplayBudget, "Gameplay should have ample output when the model has room");
+      } else {
+        assert.ok(gameplayOutputBudget < ampleGameplayBudget, "Gameplay should still work when the model cannot fit ample output");
+      }
 
-      const draft = LibraryDraftSchema.parse(await readTable(await tableRequest("/library", {
-        kind: "begin", system,
-      }), 200));
-      assert.equal(draft.system, system);
-      const response = await tableRequest("/library", {
-        kind: "chat", key: crypto.randomUUID(), id: draft.id, revision: draft.revision, message: setupMessage,
-      }, 25_000);
-      const updated = LibraryDraftSchema.parse(await readTable(response, 200,
-        `Expected a complete ${setupOutputTokens}-token Session Zero proposal (requested budget: ${setupOutputBudget ?? "none"})`));
-      assert.ok(setupOutputBudget !== undefined && setupOutputBudget <= modelOutputLimit,
-        "Session Zero must not request more output than the model advertises");
-      const { reply, ...fields } = proposal;
-      assert.deepEqual(updated, {
-        ...draft, ...fields, revision: draft.revision + 1,
-        messages: [{ role: "user", text: setupMessage }, { role: "assistant", text: reply }],
-      });
+      if (sessionZero) {
+        const draft = LibraryDraftSchema.parse(await readTable(await tableRequest("/library", {
+          kind: "begin", system,
+        }), 200));
+        assert.equal(draft.system, system);
+        const response = await tableRequest("/library", {
+          kind: "chat", key: crypto.randomUUID(), id: draft.id, revision: draft.revision, message: setupMessage,
+        }, 25_000);
+        const updated = LibraryDraftSchema.parse(await readTable(response, 200,
+          `Expected a complete ${setupOutputTokens}-token Session Zero proposal (requested budget: ${setupOutputBudget ?? "none"})`));
+        assert.ok(setupOutputBudget !== undefined && setupOutputBudget >= setupOutputTokens,
+          "Session Zero must still have room for a complete proposal");
+        const { reply, ...fields } = proposal;
+        assert.deepEqual(updated, {
+          ...draft, ...fields, revision: draft.revision + 1,
+          messages: [{ role: "user", text: setupMessage }, { role: "assistant", text: reply }],
+        });
+      }
     } finally {
       // Unblock a fixture call if the daemon accepted the question but the test
       // failed before releasing the scripted reply.
@@ -381,14 +443,17 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
   for (const [key, expected] of Object.entries(fixtureEnvironment(process.cwd()))) {
     assert.ok(process.env[key] === expected, `Missing disposable fixture setting ${key}`);
   }
-  await runTable().catch((error: unknown) => {
+  const budgetCase = budgetCases.get(process.argv[3]);
+  assert.ok(budgetCase, "Missing fixture budget case");
+  await runTable(budgetCase).catch((error: unknown) => {
     console.error(safeOutput(error instanceof Error ? error.stack ?? error.message : String(error)));
     process.exitCode = 1;
   });
 } else {
-  test.skipIf(process.platform !== "linux" || !existsSync(sandbox)
-    || lstatSync("/etc/opencode", { throwIfNoEntry: false }) !== undefined)(
-    "uses the native OpenCode login with distinct gameplay and Session Zero budgets", async () => {
+  const isolatedTest = test.skipIf(process.platform !== "linux" || !existsSync(sandbox)
+    || lstatSync("/etc/opencode", { throwIfNoEntry: false }) !== undefined);
+  for (const [caseID, { title }] of budgetCases) {
+    isolatedTest(title, async () => {
       const cwd = await mkdtemp(join(tmpdir(), "corvran-login-"));
       try {
         const env = fixtureEnvironment(cwd);
@@ -417,7 +482,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
           "--tmpfs", "/tmp",
           ...readOnlyPaths.flatMap((path) => ["--ro-bind", path, path]),
           "--bind", cwd, cwd, "--chdir", cwd, "--",
-          process.execPath, "--no-install", "--no-env-file", import.meta.path, "--fixture-host",
+          process.execPath, "--no-install", "--no-env-file", import.meta.path, "--fixture-host", caseID,
         ], {
           cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
           signal: AbortSignal.timeout(70_000), killSignal: "SIGKILL",
@@ -431,6 +496,6 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
-    }, 75_000,
-  );
+    }, 75_000);
+  }
 }

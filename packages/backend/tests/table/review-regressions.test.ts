@@ -20,6 +20,54 @@ function submit(table: Table, key: string, intent: HumanIntent) {
   return table.submit({ expectedRevision: table.inspect().sceneRevision, key, intent });
 }
 
+test("the default exchange deadline leaves room for a turn after earlier slow activations", async () => {
+  const initial = await open({ system: "freeform" });
+  const receipt = submit(initial, "slow-exchange", { kind: "perform_action", text: "I open the door." });
+  expect(receipt.ok).toBe(true);
+  const state = initial.inspect();
+  // Simulate time already charged by earlier activations without waiting.
+  state.budget.elapsedMs = 120_000;
+  const table = await restoreTable(state, {
+    async runAgent({ call, request }) {
+      if (!request) throw new Error("Missing action");
+      await call({ name: "adjudicate", request: request.id, world: "The door is open." });
+      await call({ name: "handoff" });
+    },
+  });
+  expect(await table.step()).toBe("gm");
+  expect(table.inspect()).toMatchObject({ world: "The door is open.", floor: "human", pending: [] });
+});
+
+test("an explicit short exchange deadline aborts the role and rejects late writes", async () => {
+  const cancelled = Promise.withResolvers<AbortSignal>();
+  const late = Promise.withResolvers<() => Promise<ToolResult>>();
+  const table = await open({
+    system: "freeform",
+    world: "The door is closed.",
+    elapsedBudgetMs: 20,
+    async runAgent({ signal, call, request }) {
+      if (!request) throw new Error("Missing action");
+      late.resolve(() => call({ name: "adjudicate", request: request.id, world: "The door is open." }));
+      await new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => {
+          cancelled.resolve(signal);
+          resolve();
+        }, { once: true });
+      });
+    },
+  });
+  const receipt = submit(table, "short-exchange", { kind: "perform_action", text: "I open the door." });
+  if (!receipt.ok || !receipt.id) throw new Error("The action was not queued");
+  expect(await table.step()).toBe("gm");
+  expect((await cancelled.promise).aborted).toBe(true);
+  const write = await late.promise;
+  expect((await write()).ok).toBe(false);
+  expect(table.inspect()).toMatchObject({
+    world: "The door is closed.", floor: "paused", pauseReason: "Exchange time budget reached",
+    pending: [{ id: receipt.id }],
+  });
+}, 1_000);
+
 test("TABLE-01: addressing a hidden or unknown ID does not disclose the roster", async () => {
   async function attempt(to: string) {
     const addressed: string[] = [];

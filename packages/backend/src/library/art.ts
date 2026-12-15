@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { LibraryArt } from "@corvran/shared";
-import { sceneArtExcerpt } from "../table/protocol";
+import { sceneArtBrief, sceneArtExcerpt } from "../table/protocol";
 import { ArtFailure, renderArtwork } from "./art-codex";
 import { at, inArtworkDirectory, maxImageBytes, readOwnedFile, removeFile, writeNew, writeState } from "./art-files";
 
@@ -18,7 +18,7 @@ type Saved = z.infer<typeof stateSchema>;
 const off: Saved = { enabled: false, status: "off", style: "", illustration: null, lastScene: null };
 
 interface IllustrationRequest {
-  reason: "opt-in" | "style change" | "scene shift";
+  reason: "opt-in" | "style change" | "scene shift" | "requested redraw";
   style: string;
   scene?: string;
 }
@@ -26,7 +26,7 @@ interface IllustrationRequest {
 interface Lane {
   tail: Promise<void>;
   saved?: Saved | null;
-  next?: IllustrationRequest;
+  pending: IllustrationRequest[];
   running?: { cancel: AbortController; done: Promise<void> };
 }
 
@@ -62,7 +62,7 @@ export function createArtwork(root: string) {
     if (!idPattern.test(id)) throw new Error("Invalid artwork adventure");
     let lane = lanes.get(id);
     if (!lane) {
-      lane = { tail: Promise.resolve() };
+      lane = { tail: Promise.resolve(), pending: [] };
       lanes.set(id, lane);
     }
     return lane;
@@ -93,7 +93,7 @@ export function createArtwork(root: string) {
     const previous = saved.illustration?.version;
     const version = crypto.randomUUID();
     const next: Saved = {
-      ...saved, status: lane.next ? "pending" : "ready", illustration: { version, digest: hash(bytes) },
+      ...saved, status: lane.pending.length ? "pending" : "ready", illustration: { version, digest: hash(bytes) },
     };
     await inArtworkDirectory(root, id, true, async (fd) => {
       const candidate = at(fd, `${version}.png`);
@@ -114,9 +114,9 @@ export function createArtwork(root: string) {
   }
 
   function start(id: string, lane: Lane) {
-    const request = lane.next;
-    if (!request || lane.running || closed) return;
-    lane.next = undefined;
+    if (lane.running || closed) return;
+    const request = lane.pending.shift();
+    if (!request) return;
     const cancel = new AbortController();
     lane.running = { cancel, done: run(id, lane, request, cancel.signal) };
   }
@@ -145,7 +145,7 @@ export function createArtwork(root: string) {
           }
         }
         console.error(`[table-art] Artwork failed at ${failure ?? "generation"}`);
-        const failed: Saved = { ...saved, status: lane.next ? "pending" : "failed" };
+        const failed: Saved = { ...saved, status: lane.pending.length ? "pending" : "failed" };
         try {
           await persist(id, lane, failed);
         } catch {
@@ -156,6 +156,29 @@ export function createArtwork(root: string) {
         lane.running = undefined;
         start(id, lane);
       }
+    });
+  }
+
+  function queueScene(id: string, scene: string, reason: "scene shift" | "requested redraw") {
+    if (closed || !idPattern.test(id)) return;
+    const visual = (reason === "scene shift" ? sceneArtExcerpt : sceneArtBrief).safeParse(scene);
+    if (!visual.success) return;
+    const fingerprint = reason === "scene shift" ? hash(visual.data.replaceAll(/\s+/g, " ").toLowerCase()) : undefined;
+    const lane = getLane(id);
+    void serial(lane, async () => {
+      const saved = await load(id, lane);
+      if (closed || !saved?.enabled || fingerprint === saved.lastScene) return;
+      // A fresh explicit request may redraw the same brief without changing
+      // deduplication for ordinary observation excerpts.
+      await persist(id, lane, { ...saved, status: "pending", lastScene: fingerprint ?? saved.lastScene });
+      if (reason === "scene shift") {
+        // Only automatic work is replaceable. Explicit requests keep their FIFO order.
+        lane.pending = lane.pending.filter((job) => job.reason === "requested redraw");
+      }
+      lane.pending.push({ reason, style: saved.style, scene: visual.data });
+      start(id, lane);
+    }).catch(() => {
+      console.error(`[table-art] Could not queue artwork (${reason})`);
     });
   }
 
@@ -182,7 +205,7 @@ export function createArtwork(root: string) {
           ...(saved ?? off), enabled, style: visualStyle, status: enabled ? "pending" : "off", lastScene: null,
         };
         await persist(id, lane, changed);
-        lane.next = enabled ? { reason: saved?.enabled ? "style change" : "opt-in", style: changed.style } : undefined;
+        lane.pending = enabled ? [{ reason: saved?.enabled ? "style change" : "opt-in", style: changed.style }] : [];
         lane.running?.cancel.abort();
         start(id, lane);
         return publicSettings(changed);
@@ -190,20 +213,11 @@ export function createArtwork(root: string) {
     },
 
     updateScene(id: string, scene: string): void {
-      if (closed || !idPattern.test(id)) return;
-      const excerpt = sceneArtExcerpt.safeParse(scene);
-      if (!excerpt.success) return;
-      const fingerprint = hash(excerpt.data.replaceAll(/\s+/g, " ").toLowerCase());
-      const lane = getLane(id);
-      void serial(lane, async () => {
-        const saved = await load(id, lane);
-        if (closed || !saved?.enabled || fingerprint === saved.lastScene) return;
-        await persist(id, lane, { ...saved, status: "pending", lastScene: fingerprint });
-        lane.next = { reason: "scene shift", style: saved.style, scene: excerpt.data };
-        start(id, lane);
-      }).catch(() => {
-        console.error("[table-art] Could not queue artwork for the committed scene");
-      });
+      queueScene(id, scene, "scene shift");
+    },
+
+    redrawScene(id: string, scene: string): void {
+      queueScene(id, scene, "requested redraw");
     },
 
     async image(id: string, version: string): Promise<Response> {
@@ -232,7 +246,7 @@ export function createArtwork(root: string) {
     async close(): Promise<void> {
       closed = true;
       for (const lane of lanes.values()) {
-        lane.next = undefined;
+        lane.pending = [];
         lane.running?.cancel.abort();
       }
       await Promise.all([...lanes.values()].map(async (lane) => {

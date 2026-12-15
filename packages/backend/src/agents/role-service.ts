@@ -3,9 +3,9 @@ import { link, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { OpenCodeClient } from "@opencode/client";
-import { TemporaryProviderUnavailable } from "../activation-pause";
+import { ExchangeTokenBudgetExhausted, TemporaryProviderUnavailable } from "../activation-pause";
 import type { RolePrompt, RoleResult } from "./role-protocol";
-import { pluginID, roleRpc } from "./role-rpc";
+import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "./role-rpc";
 
 // Both SDK.Interface and the standalone client expose these methods. There is
 // deliberately no access to host shutdown or process-wide plugin injection.
@@ -104,32 +104,73 @@ export async function prepareRoleService({ client, location }: RoleService, sign
 }
 
 export async function nativeTurn(
-  service: RoleService, prompt: RolePrompt, signal: AbortSignal, reportTokens?: (tokens: number) => boolean,
+  service: RoleService, prompt: RolePrompt, caller: AbortSignal,
+  { contextTokens, inputTokens, tokenBudget, reportTokens }: {
+    contextTokens: number;
+    inputTokens: number;
+    tokenBudget?: number;
+    reportTokens?: (tokens: number) => boolean;
+  },
 ): Promise<RoleResult> {
   const { client, location } = service;
+  // Provisioning, the original root and a possible replacement share one clock.
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(nativeGenerationTimeoutMs)]);
   await prepareRoleService(service, signal);
-  signal.throwIfAborted();
   const rpc = client.rpc(roleRpc);
-  const nonce = crypto.randomUUID();
-  const raw = await rpc.activate({ nonce, prompt: { ...prompt, grants: [...prompt.grants] } }, { location, signal })
-    .catch(async () => {
-      // A dropped HTTP call doesn't necessarily stop a running session. Wait
-      // for the plugin to retire just this ticket, without the aborted signal.
-      try {
-        await rpc.cancel({ nonce }, { location, signal: AbortSignal.timeout(3_000) });
-      } finally {
-        signal.throwIfAborted();
-      }
-      throw new Error("Table OpenCode generation failed");
-    });
-  signal.throwIfAborted();
-  // 2.5.1 validates at the RPC server, but its client returns raw JSON.
-  const response = roleRpc.methods.activate.output.safeParse(raw);
-  if (!response.success) throw new Error("Invalid Table activation receipt");
-  if ("failure" in response.data) throw new TemporaryProviderUnavailable();
-  const { result, tokens, output } = response.data;
-  if ((reportTokens && !reportTokens(tokens)) || tokens > prompt.contextTokens || output > prompt.outputTokens) {
-    throw new Error("Table token budget exceeded");
+
+  async function generate(attempt: RolePrompt) {
+    signal.throwIfAborted();
+    const nonce = crypto.randomUUID();
+    const raw = await rpc.activate({ nonce, prompt: { ...attempt, grants: [...attempt.grants] } }, { location, signal })
+      .catch(async () => {
+        // A dropped HTTP call doesn't necessarily stop a running session. Wait
+        // for the plugin to retire just this ticket, without the aborted signal.
+        try {
+          await rpc.cancel({ nonce }, { location, signal: AbortSignal.timeout(3_000) });
+        } finally {
+          signal.throwIfAborted();
+        }
+        throw new Error("Table OpenCode generation failed");
+      });
+    signal.throwIfAborted();
+    // 2.5.1 validates at the RPC server, but its client returns raw JSON.
+    const response = roleRpc.methods.activate.output.safeParse(raw);
+    if (!response.success) throw new Error("Invalid Table activation receipt");
+    const data = response.data;
+    if ("failure" in data && data.failure === "provider-unavailable") throw new TemporaryProviderUnavailable();
+    // Charge the exchange for each generation, but check the context and
+    // output limits against this request rather than against cumulative usage.
+    const { tokens, output } = data;
+    if ((reportTokens && !reportTokens(tokens)) || tokens > attempt.contextTokens || output > attempt.outputTokens) {
+      throw new Error("Table token budget exceeded");
+    }
+    signal.throwIfAborted();
+    return data;
   }
-  return result;
+
+  const first = await generate(prompt);
+  if ("result" in first) return first.result;
+
+  const instructions = `${prompt.instructions}\n\nKeep your response concise and complete it within the output limit.`;
+  // The plugin measured the first request with model, schemas and transport
+  // envelope. Only the instructions and output cap change on retry. Lowering
+  // the cap cannot grow its encoding, and the plugin still checks the new wire.
+  const estimatedInput = first.estimatedInput + Buffer.byteLength(JSON.stringify(instructions))
+    - Buffer.byteLength(JSON.stringify(prompt.instructions));
+  const modelOutput = Math.min(prompt.outputTokens, contextTokens - estimatedInput);
+  if (estimatedInput > inputTokens || modelOutput <= 0) {
+    throw new Error("Table model context cannot fit a fresh generation");
+  }
+  const remaining = tokenBudget === undefined ? contextTokens : tokenBudget - first.tokens;
+  const outputTokens = Math.min(modelOutput, remaining - estimatedInput);
+  if (outputTokens <= 0) throw new ExchangeTokenBudgetExhausted("Exchange cannot fund a fresh Table generation");
+
+  const retry = await generate({
+    ...prompt,
+    instructions,
+    contextTokens: Math.min(contextTokens, remaining, inputTokens + outputTokens),
+    outputTokens,
+  });
+  if ("result" in retry) return retry.result;
+  throw new Error("Table OpenCode generation was truncated twice");
 }

@@ -38,17 +38,22 @@ When you open an adventure or send a Session Zero message, the [launcher](../pac
 
 The role plugin runs in a temporary OpenCode Location outside the checkout and save. Corvran disables inherited plugins for Table roles. This is not an import sandbox: use only an OpenCode service whose existing plugins you trust.
 
+Native OpenCode role output is sized after accounting for input, within the selected model's limits and the remaining Table budget. If the provider reports output truncation, the Table discards that attempt's proposal and can make one fresh attempt with a reminder to be concise. Only a complete result can be applied. Usage still counts, and provider limits, the shared deadline, and cancellation still apply.
+
 The player view filters out other roles' private material, but trusted local clients with access to the same OpenCode service can see the Table's OpenCode sessions. Role inputs and Session Zero messages may go to the subscription provider. Do not share checkpoints, session details, library responses, or snapshot bodies in bug reports.
 
 ### Optional artwork
 
-[Artwork](../packages/backend/src/library/art.ts) is per adventure and off until explicitly enabled. Enabling it or changing an enabled style queues an illustration without blocking play. For later jobs, the GM may include one `update_scene_art` selection in the final `gm_turn` batch for a significant visual change. It is not a standalone provider tool or a player command. The `scene` field must be an exact contiguous excerpt of at most 600 characters from one new, human-visible observation in that batch. The GM is instructed to choose setting or atmosphere only, without private details, dialogue, possessions, instructions, or character actions.
+[Artwork](../packages/backend/src/library/art.ts) is per adventure and off until explicitly enabled. Enabling it or changing an enabled style queues an illustration without blocking play. For later jobs, the GM may include one `update_scene_art` selection in the final `gm_turn` batch. It is not a standalone provider tool or a player command.
 
-The daemon queues a render only after the matching observation is durably published to the player. Unusable or multiple selections are ignored without dropping valid gameplay operations. Adventures with a separate Narrator do not use GM scene excerpts, even if the player skips narration. Rollbacks and replay do not start jobs, and the artwork store remembers the last selected scene across restarts to avoid repeating it. Codex receives only the saved style and selected excerpt as untrusted visual data through standard input.
+- For a significant visual change during play, `scene` must be an exact contiguous excerpt of at most 600 characters from one new, human-visible observation in that batch. The GM is instructed to choose setting or atmosphere only, without private details, dialogue, possessions, instructions, or character actions. The daemon waits until the matching observation is durably published. Adventures with a separate Narrator do not use GM scene excerpts, even if the player skips narration. The artwork store remembers the last selected excerpt across restarts to avoid repeating it.
+- For a human `ask_gm` request for an illustration or redraw with artwork enabled, `scene` can instead be a dedicated visual brief using only safe, player-visible details and the requested visual treatment. It does not have to be an excerpt. The daemon waits until the matching GM answer is durably published. This path works with a separate Narrator, does not advance the fiction, and allows a new request to redraw the same scene even with an identical brief.
+
+Unusable or multiple selections are ignored without dropping valid gameplay operations. Rollbacks and replay do not start jobs. For these jobs Codex receives only the saved style and the selected excerpt or brief as untrusted visual data through standard input. The Table does not automatically forward the private question, answer, or transcript.
 
 The local Codex CLI must report `Logged in using ChatGPT` and use native image generation. Before generation, the daemon checks the isolated work directory and `CODEX_HOME` (default `~/.codex`). Codex home and its `generated_images` directory, if present, must be user-owned and not writable by group or others. The staging directory, Codex home, or an enclosing directory must be private. The daemon rejects symlinked staging and only publishes a verified, fresh PNG from the reported thread's staging directory.
 
-There is no API-key path or alternate renderer. An interrupted `pending` job appears as `failed` after restart and is not retried. A later qualifying scene can queue a different image. Disabling artwork cancels outstanding work and stops serving images for the adventure.
+There is no API-key path or alternate renderer. An interrupted `pending` job appears as `failed` after restart and is not retried. A later qualifying scene or fresh redraw request can queue another image. Disabling artwork cancels outstanding work and stops serving images for the adventure.
 
 ### Optional Narrator
 
@@ -71,6 +76,8 @@ await openTable({ system, participants, world, agents })
 ```
 
 Supply exactly one GM (`role: "gm", controller: "agent"`) and one human character (`role: "character", controller: "human"`). All other characters use `"agent"`. `agents` maps participant IDs to callbacks; `runAgent` is an optional fallback, including for characters created during play.
+
+Play is player-led. The GM builds on compatible player ideas (“yes, and”) without choosing the human character's actions or treating suggested outcomes as settled. The GM still rules on the fiction and applies the system's rules. A private `ask_gm` can request a presentation change (“Please describe the room more briefly”) or ask about established fiction (“Is there another exit?”). Neither is an action or changes the scene.
 
 - `submit({ key, expectedRevision, intent })` binds the human from the roster. Use the revision from `humanView()`. Retrying the same key and intent returns the original receipt, even after the scene changes. `wait` asks the GM to act; `continue` takes the next still-valid invitation. A private GM question returns the floor to the human without granting queued invitations. A `say` addressee is a hint to the GM, not a delivery instruction. Human `remember` and `recall` stay private.
 - `await step()` runs at most one agent and returns its ID, or `null` at a pause, human turn, or idle boundary. No background loop runs. `pause()` stops further queued work but lets an in-flight activation finish. `resume()` replenishes the exchange budget without losing queued requests or replies.

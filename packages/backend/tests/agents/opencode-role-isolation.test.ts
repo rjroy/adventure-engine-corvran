@@ -1,26 +1,27 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  inheritedCanary, projectCanary, type traceRoleService, type traceStalledCancellation,
+  inheritedCanary, projectCanary, type traceRoleService, type traceWorkerCancellation,
 } from "./opencode-role-fixture";
 
 let trace: Awaited<ReturnType<typeof traceRoleService>>["roles"];
 let cancellation: Awaited<ReturnType<typeof traceRoleService>>["cancellation"];
 
 async function runRoleFixture(timeoutMs: number, ...args: string[]) {
-  const root = await mkdtemp(join(tmpdir(), "corvran-role-fixture-"));
+  const root = await mkdtemp("/tmp/opencode/corvran-role-fixture-");
   try {
     const cwd = join(root, "caller");
     const sibling = join(root, "sibling");
     const configHome = join(root, "config");
     const config = join(configHome, "opencode");
     const home = join(root, "home");
+    const runtime = join(root, "runtime");
     await Promise.all([
       mkdir(cwd), mkdir(sibling), mkdir(home), mkdir(join(root, "cancellation")),
       mkdir(config, { recursive: true }),
+      mkdir(runtime, { mode: 0o700 }),
     ]);
     await Promise.all([
       writeFile(join(config, "AGENTS.md"), inheritedCanary),
@@ -44,6 +45,7 @@ async function runRoleFixture(timeoutMs: number, ...args: string[]) {
         XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"),
         XDG_STATE_HOME: join(root, "state"),
+        XDG_RUNTIME_DIR: runtime,
         TMPDIR: root,
       },
       stdout: "pipe",
@@ -194,7 +196,7 @@ test("a provider that never finishes cancelling cannot wedge the shared OpenCode
   // The child emits the trace only after host.close() returns. The worker
   // watchdog also requires a normal process exit, not just a written trace.
   const observed = JSON.parse(await runRoleFixture(25_000, "stalled-cancellation")) as
-    Awaited<ReturnType<typeof traceStalledCancellation>>;
+    Awaited<ReturnType<typeof traceWorkerCancellation>>;
   expect(observed).toMatchObject({
     abortedWithReason: true,
     cancelledBody: true,
@@ -212,3 +214,41 @@ test("native provider 503 retries once inside the same activation and completes 
 test("native provider 503 exhausts one retry, persists a safe distinct pause, then resumes the committed turn", async () => {
   await runRoleFixture(45_000, "provider-503-persistent");
 }, 50_000);
+
+test("a truncated native proposal is discarded before one fresh, metered generation commits", async () => {
+  await runRoleFixture(35_000, "length-once");
+}, 40_000);
+
+test("two truncations charge both generations and pause without writing the partial narration", async () => {
+  await runRoleFixture(35_000, "length-persistent");
+}, 40_000);
+
+test.each([
+  ["has exactly exhausted", "length-budget-exact"],
+  ["has only one token left in", "length-budget-tiny"],
+] as const)("truncation pauses without another request when the Table %s its exchange budget", async (_description, mode) => {
+  await runRoleFixture(35_000, mode);
+}, 40_000);
+
+test("cancelling a fresh generation after truncation cannot dispatch either attempt", async () => {
+  const observed = JSON.parse(await runRoleFixture(25_000, "length-cancellation")) as
+    Awaited<ReturnType<typeof traceWorkerCancellation>>;
+  expect(observed).toMatchObject({
+    abortedWithReason: true,
+    cancelledBody: true,
+    providerAborted: true,
+    providerCalls: 3,
+    tokens: [24],
+    recoveryContextIsolated: true,
+    recoveryOutcome: "dispatched",
+    dispatched: [{ activationID: "after-cancel", participantID: "caldris", name: "yield_turn" }],
+  });
+}, 30_000);
+
+test("an unfunded length retry checkpoints an authorized read and resumes without asking the model to read again", async () => {
+  await runRoleFixture(35_000, "length-after-read");
+}, 40_000);
+
+test("a valid 6000-token proposal survives over 1 MiB of fragmented native SSE", async () => {
+  await runRoleFixture(30_000, "fragmented-proposal");
+}, 35_000);

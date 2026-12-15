@@ -9,6 +9,9 @@ import {
   type RoleTool, type WorkerInput,
 } from "./role-protocol";
 
+export const defaultRoleContextTokens = 8_192;
+export const defaultRoleOutputTokens = 512;
+
 type Budget = {
   model: string;
   contextTokens?: number;
@@ -32,7 +35,12 @@ type Identity<Participant extends string> = {
 
 export type RoleActivation<Participant extends string = string> = Identity<Participant>
   & Pick<RolePrompt, "instructions" | "context" | "grants">
-  & { signal: AbortSignal; reportTokens?: (tokens: number) => boolean };
+  & {
+    signal: AbortSignal;
+    reportTokens?: (tokens: number) => boolean;
+    outputTokens?: number;
+    tokenBudget?: number;
+  };
 
 export type RoleDispatch<Participant extends string = string> = Identity<Participant>
   & NonNullable<RoleResult["proposal"]>;
@@ -258,13 +266,16 @@ export function openOpenCode<Participant extends string = string>(
   config: OpenCodeProvider,
   dispatch: (call: RoleDispatch<Participant>) => string,
 ) {
-  const { model, contextTokens = 8192, outputTokens = 512 } = config;
+  const {
+    model, contextTokens = defaultRoleContextTokens, inputTokens = contextTokens, outputTokens: outputLimit = defaultRoleOutputTokens,
+  } = config;
   const provider = "service" in config
     ? { service: { client: config.service.client, location: { ...config.service.location } } }
     : controlled(config);
   if (("service" in provider && !nativeModel.test(model))
-    || !Number.isSafeInteger(contextTokens) || !Number.isSafeInteger(outputTokens)
-    || outputTokens <= 0 || contextTokens <= outputTokens) {
+    || !Number.isSafeInteger(contextTokens) || !Number.isSafeInteger(outputLimit)
+    || !Number.isSafeInteger(inputTokens) || inputTokens <= 0
+    || outputLimit <= 0 || contextTokens <= outputLimit) {
     throw new Error("Invalid Table provider settings");
   }
   const consumed = new Set<string>();
@@ -275,12 +286,23 @@ export function openOpenCode<Participant extends string = string>(
     async activate(input: RoleActivation<Participant>) {
       const { activationID, adventureID, participantID, instructions, context } = input;
       const key = JSON.stringify([adventureID, activationID]);
-      const signal = AbortSignal.any([input.signal, shutdown.signal, AbortSignal.timeout(30_000)]);
+      // The native service owns its execution deadline across attempts.
+      const signals = [input.signal, shutdown.signal];
+      if (!("service" in provider)) signals.push(AbortSignal.timeout(30_000));
+      const signal = AbortSignal.any(signals);
       signal.throwIfAborted();
       if (running || consumed.has(key)) throw new Error("Busy or stale Table activation");
+      const outputTokens = input.outputTokens ?? outputLimit;
+      const tokenBudget = input.tokenBudget ?? contextTokens;
+      // The wire protocol enforces a combined limit. Express any separate
+      // input ceiling there without changing the role protocol or its guards.
+      const combinedLimit = Math.min(contextTokens, tokenBudget, inputTokens + outputTokens);
       const grants: RoleTool[] = [...input.grants];
-      const parsed = rolePrompt.safeParse({ instructions, context, grants, model, contextTokens, outputTokens });
+      const parsed = rolePrompt.safeParse({
+        instructions, context, grants, model, contextTokens: combinedLimit, outputTokens,
+      });
       if (!activationID || !adventureID || !participantID || !instructions.trim() || !context.trim()
+        || !Number.isSafeInteger(tokenBudget) || outputTokens > outputLimit || outputTokens >= combinedLimit
         || new Set(grants).size !== grants.length || !parsed.success) {
         throw new Error("Invalid Table activation");
       }
@@ -288,7 +310,9 @@ export function openOpenCode<Participant extends string = string>(
       checkBudget(instructions + context, prompt);
       consumed.add(key);
       running = "service" in provider
-        ? nativeTurn(provider.service, prompt, signal, input.reportTokens)
+        ? nativeTurn(provider.service, prompt, signal, {
+          contextTokens, inputTokens, tokenBudget: input.tokenBudget, reportTokens: input.reportTokens,
+        })
         : isolatedTurn(prompt, provider, signal, input.reportTokens);
       try {
         const { sessionID, parentID, proposal, outcome } = await running;

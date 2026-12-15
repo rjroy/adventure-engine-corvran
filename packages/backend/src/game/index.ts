@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { OpenCodeProvider } from "../agents/opencode";
 import type { Store } from "../storage";
 import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
-import { openCast } from "./cast";
+import { openCast, type SceneArtSelection } from "./cast";
 import { continuityAfterTurn, loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
 import { humanView, playerFeed } from "./player";
 
@@ -13,6 +13,7 @@ export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "du
   sceneArtwork?: {
     enabled: () => boolean;
     onPublishedScene: (scene: string) => void;
+    onRequestedRedraw: (scene: string) => void;
   };
 } & ({ provider: OpenCodeProvider; offline?: never } | { offline: true; provider?: never });
 
@@ -34,7 +35,7 @@ export async function openGame(options: OpenGameOptions) {
   let staged: TurnProgress | undefined;
   // Artwork choices are ephemeral. Neither a rollback nor a restored
   // checkpoint may reissue a scene render.
-  let selectedScene: string | undefined;
+  let selectedScene: SceneArtSelection | undefined;
   let activation: Parameters<NonNullable<OpenTableOptions["onActivation"]>>[0] | undefined;
   let active: Promise<string | null> | undefined;
   let writes = Promise.resolve();
@@ -178,6 +179,7 @@ export async function openGame(options: OpenGameOptions) {
     return serialize(async () => {
       const scene = activation?.outcome === "committed" ? selectedScene : undefined;
       const priorInboxSize = scene ? humanView(committed.state).inbox.length : 0;
+      const request = committed.state.pending[0];
       const state = live.inspect();
       const next = { ...committed, state };
       if (activation?.outcome === "committed") {
@@ -190,14 +192,25 @@ export async function openGame(options: OpenGameOptions) {
         next.progress = staged;
       }
       await save(next);
-      // Only a newly published human observation from this activation can
-      // authorize the excerpt. No draft, Narrator source, or replay is read.
-      if (scene && humanView(committed.state).inbox.slice(priorInboxSize)
-        .some(({ kind, text }) => kind === "observation" && text.includes(scene))) {
+      if (scene && sceneArtwork) {
+        const deliveries = humanView(committed.state).inbox.slice(priorInboxSize);
         try {
-          if (sceneArtwork?.enabled()) sceneArtwork.onPublishedScene(scene);
+          if (sceneArtwork.enabled()) {
+            if (scene.kind === "redraw") {
+              // Confirm that this activation answered this human's request. The
+              // answer authorizes the render, but only the visual brief is sent.
+              if (request?.id === scene.requestId && request.id === activation?.requestId
+                && request.from === humanId && request.intent.kind === "ask_gm"
+                && deliveries.some((delivery) => delivery.kind === "answer" && delivery.request === request.id)) {
+                sceneArtwork.onRequestedRedraw(scene.scene);
+              }
+            } else if (deliveries.some(({ kind, text }) => kind === "observation" && text.includes(scene.scene))) {
+              // No draft, Narrator source, older observation, or replay can authorize an excerpt.
+              sceneArtwork.onPublishedScene(scene.scene);
+            }
+          }
         } catch {
-          console.error("[game] Could not queue published scene artwork");
+          console.error(`[game] Could not queue scene artwork (${scene.kind})`);
         }
       }
       if (activation) {

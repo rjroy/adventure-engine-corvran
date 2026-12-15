@@ -49,10 +49,22 @@ If you can't open a save or get a Session Zero reply, make sure OpenCode is runn
 
 Ctrl-C stops the Table, not OpenCode. Run `./play` again and reopen your adventure from the library. If you land on an old Table URL, choose **Return to library**.
 
+## At the Table
+
+You decide what your character does. The GM takes a “yes, and” approach: it builds on your ideas where they fit and looks for alternatives when a plan won't work. Use **Act** to try something, such as “I look for a way around the guard.” The fiction and rules still determine what happens.
+
+Use **Ask** to speak privately to the GM without taking an in-world action. “Keep the horror offscreen, please” is a request about presentation, not a change to what happened. “Can my character see a way around the guard?” asks for a ruling about the fiction without attempting to sneak past.
+
+The Table sizes native OpenCode replies to the selected model and available budget. If the model cuts a reply short, the Table discards that attempt's proposal and tries once more from scratch if limits allow. Provider limits and cancellation still apply.
+
 ## Optional scene artwork
 
 Artwork is off by default. Before opting in, make sure the local Codex CLI (`codex`) is on `PATH` and that `codex login status` reports `Logged in using ChatGPT`. Artwork uses only the CLI's native image generation. API keys and alternate providers are not supported. Codex image staging must be private or inside a private directory you own, such as a private `~/.codex`. The Table rejects unsafe or symlinked staging before generating an image.
 
-Select **Generate scene artwork** when creating or importing a save, or enable it later in **Artwork settings** and select **Save artwork settings**. You can add an **Art style** note. The initial illustration and later artwork can use your ChatGPT subscription allowance. For a significant visual change, the GM can choose a short excerpt of setting or atmosphere from a new observation. The Table sends Codex the saved style and only that excerpt, up to 600 characters, after the observation is visible to you. The GM is instructed to leave out dialogue, character actions, possessions, instructions, and private details. Ordinary turns and replay do not trigger a render on their own. Adventures with a separate Narrator do not use GM scene excerpts for artwork.
+Select **Generate scene artwork** when creating or importing a save, or enable it later in **Artwork settings** and select **Save artwork settings**. You can add an **Art style** note. The initial illustration and later artwork can use your ChatGPT subscription allowance.
 
-You can play with the default background when you see **Artwork pending** or **Artwork unavailable**. If an attempt fails or you stop the Table mid-generation, the Table does not retry it. To request a new illustration, change **Art style** and save.
+With artwork enabled, use **Ask** to request a redraw: “Could you redraw this room from the doorway?” The GM can write a separate visual brief about the current scene. The Table sends Codex only that brief and the saved style after the GM's answer appears. It does not automatically forward your private message, the answer, or transcript text. This works with a separate Narrator and does not advance the story. A new request can redraw the same scene; replaying a turn does not.
+
+For a significant visual change during play, the GM can instead pick an exact excerpt of setting or atmosphere from one new observation you can see. The Table sends only that excerpt, up to 600 characters, and the saved style after the observation appears. The GM is instructed to leave out dialogue, character actions, possessions, instructions, and private details. Ordinary turns do not trigger a render on their own. This excerpt path is not available with a separate Narrator.
+
+You can play with the default background when you see **Artwork pending** or **Artwork unavailable**. The Table does not retry a failed or interrupted render on its own. To try for another illustration, send a new redraw request or change **Art style** and save.

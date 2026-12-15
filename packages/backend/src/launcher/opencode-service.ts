@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { OpenCode, type ModelInfo, type OpenCodeClient } from "@opencode/client";
 import { fallback as registrationPath, Service, type Endpoint, type Info } from "@opencode/client/service";
 import { z } from "zod";
+import { defaultRoleOutputTokens } from "../agents/opencode";
 import { nativeModel } from "../agents/role-rpc";
 import { prepareRoleService } from "../agents/role-service";
 import { inside, LaunchError } from "./config";
@@ -100,13 +101,14 @@ function modelBudget({ limit }: ModelInfo, system: string, purpose: ProviderPurp
   if (!limit || !positive(limit.context) || !positive(limit.output) || (limit.input !== undefined && !positive(limit.input))) {
     throw new LaunchError(`The OpenCode default model has invalid token limits. ${modelHelp}`);
   }
-  const outputTokens = Math.min(purpose === "session-zero" ? 4096 : 512, limit.output);
-  // Session Zero can trade unused output space for more input, but not
-  // beyond a model's independent input limit.
-  const inputTokens = limit.input ?? limit.context;
-  const contextTokens = Math.min(limit.context, inputTokens + outputTokens);
-  if (Math.min(inputTokens, contextTokens - Math.min(512, outputTokens)) <= 768
-    || (system === "apocrypha" && contextTokens < 32768)) {
+  const contextTokens = limit.context;
+  const inputTokens = limit.input ?? contextTokens;
+  // This is a ceiling, not a fixed reservation. Gameplay and Session Zero
+  // choose how much to request after measuring the input for each generation.
+  const outputTokens = Math.min(purpose === "session-zero" ? 4_096 : 8_192, limit.output, contextTokens - 1);
+  const minimumOutput = Math.min(defaultRoleOutputTokens, outputTokens);
+  if (Math.min(inputTokens, contextTokens - minimumOutput) <= 768
+    || (system === "apocrypha" && Math.min(contextTokens, inputTokens + outputTokens) < 32_768)) {
     throw new LaunchError("The OpenCode default model has too little context for this Table. Select a larger default model in OpenCode.");
   }
   return { outputTokens, contextTokens, inputTokens };
