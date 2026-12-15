@@ -4,7 +4,7 @@
   CHARACTER STORY TEMPLATE
   ========================
   This file tracks narrative elements: story arcs, objectives, and recent events.
-  Game mechanics (HP, conditions, spell slots, etc.) belong in sheet.md.
+  Game mechanics (HP, conditions, spell slots, etc.) belong on the character sheet.
   Update this file as the story progresses.
 -->
 
@@ -42,7 +42,7 @@
 
 <!--
   NPCs currently traveling with or closely allied to the character.
-  For world NPCs, use the world's characters.md file.
+  Keep details about other NPCs in the GM notes.
 -->
 
 - **[Companion Name]**: [Brief description and relationship]

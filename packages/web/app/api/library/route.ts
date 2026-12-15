@@ -4,6 +4,7 @@ import {
   LibraryDraftSchema,
   LibraryIndexSchema,
   LibraryOpenSchema,
+  libraryWriteTimeoutMs,
   type LibraryCommand,
 } from "@corvran/shared";
 import {
@@ -14,8 +15,8 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const commandLimit = 1024 * 1024;
-const postTimeoutMs = 90_000;
 const imageType = "image/png";
+
 const errorMessages = {
   400: "The library request is invalid.",
   403: "This library request is not allowed.",
@@ -66,7 +67,6 @@ function projectReply(value: unknown, kind?: LibraryCommand["kind"]) {
     case "begin":
     case "chat": return LibraryDraftSchema.parse(value);
     case "create":
-    case "import":
     case "art": return LibraryAdventureSchema.parse(value);
     case "open": return LibraryOpenSchema.parse(value);
     case "discard":
@@ -109,7 +109,7 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
     connection.headers.Accept = imageType;
   }
 
-  const deadline = method === "POST" ? AbortSignal.timeout(postTimeoutMs) : undefined;
+  const deadline = method === "POST" ? AbortSignal.timeout(libraryWriteTimeoutMs.proxy) : undefined;
   const signal = deadline ? AbortSignal.any([req.signal, deadline]) : req.signal;
   try {
     const response = await requestTable(connection, method, path, signal, {
@@ -117,6 +117,7 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
       idleTimeoutMs: method === "GET" ? 10_000 : undefined,
     });
     if (response.statusCode !== 200) {
+      // A daemon rejection is its outcome, not a proxy timeout or disconnect.
       response.destroy();
       return upstreamError(response.statusCode, kind);
     }

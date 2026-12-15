@@ -144,27 +144,9 @@ Load `references/npc-example.md` for a complete Goblin Warrior stat block with d
 
 ## Rolling Dice for HP and Damage
 
-Use the mcp__corvran__roll_dice tool for randomized values:
-
-**Roll HP for a creature with 3d8 + 6:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 3, "d": 8 }], "modifier": 6 }
-```
-
-**Roll damage for a longsword attack (1d8 + 3):**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 8 }], "modifier": 3 }
-```
-
-**Roll 2d6 for greatsword damage:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 2, "d": 6 }], "modifier": 4 }
-```
-
-The tool returns JSON with the total and individual rolls for narration.
+- **Creature HP:** Roll 3d8 and add 6.
+- **Longsword damage:** Roll 1d8 and add 3.
+- **Greatsword damage:** Roll 2d6 and add 4.
 
 ## Common Stat Block Patterns
 
@@ -212,7 +194,7 @@ Spells: mage armor, magic missile, fireball (3rd level)
 
 ## Recording NPCs
 
-After creating a stat block, add it to the adventure's `characters.md` file for reference during play. Include:
+Keep the stat block in the GM notes for reference during play. Include:
 - Full stat block
 - Location where the NPC can be found
 - Role in the story

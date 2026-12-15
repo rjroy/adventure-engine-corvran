@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { get } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { backend, checkDotenv, checkPrerequisites, localEnv, repo, run, selectedEnv, StartupError, web } from "./table-common.mjs";
@@ -109,9 +109,12 @@ function startChild(kind, command, args, options, stop) {
   for (const stream of [child.stdout, child.stderr]) {
     if (!stream) continue;
     createInterface({ input: stream }).on("line", (line) => {
-      // The daemon entry point emits deliberately sanitized diagnostics under this prefix.
-      if (isDaemon && line.startsWith("[table-daemon] ")) console.error(line);
-      if (!isDaemon && /\bEADDRINUSE\b/.test(line)) addressInUse = true;
+      if (isDaemon) {
+        // The daemon entry point emits deliberately sanitized diagnostics under this prefix.
+        if (line.startsWith("[table-daemon] ")) console.error(line);
+      } else if (/\bEADDRINUSE\b/.test(line)) {
+        addressInUse = true;
+      }
     });
   }
   child.on("error", () => {});
@@ -218,8 +221,6 @@ await run("play", async () => {
       ...tableEnv,
       TABLE_CONFIG_PATH: config,
       TABLE_LIBRARY_ROOT: dirname(config),
-      ...Object.fromEntries(Object.entries(selectedEnv("CORVRAN_HOME", "ADVENTURES_PATH"))
-        .filter(([, path]) => path).map(([name, path]) => [name, resolve(path)])),
       ...(!fixture ? selectedEnv("CODEX_HOME") : {}),
       ...(fixture ? { CORVRAN_TEST_FIXTURE: "1" } : {}),
     };

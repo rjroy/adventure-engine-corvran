@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import {
   LibraryAdventureSchema, LibraryCommandSchema, LibraryDraftSchema, LibraryIndexSchema,
-  LibraryOpenSchema, type LibraryCommand, type LibraryDraft,
+  LibraryOpenSchema, libraryWriteTimeoutMs, type LibraryCommand, type LibraryDraft,
 } from "@corvran/shared";
+import { providerFailureDetails } from "../agents/provider-diagnostics";
 import { fitsOpeningTurn } from "../game/cast";
 import { openAdventure, providerFor } from "../launcher/adventure";
 import { allowsArtwork, LaunchError, type LaunchConfig } from "../launcher/config";
@@ -10,7 +11,6 @@ import { allowedRequest, createPlayerApp } from "../player-api";
 import { discoverSystems } from "../table/systems";
 import { createArtwork } from "./art";
 import { converse, InvalidSessionZeroProposal, SessionZeroLimit } from "./creation";
-import { discoverLegacy, importLegacy, LegacyTooLarge } from "./legacy";
 import { newGame, openSaves, type Summary } from "./saves";
 
 type Active = {
@@ -20,7 +20,7 @@ type Active = {
   game: Awaited<ReturnType<typeof openAdventure>>;
 };
 type Chat = Extract<LibraryCommand, { kind: "chat" }>;
-type Save = Extract<LibraryCommand, { kind: "import" | "create" }>;
+type Create = Extract<LibraryCommand, { kind: "create" }>;
 
 const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const overBudget = "The world and character sheet are too large for this Table. Shorten them before trying again.";
@@ -61,7 +61,7 @@ async function parseCommand(request: Request) {
 export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
   const { library, authority, browserOrigin } = config;
   if (!library) throw new LaunchError("Missing Table library profile");
-  const { sources, root, testRoot } = library;
+  const { root, testRoot } = library;
   const directories = config.game.packageDirectories;
   const systems = await discoverSystems(directories);
   const saves = await openSaves(config);
@@ -171,26 +171,21 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     return next;
   }
 
-  async function save(command: Save) {
-    const creating = command.kind === "create";
-    const system = creating ? editing(command).system : command.system;
+  async function create(command: Create, signal: AbortSignal) {
+    const { system } = editing(command);
     checkSystem(system);
-    const contents = creating ? { sheet: command.sheet, world: command.world }
-      : await importLegacy(sources, command.legacyId);
-    if (!contents) throw new Rejected(404, "This legacy adventure cannot be imported.");
     const item: Summary = {
       id: crypto.randomUUID(), title: command.title, system, character: command.character,
       artStyle: command.artStyle, lastPlayed: null,
     };
+    const contents = { sheet: command.sheet, world: command.world };
     const limits = config.mode === "test-provider" ? config.provider : undefined;
     if (!await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
       throw new Rejected(413, overBudget);
     }
-    await saves.prepare(item.id, contents);
-    await saves.commit({
-      ...saves.data, adventures: [...saves.data.adventures, item],
-      ...(creating ? { draft: null, chatKeys: [] } : {}),
-    });
+    await saves.publish(item.id, contents, {
+      ...saves.data, adventures: [...saves.data.adventures, item], draft: null, chatKeys: [],
+    }, signal);
     if (!command.artEnabled) return describe(item);
     return configure(item, true, command.artStyle).catch(() => unavailableArt(item));
   }
@@ -202,7 +197,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
 
   async function change(command: LibraryCommand, signal: AbortSignal) {
     signal.throwIfAborted();
-    if ((("artEnabled" in command && command.artEnabled) || (command.kind === "art" && command.enabled))
+    if (((command.kind === "create" && command.artEnabled) || (command.kind === "art" && command.enabled))
       && !allowsArtwork(testRoot)) {
       throw new Rejected(422, "Artwork generation is not available in this fixture.");
     }
@@ -222,8 +217,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
         editing(command);
         await saves.commit({ ...saves.data, draft: null, chatKeys: [] });
         return { ok: true };
-      case "create":
-      case "import": return save(command);
+      case "create": return create(command, signal);
       case "art": {
         // The artwork store owns both the visible settings and the render
         // inputs. A settings edit must not also commit the library manifest.
@@ -246,8 +240,8 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
       return art.image(artworkId(entry(id).id), version);
     }
     const { adventures, draft } = saves.data;
-    const [items, legacy] = await Promise.all([Promise.all(adventures.map(describe)), discoverLegacy(sources)]);
-    return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems, legacy }), { headers });
+    const items = await Promise.all(adventures.map(describe));
+    return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems }), { headers });
   }
 
   async function handle(request: Request) {
@@ -261,13 +255,15 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
       const command = !url.search && await parseCommand(request).catch(() => undefined);
       if (!command) return failure(400, "Invalid library command.");
       action = command.kind;
-      const signal = AbortSignal.any([shutdown, request.signal, AbortSignal.timeout(85_000)]);
+      const deadline = AbortSignal.timeout(libraryWriteTimeoutMs.daemon);
+      const signal = AbortSignal.any([shutdown, request.signal, deadline]);
       // Validate revisions and resolve identities *inside* the same queue as publication.
       const result = writes.then(() => change(command, signal));
       writes = result.then(() => {}, () => {});
       const body = await result;
+      const response = Response.json(body, { headers });
       console.log(`[table-daemon] Library ${action} completed`);
-      return Response.json(body, { headers });
+      return response;
     } catch (error) {
       if (error instanceof SessionZeroLimit) {
         console.warn(`[table-daemon] Library chat exceeded the Session Zero ${error.limit} limit`);
@@ -277,9 +273,10 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
         console.warn("[table-daemon] Library chat rejected an invalid Session Zero proposal");
         return failure(422, "The Game Master couldn't apply that update. Try a shorter message or ask for one change at a time.");
       }
-      if (error instanceof LegacyTooLarge) return failure(413, overBudget);
       if (error instanceof Rejected) return failure(error.status, error.message);
-      const detail = error instanceof LaunchError ? `: ${error.message}` : "";
+      const provider = providerFailureDetails(error);
+      const detail = provider ? `: ${JSON.stringify(provider)}`
+        : error instanceof LaunchError ? `: ${error.message}` : "";
       console.error(`[table-daemon] Library ${action} failed${detail}`);
       return failure(503, "The library could not complete the request.");
     }

@@ -12,10 +12,6 @@ export const saved = {
   id: "owl-watch", title: "Owl Watch", system: "apocrypha", character: "Nera",
   artStyle: "", lastPlayed: "2026-07-01T12:00:00.000Z", art: artOff,
 };
-export const legacy = {
-  id: "clockwork-gate", title: "The Clockwork Gate", system: "apocrypha", character: "Tarin",
-};
-export const copyId = "gate-copy";
 export const createdId = "salt-road";
 export const firstMessage = "An archivist follows a trail of drowned mileposts.";
 export const firstReply = "The mileposts begin at a salt market.";
@@ -130,9 +126,6 @@ export async function startFixture(socketPath) {
         draft = null;
         return adventure;
       }
-      case "import":
-        assert.equal(command.legacyId, legacy.id);
-        return addAdventure(copyId, command.system, command);
       case "art": {
         const current = adventures.get(command.id);
         assert.ok(current);
@@ -142,7 +135,7 @@ export async function startFixture(socketPath) {
       }
       case "open": {
         const adventure = adventures.get(command.id);
-        assert.ok(adventure, "Opening must name a saved adventure, not a legacy source");
+        assert.ok(adventure, "Opening must name a saved adventure");
         const selection = `00000000-0000-4000-8000-${String(++opens).padStart(12, "0")}`;
         active = {
           id: adventure.id, selection,
@@ -160,7 +153,7 @@ export async function startFixture(socketPath) {
   }
 
   function serveLibrary(url, response) {
-    if (!url.search) return json(response, 200, { adventures: [...adventures.values()], systems, legacy: [legacy], draft });
+    if (!url.search) return json(response, 200, { adventures: [...adventures.values()], systems, draft });
     const id = url.searchParams.get("art");
     const version = url.searchParams.get("version");
     images.push({ id, version });

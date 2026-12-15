@@ -69,7 +69,7 @@ function errorResponse(c: Context, code: PlayerErrorCode) {
   return c.json(body, status);
 }
 
-/** Serve on the dedicated Table listener, not under the legacy app. */
+/** Serve on the dedicated Table listener. */
 export function createPlayerApp(options: PlayerAppOptions | SelectedPlayerOptions): Hono {
   const app = new Hono({ getPath: (request) => new URL(request.url).pathname });
   app.notFound((c) => errorResponse(c, "not_found"));

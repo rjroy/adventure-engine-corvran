@@ -162,9 +162,9 @@ async function withStoredDraft(
   const origin = "http://127.0.0.1:3000";
   const open = (provider: OpenCodeProvider) => openCatalog({
     authority: new URL(origin).host, browserOrigin: origin, root: undefined,
-    socketPath: `${root}/unused.sock`, legacySocket: `${root}/unused-legacy.sock`,
+    socketPath: `${root}/unused.sock`,
     mode: "test-provider", provider,
-    library: { root, sources: [], testRoot: root, hasProfileSave: false },
+    library: { root, testRoot: root, hasProfileSave: false },
     game: {
       adventureID: "creation-fixture", system: "d20", packageDirectories: directories,
       world: "Unused fixture world",

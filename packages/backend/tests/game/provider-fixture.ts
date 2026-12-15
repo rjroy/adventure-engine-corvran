@@ -18,6 +18,10 @@ export function completion(name: TurnTool, calls: readonly Tool[], options?: Com
 export function completion(name: "save_continuity", text: string, options?: CompletionOptions): Response;
 export function completion(name: TurnTool | "save_continuity", output: readonly Tool[] | string, options: CompletionOptions = {}) {
   const input = typeof output === "string" ? { text: output } : { calls: JSON.stringify(output) };
+  return toolCompletion(name, input, options);
+}
+
+export function toolCompletion(name: string, input: object, options: CompletionOptions = {}) {
   const envelope = { id: "chatcmpl-library", object: "chat.completion.chunk", created: 1, model: "library" };
   const chunks = [
     { ...envelope, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },

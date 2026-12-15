@@ -8,13 +8,15 @@ const replyByteLimit = 2_400;
 export interface MemoryMatch {
   id: string;
   excerpt: string;
+  source?: string;
 }
 
-type MemoryReply = {
+export type MemoryReply = {
   ok: true;
   matches?: readonly MemoryMatch[];
   memory?: readonly string[];
   text?: string;
+  source?: string;
   nextOffset?: number;
 };
 
@@ -37,7 +39,7 @@ export function memorySlot(record: ParticipantRecord, id: string): number | unde
   if (index < record.memory.length) return index;
 }
 
-function splitsPair(text: string, offset: number): boolean {
+export function splitsPair(text: string, offset: number): boolean {
   const before = text.charCodeAt(offset - 1);
   const after = text.charCodeAt(offset);
   return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
@@ -84,34 +86,65 @@ function fitList<T>(
 
 /** Fit a result without losing a page boundary or returning an empty preview of available data. */
 export function fitMemoryReply(
-  reply: MemoryReply, offset: number, fits: (reply: MemoryReply) => boolean = fitsReply,
+  reply: MemoryReply, offset: number | undefined, fits: (reply: MemoryReply) => boolean = fitsReply,
 ): MemoryReply | undefined {
   if (fits(reply)) return reply;
   if (reply.matches) {
+    // Either the tool's own wire cap or the remaining role context may shrink
+    // a page. Advance by delivered matches only, not the initial page size.
+    const count = reply.matches.length;
     return fitList(reply.matches, ({ excerpt }) => excerpt, (match, excerpt) => ({ ...match, excerpt }),
-      (matches) => ({ ok: true, matches }), fits);
+      (matches) => offset !== undefined && (matches.length < count || reply.nextOffset !== undefined)
+        ? { ok: true, matches, nextOffset: offset + matches.length }
+        : { ok: true, matches }, fits);
   }
   if (reply.memory) {
     return fitList(reply.memory, (text) => text, (_, text) => text, (memory) => ({ ok: true, memory }), fits);
   }
   if (reply.text === undefined) return;
-  const page = (text: string) => ({ ok: true as const, text, nextOffset: offset + text.length });
+  const page = (text: string) => ({ ...reply, text, nextOffset: (offset ?? 0) + text.length });
   const text = fitPrefix(reply.text, (part) => fits(page(part)));
   return text === undefined ? undefined : page(text);
 }
 
 export function searchMemory(record: ParticipantRecord, query: string): MemoryReply {
   const prefix = address(record);
+  function* records() {
+    for (const [index, text] of record.memory.entries()) yield { id: `${prefix}${index}`, text };
+  }
+  return searchRecords(records(), query);
+}
+
+/** World searches page by matching-record count. Omitting offset keeps the
+ * private search tool's existing single-page contract. */
+export function searchRecords(
+  records: Iterable<{ id: string; text: string; source?: string }>, query: string, offset?: number,
+): MemoryReply {
   const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
   const matches: MemoryMatch[] = [];
-  for (const [index, text] of record.memory.entries()) {
+  let skip = offset ?? 0;
+  let more = false;
+  for (const { id, text, source } of records) {
     const found = text.search(literal);
     if (found < 0) continue;
-    matches.push({ id: `${prefix}${index}`, excerpt: text.slice(found, cut(text, found, excerptLimit)) });
-    if (matches.length === searchLimit) break;
+    if (skip > 0) {
+      skip--;
+      continue;
+    }
+    if (matches.length === searchLimit) {
+      more = true;
+      break;
+    }
+    const excerpt = text.slice(found, cut(text, found, excerptLimit));
+    // An exchange read starts just before the hit. Editable notes keep their stable ID.
+    const start = cut(text, 0, Math.max(0, found - 100));
+    matches.push(source ? { id: `${id}@${start}`, source, excerpt } : { id, excerpt });
+    if (offset === undefined && matches.length === searchLimit) break;
   }
-  const reply = fitMemoryReply({ ok: true, matches }, 0);
-  if (!reply) throw new Error("Search result cannot fit the private memory reply limit");
+  const reply = fitMemoryReply({
+    ok: true, matches, ...(more && offset !== undefined ? { nextOffset: offset + matches.length } : {}),
+  }, offset);
+  if (!reply) throw new Error("Search result cannot fit the memory reply limit");
   return reply;
 }
 
@@ -122,12 +155,13 @@ export function recallMemory(memory: readonly string[]): MemoryReply {
   return reply;
 }
 
-export function readMemory(text: string, offset = 0) {
+export function readMemory(text: string, offset = 0, source?: string) {
   if (offset > text.length || splitsPair(text, offset)) return;
   const end = cut(text, offset, readLimit);
   const reply = fitMemoryReply({
-    ok: true, text: text.slice(offset, end), ...(end < text.length ? { nextOffset: end } : {}),
+    ok: true, text: text.slice(offset, end), ...(source ? { source } : {}),
+    ...(end < text.length ? { nextOffset: end } : {}),
   }, offset);
-  if (!reply) throw new Error("Read result cannot fit the private memory reply limit");
+  if (!reply) throw new Error("Read result cannot fit the memory reply limit");
   return reply;
 }

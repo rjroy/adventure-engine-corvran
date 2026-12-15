@@ -98,14 +98,20 @@ function credentialFree(text: string, source: string) {
   assert.ok(!secrets.some((secret) => text.includes(secret)), `${source} exposed a raw credential`);
 }
 
-async function eventually<T>(probe: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
-  const deadline = performance.now() + 8_000;
-  do {
+async function eventually<T>(
+  probe: () => Promise<T>, ready: (value: T) => boolean, label: string,
+  { timeoutMs = 8_000, describePending }: { timeoutMs?: number; describePending?: (value: T) => string } = {},
+): Promise<T> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
     const value = await probe();
     if (ready(value)) return value;
+    if (performance.now() >= deadline) {
+      const details = describePending ? ` (${describePending(value)})` : "";
+      throw new Error(`Timed out waiting for ${label}${details}`);
+    }
     await Bun.sleep(15);
-  } while (performance.now() < deadline);
-  throw new Error(`Timed out waiting for ${label}`);
+  }
 }
 
 function png(ink: number): Buffer {
@@ -185,8 +191,12 @@ async function runFakeCodex(root: string, args: string[]) {
   }
   if (kind !== "exec") return 2;
   if (control.hold) {
-    await eventually(() => Promise.resolve(lstatSync(join(root, "release"), { throwIfNoEntry: false })),
-      Boolean, "fixture release");
+    // Only the test releases the renderer; slow turn processing must not advance the art queue.
+    const release = join(root, "release");
+    while (!lstatSync(release, { throwIfNoEntry: false })) {
+      if (!lstatSync(root, { throwIfNoEntry: false })) return 1; // Parent teardown removed the fixture.
+      await Bun.sleep(15);
+    }
   }
   if (control.output === "failure") {
     console.error(`Fixture generation failed: ${refreshCanary}`);
@@ -529,6 +539,7 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
         text?: string;
         followup?: readonly GmScript[];
         witness?: readonly WitnessScript[];
+        timeoutMs?: number;
       } = {}) {
         assert.equal(gmScript.length + witnessScript.length, 0);
         const before = await snapshot();
@@ -542,7 +553,10 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
           if (failure) throw failure;
           return snapshot();
         }, (view) => view.floor === "paused" ||
-          (view.floor === "human" && gmScript.length === 0 && witnessScript.length === 0), `GM turn ${key}`);
+          (view.floor === "human" && gmScript.length === 0 && witnessScript.length === 0), `GM turn ${key}`, {
+          timeoutMs: options.timeoutMs,
+          describePending: ({ floor }) => `floor=${floor}, remaining GM=${gmScript.length}, Witness=${witnessScript.length}`,
+        });
         assert.equal(gmScript.length + witnessScript.length, 0, "Some scripted turns did not run");
         return { input, receipt, before, after };
       },
@@ -831,6 +845,7 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
       const { before, after } = await player.turn("Look toward Witness", [
         observe(publicObservation), observe(witnessDetail, "witness"), { name: "invite", character: "witness" },
       ], {
+        timeoutMs: 16_000, // Two GM turns and two Witness turns must return control to the human.
         followup: [{
           text: witnessQuestion,
           calls(request, input) {

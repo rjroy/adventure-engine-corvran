@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { privateMemoryTools, sceneArtProposal, tableTool, type Tool } from "../table/protocol";
+import { privateMemoryTools, sceneArtProposal, tableTool, worldMemoryTools, type Tool } from "../table/protocol";
 
 const characterNameLimit = 120;
 export const sessionZeroReplyLimit = 1000;
@@ -80,7 +80,11 @@ function gameplayCalls(input: unknown): TableOperation[] {
 }
 
 export function characterTurn(input: unknown): TableOperation[] {
-  return gameplayCalls(decodeCalls(input));
+  const calls = gameplayCalls(decodeCalls(input));
+  if (calls.some(({ name }) => worldMemoryTools.some((tool) => tool === name))) {
+    throw new Error("World memory operations are only available in GM batches");
+  }
+  return calls;
 }
 
 export function gmTurn(input: unknown) {
@@ -128,7 +132,7 @@ export const rolePrompt = z.strictObject({
   instructions: z.string().min(1),
   context: z.string().min(1),
   grants: z.array(roleTool).max(Object.keys(roleTools).length).readonly().refine(
-    (grants) => !grants.includes("session_zero") || grants.length === 1,
+    (grants) => grants.length === 1 || !grants.includes("session_zero"),
     "Session Zero cannot be combined with other tools",
   ),
   model: z.string().min(1),

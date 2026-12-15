@@ -100,26 +100,9 @@ See `references/action-outcomes.md` for detailed resolution tables.
 
 **Tie between dice values** (non-critical): Player chooses Hope or Fear.
 
-### Using the Dice Tool
+### Checks at the Table
 
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 3 }
-```
-
-Output:
-```json
-{
-  "groups": [
-    { "label": "hope", "rolls": [7] },
-    { "label": "fear", "rolls": [4] }
-  ],
-  "modifier": 3,
-  "total": 14
-}
-```
-
-Compare the "hope" and "fear" group rolls to determine which die is higher for spotlight and token effects.
+Use `offer_check` to state the difficulty, stakes, and applicable modifier. After acceptance, use `roll_check` to record the two Duality Dice. For example, Hope 7 and Fear 4 with a +3 modifier total 14. Hope is higher, so use the Hope outcome for the result against the difficulty.
 
 ## Advantage and Disadvantage
 
@@ -128,11 +111,7 @@ Daggerheart uses additional d6 dice for advantage/disadvantage:
 ### Advantage (+d6)
 Roll an additional d6 and **add** it to your total.
 
-**With the dice tool**, include a third labeled group in the same call:
-```
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }, { "n": 1, "d": 6, "label": "advantage" }], "modifier": 3 }
-```
-All groups sum into the total. The hope/fear determination still comes from comparing the two d12 groups.
+For example, with a +3 modifier, add Hope + Fear + 3 + 1d6. The Table check records only the two d12s. The additional d6 changes the total, not which Duality Die is higher.
 
 **Common sources**:
 - Target is Hidden (against you, until revealed)
@@ -141,7 +120,7 @@ All groups sum into the total. The hope/fear determination still comes from comp
 - Tactical superiority (high ground, flanking)
 
 ### Disadvantage (-d6)
-Roll a d6 and **subtract** it from your total. Since all dice groups are additive, roll the disadvantage d6 in a separate call and subtract the result narratively from the action roll total.
+Roll a d6 and **subtract** it from your total. Only the two d12s determine Hope or Fear.
 
 **Common sources**:
 - You are Frightened (against source of fear)

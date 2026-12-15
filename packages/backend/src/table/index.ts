@@ -443,6 +443,7 @@ export async function openTable(options: OpenTableOptions): Promise<Table> {
   const state: TableState = {
     version: 1, system: { id: system.id, version: system.version }, participants: [],
     world: options.world ?? "", sceneRevision: 0, nextId: 1,
+    worldMemory: { namespace: crypto.randomUUID(), notes: [] },
     pending: [], requests: [], invitations: [], wakes: [], guest: null, handoff: false,
     floor: "human", pausedFrom: null, budget: emptyBudget(), receipts: [], checks: [], rolls: [],
   };
@@ -458,6 +459,7 @@ export async function restoreTable(
   const system = await resolveSystem(state.system.id, options.packageDirectories);
   if (state.system.version !== system.version) throw new Error("Saved Table system version is incompatible");
   const restored = structuredClone(state);
+  restored.worldMemory ??= { namespace: crypto.randomUUID(), notes: [] };
   for (const record of restored.participants) bindPrivateMemory(record);
   return new Table(restored, system, options);
 }

@@ -91,13 +91,14 @@ function containsCredential(output: string): boolean {
 }
 
 function safeOutput(output: string): string {
-  return containsCredential(output) ? "[output withheld: contains a synthetic credential]" : output;
+  return containsCredential(output) ? "[output withheld: contains a synthetic secret]" : output;
 }
 
 function completion(
   call: { name: "gm_turn" | "session_zero"; input: object } | undefined,
   outputTokens: number,
 ) {
+  const finishReason = call ? "tool_calls" : "length";
   const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model: defaultModel };
   const delta = call ? {
     role: "assistant",
@@ -110,7 +111,7 @@ function completion(
   } : { role: "assistant", content: "The tool call did not fit." };
   const frames = [
     { ...envelope, choices: [{ index: 0, finish_reason: null, delta }] },
-    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "length" }],
+    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
       usage: { prompt_tokens: 20, completion_tokens: outputTokens, total_tokens: 20 + outputTokens } },
   ];
   return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`, {
@@ -208,11 +209,15 @@ function serveSdk(host: OpenCode.Interface) {
   });
 }
 
-async function tableRequest(path: string, command?: LibraryCommand | PlayerCommand, timeout = 1_500): Promise<Response> {
+async function tableRequest(
+  path: string, command?: LibraryCommand | PlayerCommand, timeout = 1_500,
+): Promise<Response> {
   return fetch(`${browserOrigin}${path}`, {
     unix: join(process.cwd(), "table.sock"),
     method: command === undefined ? "GET" : "POST",
-    headers: { Origin: browserOrigin, ...(command && { "Content-Type": "application/json" }) },
+    headers: {
+      Origin: browserOrigin, ...(command && { "Content-Type": "application/json" }),
+    },
     body: command === undefined ? undefined : JSON.stringify(command),
     signal: AbortSignal.timeout(timeout),
   });
@@ -220,7 +225,8 @@ async function tableRequest(path: string, command?: LibraryCommand | PlayerComma
 
 async function readTable(response: Response, status: number, detail = "Unexpected Table response"): Promise<unknown> {
   const body = await response.text();
-  assert.ok(!containsCredential(body + JSON.stringify([...response.headers])), "Table response leaked a credential");
+  const output = body + JSON.stringify([...response.headers]);
+  assert.ok(!containsCredential(output), "Table response leaked a credential");
   assert.equal(response.status, status, `${detail}: ${body}`);
   return JSON.parse(body);
 }

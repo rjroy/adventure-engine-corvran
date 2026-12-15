@@ -95,7 +95,7 @@ The GM's starting Fear provides immediate narrative options for the opening sess
 
 ### Recording Frame Selection
 
-When using a frame, document it in `worlds/{slug}/world_state.md`:
+When using a frame, record it in the campaign's setting notes:
 
 ```markdown
 ## Campaign Frame
@@ -196,15 +196,15 @@ Questions should:
 
 ## Integration with World Building
 
-Frame elements should flow into your world documentation:
+Use the frame to inform both setting notes and preparation:
 
 | Frame Section | Maps To |
 |---------------|---------|
-| Overview | `worlds/{slug}/world_state.md` |
+| Overview | Campaign setting notes |
 | Communities/Ancestries/Classes | Character creation guidance |
-| Distinctions | `worlds/{slug}/locations.md`, custom rules |
+| Distinctions | Location notes and custom rules |
 | Inciting Incident | Opening session prep |
-| NPCs from frame | `worlds/{slug}/characters.md` |
+| NPCs from frame | GM notes on NPCs |
 | Session Zero Answers | Player backstory integration |
 
 ## Reframing an Existing Campaign
@@ -214,7 +214,7 @@ When reframing mid-campaign:
 1. **Discuss with players** - Get buy-in for the tonal/thematic shift
 2. **Identify what persists** - Core relationships, ongoing plots, character arcs
 3. **Define what changes** - New themes, adjusted tone, revealed distinctions
-4. **Update documentation** - Revise world_state.md to reflect new frame
+4. **Update the setting notes** - Record the revised frame
 5. **Introduce narratively** - The reframe should feel earned, not arbitrary
 
 ### Partial Reframing
@@ -224,7 +224,7 @@ Sometimes only parts of the frame need adjustment:
 - **New themes emerge**: Original themes resolve, new ones arise
 - **Distinctions revealed**: Hidden world elements come to light
 
-Document changes as "Frame Evolution" in world_state.md.
+Record these changes under "Frame Evolution" in the setting notes.
 
 ## References
 

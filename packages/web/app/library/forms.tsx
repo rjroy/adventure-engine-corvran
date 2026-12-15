@@ -1,6 +1,6 @@
 "use client";
 
-import type { LibraryAdventure, LibraryDraft, LibraryLegacy, LibrarySystem } from "@corvran/shared";
+import type { LibraryAdventure, LibraryDraft, LibrarySystem } from "@corvran/shared";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { artStatus } from "./artwork";
 import styles from "./library.module.css";
@@ -8,7 +8,6 @@ import styles from "./library.module.css";
 type ArtSettings = { artStyle: string; artEnabled: boolean };
 type Details = ArtSettings & { title: string; character: string };
 export type Review = Details & { sheet: string; world: string };
-export type ImportDetails = Details & { system: string };
 
 export function fromDraft(draft: LibraryDraft): Review {
   return {
@@ -176,15 +175,6 @@ export function Conversation({ draft, busy, message, onMessage, onSend, onReview
   );
 }
 
-function submitForm<T extends Details>(
-  event: FormEvent<HTMLFormElement>, value: T, submit: (value: T) => void,
-) {
-  event.preventDefault();
-  const title = value.title.trim();
-  const character = value.character.trim();
-  if (title && character) submit({ ...value, title, character, artStyle: value.artStyle.trim() });
-}
-
 export function ReviewForm({ value, update, busy, feedback, onSubmit, onChat }: {
   value: Review;
   update(changes: Partial<Review>): void;
@@ -193,11 +183,13 @@ export function ReviewForm({ value, update, busy, feedback, onSubmit, onChat }: 
   onSubmit(value: Review): void;
   onChat(): void;
 }) {
-  const complete = value.title.trim() && value.character.trim() && value.sheet.trim() && value.world.trim();
+  const title = value.title.trim();
+  const character = value.character.trim();
+  const complete = title && character && value.sheet.trim() && value.world.trim();
   return (
     <form onSubmit={(event) => {
-      if (busy || !complete) return event.preventDefault();
-      submitForm(event, value, onSubmit);
+      event.preventDefault();
+      if (!busy && complete) onSubmit({ ...value, title, character, artStyle: value.artStyle.trim() });
     }}>
       <fieldset className={`${styles.fields} ${styles.reviewFields}`} disabled={busy}>
         <IdentityFields value={value} update={update} />
@@ -216,44 +208,6 @@ export function ReviewForm({ value, update, busy, feedback, onSubmit, onChat }: 
         <div className={styles.actions}>
           <button type="submit" className={styles.primary} disabled={!complete}>Create adventure</button>
           <button type="button" className={styles.button} onClick={onChat}>Back to conversation</button>
-        </div>
-      </fieldset>
-    </form>
-  );
-}
-
-export function ImportForm({ source, systems, busy, onSubmit }: {
-  source: LibraryLegacy;
-  systems: LibrarySystem[];
-  busy: boolean;
-  onSubmit(value: ImportDetails): void;
-}) {
-  const [value, setValue] = useState<ImportDetails>(() => ({
-    title: source.title, character: source.character, artStyle: "", artEnabled: false,
-    system: systems.find(({ id }) => id === source.system)?.id ?? "",
-  }));
-  function update(fields: Partial<ImportDetails>) {
-    setValue((previous) => ({ ...previous, ...fields }));
-  }
-  return (
-    <form onSubmit={(event) => {
-      if (busy || !value.system) return event.preventDefault();
-      submitForm(event, value, onSubmit);
-    }}>
-      <fieldset className={styles.fields} disabled={busy}>
-        <IdentityFields value={value} update={update} />
-        <label className={styles.field}>
-          Game system
-          <select required value={value.system} onChange={(event) => update({ system: event.target.value })}>
-            <option value="" disabled>Choose a system</option>
-            {systems.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </label>
-        <ArtFields value={value} update={update} />
-        <div className={styles.actions}>
-          <button type="submit" className={styles.primary} disabled={!value.system || !value.title.trim() || !value.character.trim()}>
-            Import copy
-          </button>
         </div>
       </fieldset>
     </form>

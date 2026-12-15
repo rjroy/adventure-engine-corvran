@@ -6,12 +6,14 @@ import { fallback as registrationPath, Service, type Endpoint, type Info } from 
 import { z } from "zod";
 import { defaultRoleOutputTokens } from "../agents/opencode";
 import { nativeModel } from "../agents/role-rpc";
-import { prepareRoleService } from "../agents/role-service";
+import { prepareRoleService, RoleInventoryTimeout } from "../agents/role-service";
 import { inside, LaunchError } from "./config";
 
 const repo = resolve(import.meta.dir, "../../../..");
 const serviceHelp = "Start OpenCode, sign in if needed, and leave it running before retrying ./play.";
 const modelHelp = "Sign in to your subscription in OpenCode and select an enabled chat model that supports tools, then retry ./play.";
+const serviceConnectionHelp = `The local OpenCode service is not responding or is incompatible. ${serviceHelp}`;
+
 const registrationSchema = z.object({
   id: z.string().optional(),
   version: z.string().min(1).optional(),
@@ -22,7 +24,9 @@ const registrationSchema = z.object({
 
 async function readRegistration(): Promise<Info> {
   const path = registrationPath();
-  if (!isAbsolute(path)) throw new LaunchError(`Use an absolute XDG_STATE_HOME for OpenCode. ${serviceHelp}`);
+  if (!isAbsolute(path)) {
+    throw new LaunchError(`Use an absolute XDG_STATE_HOME for OpenCode. ${serviceHelp}`);
+  }
   // Client 2.5.1 exports the registration path and format, but does not
   // expose its file reader; Service.discover would probe before validation.
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -89,9 +93,9 @@ async function connect(signal: AbortSignal): Promise<OpenCodeClient> {
       && (version === undefined || info.version === version)) return client;
   } catch {
     signal.throwIfAborted();
-    // Transport errors can include the URL or response body.
+    // Discard transport errors: they can include the URL or response body.
   }
-  throw new LaunchError(`The local OpenCode service is not responding or is incompatible. ${serviceHelp}`);
+  throw new LaunchError(serviceConnectionHelp);
 }
 
 export type ProviderPurpose = "gameplay" | "session-zero";
@@ -109,7 +113,9 @@ function modelBudget({ limit }: ModelInfo, system: string, purpose: ProviderPurp
   const minimumOutput = Math.min(defaultRoleOutputTokens, outputTokens);
   if (Math.min(inputTokens, contextTokens - minimumOutput) <= 768
     || (system === "apocrypha" && Math.min(contextTokens, inputTokens + outputTokens) < 32_768)) {
-    throw new LaunchError("The OpenCode default model has too little context for this Table. Select a larger default model in OpenCode.");
+    throw new LaunchError(
+      "The OpenCode default model has too little context for this Table. Select a larger default model in OpenCode.",
+    );
   }
   return { outputTokens, contextTokens, inputTokens };
 }
@@ -166,11 +172,17 @@ export async function openNativeProvider(
     if (inside(checkout, directory) || inside(adventure, directory)) {
       throw new LaunchError("The OpenCode role Location must be separate from this checkout and adventure data");
     }
-    const request = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+    const deadline = AbortSignal.timeout(25_000);
+    const request = AbortSignal.any([signal, deadline]);
     const service = { client, location };
     contacted = true;
-    await prepareRoleService(service, request).catch(() => {
-      throw new LaunchError("Could not load the isolated Table role plugin in OpenCode. Use a compatible OpenCode 2.5.1 service and rerun ./setup.");
+    await prepareRoleService(service, request).catch((error: unknown) => {
+      if (error instanceof RoleInventoryTimeout || (deadline.aborted && request.reason === deadline.reason)) {
+        throw new LaunchError("Timed out waiting for the isolated Table role plugin in OpenCode.");
+      }
+      throw new LaunchError(
+        "Could not load the isolated Table role plugin in OpenCode. Use a compatible OpenCode 2.5.1 service and rerun ./setup.",
+      );
     });
     const model = await defaultModel(client, location, system, request, purpose);
     console.log("[table-daemon] OpenCode role plugin and subscription model ready");

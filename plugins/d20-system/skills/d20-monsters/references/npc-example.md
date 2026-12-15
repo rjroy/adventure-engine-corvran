@@ -127,25 +127,9 @@ A goblin leader with better equipment and more Hit Dice:
 
 ## Rolling HP and Damage
 
-Use the mcp__corvran__roll_dice tool for randomized rolls:
-
-**Rolling Goblin HP:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 3, "d": 6 }] }
-```
-
-**Rolling Scimitar Damage:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 6 }], "modifier": 2 }
-```
-
-**Rolling Bonus Damage (on Advantage):**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 4 }] }
-```
+- **Goblin HP:** Roll 3d6.
+- **Scimitar damage:** Roll 1d6 + 2.
+- **Bonus damage on advantage:** Roll 1d4.
 
 ---
 

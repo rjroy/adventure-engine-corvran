@@ -1,4 +1,4 @@
-import { LibraryCommandSchema, LibraryIndexSchema, type LibraryCommand } from "@corvran/shared";
+import { LibraryCommandSchema, LibraryIndexSchema, libraryWriteTimeoutMs, type LibraryCommand } from "@corvran/shared";
 
 type Schema<T> = { parse(value: unknown): T };
 
@@ -25,7 +25,7 @@ export async function readLibrary(signal: AbortSignal) {
 }
 
 export async function changeLibrary<T>(command: LibraryCommand, schema: Schema<T>, signal: AbortSignal) {
-  const timeout = AbortSignal.timeout(90_000);
+  const timeout = AbortSignal.timeout(libraryWriteTimeoutMs.browser);
   // Parse before sending so a malformed form never starts a mutation.
   const body = JSON.stringify(LibraryCommandSchema.parse(command));
   try {

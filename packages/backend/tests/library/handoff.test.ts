@@ -172,12 +172,11 @@ test.skipIf(process.platform !== "linux")("Session Zero preserves a reviewed dra
       HOME: join(root, "home"), TMPDIR: root, PATH: "/usr/bin:/bin",
       XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
       XDG_CACHE_HOME: join(root, "cache"), XDG_STATE_HOME: join(root, "state"), XDG_RUNTIME_DIR: runtime,
-      CORVRAN_HOME: join(root, "legacy-home"), ADVENTURES_PATH: join(root, "legacy"),
       CORVRAN_TEST_PROVIDER: "1", CORVRAN_PROVIDER_BASE_URL: new URL("/v1", provider.server.url).href,
       CORVRAN_PROVIDER_MODEL: "library", CORVRAN_PROVIDER_API_KEY: apiKey, CORVRAN_PROVIDER_CONTEXT_TOKENS: "32768",
       TABLE_CONFIG_PATH: config, TABLE_SOCKET_PATH: socket, TABLE_LIBRARY_ROOT: profile, TABLE_BROWSER_ORIGIN: origin,
     };
-    await Promise.all([env.HOME, runtime, join(profile, "seed"), env.ADVENTURES_PATH]
+    await Promise.all([env.HOME, runtime, join(profile, "seed")]
       .map((path) => mkdir(path, { recursive: true, mode: 0o700 })));
     await writeFile(config, JSON.stringify({
       adventureID: "handoff-seed", adventureRoot: "./seed", system: "freeform", world: seedWorld,

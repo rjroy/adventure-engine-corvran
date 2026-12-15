@@ -1,10 +1,11 @@
 import { dlopen, read } from "bun:ffi";
 import {
-  chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, unlinkSync, type BigIntStats,
+  chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, unlinkSync, type BigIntStats,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { constants as osConstants } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
+import { libraryWriteTimeoutMs } from "@corvran/shared";
 import { LaunchError } from "./config";
 
 const uid = process.getuid?.();
@@ -28,24 +29,6 @@ function lock(fd: number): void {
   } finally {
     libc.close();
   }
-}
-
-function validateSeparateSocket(socketPath: string, legacySocket: string): void {
-  if (resolve(socketPath) === legacySocket) throw new LaunchError("The Table socket cannot be the legacy socket");
-  const canonical = join(realpathSync(dirname(socketPath)), basename(socketPath));
-  const legacyCanonical = (() => {
-    try {
-      return realpathSync(legacySocket);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      try {
-        return join(realpathSync(dirname(legacySocket)), basename(legacySocket));
-      } catch (parentError) {
-        if ((parentError as NodeJS.ErrnoException).code !== "ENOENT") throw parentError;
-      }
-    }
-  })();
-  if (canonical === legacyCanonical) throw new LaunchError("The Table socket cannot be the legacy socket");
 }
 
 function sameFile(expected: BigIntStats, actual: BigIntStats | undefined): boolean {
@@ -78,8 +61,7 @@ async function removeStaleSocket(path: string): Promise<void> {
   console.log("[table-daemon] Removed a stale Table socket");
 }
 
-export async function claimSocket(socketPath: string, legacySocket: string) {
-  validateSeparateSocket(socketPath, legacySocket);
+export async function claimSocket(socketPath: string) {
   const endpoint = resolve(socketPath);
   const parent = openSync(dirname(endpoint), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   let lockFd: number | undefined;
@@ -123,7 +105,10 @@ export async function claimSocket(socketPath: string, legacySocket: string) {
   }
 }
 
-export function listenOnSocket(path: string, handle: (request: Request) => Response | Promise<Response>) {
+export function listenOnSocket(
+  path: string,
+  handle: (request: Request) => Response | Promise<Response>,
+) {
   // Bun can replace a pre-existing path when it binds. Never pass one to it.
   if (lstatSync(path, { throwIfNoEntry: false })) throw new LaunchError("The Table socket path is already occupied");
   const handlers = new Set<Promise<Response>>();
@@ -134,10 +119,8 @@ export function listenOnSocket(path: string, handle: (request: Request) => Respo
         unix: path,
         development: false,
         fetch(request, server) {
-          // The library owns the longer, abortable Session Zero request deadline.
-          if (request.method === "POST" && new URL(request.url).pathname === "/library") {
-            server.timeout(request, 90);
-          }
+          const libraryPost = request.method === "POST" && new URL(request.url).pathname === "/library";
+          if (libraryPost) server.timeout(request, libraryWriteTimeoutMs.proxy / 1000);
           const response: Promise<Response> = Promise.try(() => handle(request));
           handlers.add(response);
           return response.finally(() => { handlers.delete(response); });

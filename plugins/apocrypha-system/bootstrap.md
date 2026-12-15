@@ -30,22 +30,11 @@ When no keyword applies to a situation, the character rolls with +0.
 
 ## Dice Convention
 
-Use the `mcp__corvran__roll_dice` tool for all rolls. Label the two d12 groups as "hope" and "fear".
+At the Table, use `offer_check` to state the difficulty, stakes, and applicable modifier. After the player accepts, use `roll_check` to record the Hope and Fear dice. Add the agreed modifier to their sum.
 
-**Standard check** (keyword modifier +2, difficulty 14):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2, "threshold": 14 }
-```
-
-**Combat roll** (keyword modifier +1, vs adversary difficulty 17):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 1, "threshold": 17 }
-```
-
-**Roll with high modifier** (+3 keyword, routine difficulty 10):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 3, "threshold": 10 }
-```
+- **Standard check:** Hope + Fear + 2 against difficulty 14.
+- **Combat roll:** Hope + Fear + 1 against adversary difficulty 17.
+- **Roll with high modifier:** Hope + Fear + 3 against routine difficulty 10.
 
 After every roll, compare the hope and fear die values to determine the outcome type: "Hope die 9, Fear die 4, total 15 vs difficulty 14. Success with Hope."
 
@@ -55,7 +44,7 @@ After every roll, compare the hope and fear die values to determine the outcome 
 
 **Fear** is your resource (max 12). Gained when the fear die is higher on a non-critical roll. Spent on keyword stress (1-2), complications (1), adversary Fear abilities (varies), or scene interrupts (3). See `ap-rules` for full spending options.
 
-**Fear is tracked in `adventure.md` frontmatter** as session-level state. Update it after every Fear gain or spend. A Fear pool above 6 that isn't being spent is a missed narrative beat. Spend Fear actively. Token spending is always narrated in the fiction, never announced as bare mechanics.
+Track the session's Fear pool in the GM notes. Update the total after every gain or spend. A Fear pool above 6 that isn't being spent is a missed narrative beat. Spend Fear actively. Token spending is always narrated in the fiction, never announced as bare mechanics.
 
 ## Stress System
 
@@ -123,6 +112,6 @@ When no character sheet exists, guide the player through character creation as a
 
 Starting modifier budget is 4 across 3 keywords (minimum +1 each). The only valid distribution is one keyword at +2 and two at +1. The +2 keyword is the character's defining trait.
 
-When no world document exists, build the world outward from the character's keywords. If the character is a "Scarred Veteran of the Northern Wars," the world has a north, and it had wars. Open with a specific place, sensory detail, and an immediate hook that lets the first roll happen naturally.
+When the setting is not yet established, build the world outward from the character's keywords. If the character is a "Scarred Veteran of the Northern Wars," the world has a north, and it had wars. Open with a specific place, sensory detail, and an immediate hook that lets the first roll happen naturally.
 
 Use the ap-* skills for rules reference, combat procedures, character creation templates, and adversary creation.

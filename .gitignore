@@ -12,7 +12,7 @@ next-env.d.ts
 # Environment files
 .env
 .env.*
-setup/adventure-engine.env
+*.env
 
 # Test artifacts
 test-*/
@@ -31,9 +31,8 @@ test-*/
 # Runtime
 *.sock
 
-# Adventures (user content, except sample)
+# Adventures (user content)
 adventures/*
-!adventures/lost-mines/
 
 # Plugin local files
 *.local.json

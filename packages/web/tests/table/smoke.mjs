@@ -524,23 +524,6 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   console.log("UI-01: the provider pause and Resume were visible after submitting from the mobile composer.");
 }
 
-async function assertLegacyRoutesUnavailable(request, origin, fixture) {
-  const { requests: before } = await fixture.inspect();
-  for (const path of [
-    "/adventure/letter",
-    "/api/daemon/adventures",
-    "/api/daemon/adventures/letter/history",
-    "/api/daemon/player/snapshot",
-  ]) {
-    const response = await request.get(`${origin}${path}`, { maxRedirects: 0 });
-    assert.equal(response.status(), 404, `GET ${path} must be unavailable without redirecting`);
-    const body = await response.text();
-    assertPrivateFree(body, path);
-    for (const note of [scene.journal, scene.note]) assert.ok(!body.includes(note), `${path} leaked the player journal`);
-  }
-  assert.deepEqual((await fixture.inspect()).requests, before, "No legacy request may reach the Table socket");
-}
-
 const dir = await mkdtemp(join(tmpdir(), "table-smoke-"));
 let fixture;
 let child;
@@ -559,9 +542,6 @@ try {
       NEXT_TELEMETRY_DISABLED: "1",
       [process.env.TABLE_SMOKE_SOCKET_ENV ?? "TABLE_SOCKET_PATH"]: socket,
       [process.env.TABLE_SMOKE_ORIGIN_ENV ?? "TABLE_BROWSER_ORIGIN"]: origin,
-      // If the removed proxy is ever reintroduced, trap its requests in the
-      // existing fixture rather than letting it reach a local legacy daemon.
-      DAEMON_SOCKET_PATH: socket,
     },
   });
   await waitForNext(origin, child);
@@ -569,8 +549,7 @@ try {
   const context = await browser.newContext();
   const page = await context.newPage();
   await exerciseTable(page, fixture, firstPid, origin, socket);
-  await page.close(); // Isolate the socket log from the browser's live Table requests.
-  await assertLegacyRoutesUnavailable(context.request, origin, fixture);
+  await page.close();
   await fixture.stop();
   await fixture.start({ pauseAfterAct: true });
   const narrativePage = await browser.newPage({ viewport: { width: 1200, height: 1000 } });

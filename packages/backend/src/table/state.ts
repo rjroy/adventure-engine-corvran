@@ -48,7 +48,7 @@ export interface ParticipantRecord {
   inbox: Delivery[];
   read: number;
   memory: string[];
-  /** Identifies this owner's journal, not its contents. Legacy snapshots have no namespace. */
+  /** Identifies this owner's journal, not its contents. */
   memoryNamespace?: string;
 }
 
@@ -57,6 +57,8 @@ export interface TableState {
   system: { id: string; version: number };
   participants: ParticipantRecord[];
   world: string;
+  /** Private GM notes, separate from the current world description. */
+  worldMemory: { namespace: string; notes: string[] };
   sceneRevision: number;
   nextId: number;
   pending: Request[];

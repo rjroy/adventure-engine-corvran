@@ -1,5 +1,6 @@
 import { Rpc } from "@opencode/plugin";
 import { z } from "zod";
+import { providerDiagnostic } from "./provider-diagnostics";
 import { rolePrompt, roleResult } from "./role-protocol";
 
 export const pluginID = "corvran-role";
@@ -20,6 +21,7 @@ export const roleRpc = Rpc.define({
         z.strictObject({ result: roleResult, ...usage }),
         z.strictObject({ failure: z.literal("length"), estimatedInput: z.number().int().positive().safe(), ...usage }),
         z.strictObject({ failure: z.literal("provider-unavailable") }),
+        z.strictObject({ failure: z.literal("provider"), diagnostic: providerDiagnostic }),
       ]),
     },
     cancel: { input: ticket, output: z.boolean() },

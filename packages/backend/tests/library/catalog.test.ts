@@ -1,26 +1,23 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import { LibraryCommandSchema, PlayerReceiptSchema, PlayerSnapshotSchema, type PlayerCommand } from "@corvran/shared";
+import {
+  LibraryAdventureSchema, LibraryCommandSchema, LibraryDraftSchema, LibraryIndexSchema, LibraryOpenSchema,
+  PlayerReceiptSchema, PlayerSnapshotSchema, type LibraryOpen, type PlayerCommand,
+} from "@corvran/shared";
 import { z } from "zod";
-import { completion, wireRequest } from "../game/provider-fixture";
 
 const repo = join(import.meta.dir, "../../../..");
 const entry = join(repo, "packages/backend/src/table-daemon.ts");
-const lostMines = join(repo, "adventures/lost-mines");
 const origin = "http://127.0.0.1:3000";
 const authority = new URL(origin).host;
 const seedID = "catalog-seed";
 const seedCharacter = "Seed Keeper";
 const seedWorld = "CATALOG_PRIVATE_SEED_WORLD";
 const seedAgentSheet = "CATALOG_PRIVATE_SEED_AGENT_SHEET";
-const legacyCharacter = "# Ruin Scout\n\nA scout carrying a brass compass.\n";
-const legacySecret = "CATALOG_PRIVATE_LEGACY_WORLD";
-const legacyWorld = `# Ruins Fixture\n\n${legacySecret}\n`;
-const linkedWorld = "# Hidden Source\n\nCATALOG_PRIVATE_LINK_TARGET\n";
 const createdCharacter = "Lantern Warden";
 const createdWorld = "CATALOG_PRIVATE_CREATED_WORLD";
 const createdSheet = "CATALOG_PRIVATE_CREATED_HUMAN_SHEET";
@@ -28,35 +25,9 @@ const seedNote = "CATALOG_PRIVATE_SEED_JOURNAL";
 const createdNote = "CATALOG_PRIVATE_CREATED_JOURNAL";
 const rejectedNote = "CATALOG_REJECTED_COMMAND";
 const privateText = [
-  seedWorld, seedAgentSheet, legacySecret,
-  "CATALOG_PRIVATE_LINK_TARGET", createdWorld, createdSheet, seedNote, createdNote, rejectedNote,
+  seedWorld, seedAgentSheet, "hidden-agent", createdWorld, createdSheet, seedNote, createdNote, rejectedNote,
 ];
-
-// Keep the HTTP contract executable before the implementation or its shared types exist.
-const id = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/);
-const art = z.object({
-  enabled: z.boolean(),
-  status: z.enum(["off", "idle", "pending", "ready", "failed"]),
-  version: z.string().nullable(),
-}).strict();
-const adventure = z.object({
-  id, title: z.string(), system: id, character: z.string(), artStyle: z.string(),
-  lastPlayed: z.string().nullable(), art,
-}).strict();
-const draft = z.object({
-  id, revision: z.number().int().nonnegative(), system: id, title: z.string(), character: z.string(),
-  sheet: z.string(), world: z.string(), artStyle: z.string(),
-  messages: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string() }).strict()),
-}).strict();
-const index = z.object({
-  adventures: z.array(adventure),
-  systems: z.array(z.object({ id, name: z.string().min(1), description: z.string().min(1) }).strict()),
-  legacy: z.array(z.object({ id, title: z.string(), system: id.nullable(), character: z.string() }).strict()),
-  draft: draft.nullable(),
-}).strict();
-const opened = z.object({ adventure, selection: z.string().uuid() }).strict();
 const libraryError = z.object({ error: z.string().min(1) }).strict();
-type Opened = z.infer<typeof opened>;
 
 function spawnDaemon(env: Record<string, string>) {
   const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", entry], {
@@ -107,7 +78,7 @@ function socketRequest(socketPath: string, path: string, command?: object): Prom
     }, (response) => {
       const status = response.statusCode;
       if (response.headers["content-type"]?.startsWith("text/event-stream")) {
-        // A stale stream unexpectedly succeeded. Don't wait for the live body to close.
+        // Capture the status without waiting for a live stream to close.
         resolve({ status, body: "" });
         response.destroy();
         return;
@@ -130,7 +101,6 @@ async function waitForCatalog({ child, logs }: Daemon, socket: string) {
       throw new Error(`Fixture exited before serving /library:\n${await logs}`);
     }
     try {
-      // A running pre-library daemon should fail on its HTTP response, not on an import.
       return await socketRequest(socket, "/library");
     } catch (error) {
       if (!(error instanceof Error) || !("code" in error)
@@ -161,38 +131,34 @@ function assertRejected(response: SocketResponse) {
   assertPrivate(response);
 }
 
-async function writeLegacy(directory: string, world: string, sheet = legacyCharacter) {
-  await mkdir(directory, { mode: 0o700 });
-  await writeFile(join(directory, "world.md"), world, { mode: 0o600 });
-  await writeFile(join(directory, "character.md"), sheet, { mode: 0o600 });
-}
-
-async function legacyContents(directory: string) {
-  return {
-    entries: (await readdir(directory)).sort(),
-    world: await readFile(join(directory, "world.md")),
-    character: await readFile(join(directory, "character.md")),
-  };
+function readIndex(response: SocketResponse) {
+  // Check the wire keys independently of the shared parser.
+  assert.equal(response.status, 200, response.body);
+  const value: unknown = JSON.parse(response.body);
+  assert.ok(value && typeof value === "object");
+  assert.deepEqual(Object.keys(value).sort(), ["adventures", "draft", "systems"]);
+  const index = LibraryIndexSchema.parse(value);
+  if (index.draft === null) assertPrivate(response);
+  return index;
 }
 
 async function withCatalog(run: (fixture: {
   root: string;
-  legacyRoot: string;
-  launch: (provider?: { url: URL; contextTokens: number }) => Promise<z.infer<typeof index>>;
+  profile: string;
+  launch: () => Promise<z.infer<typeof LibraryIndexSchema>>;
   stop: () => Promise<void>;
   get: (path: string) => Promise<SocketResponse>;
   post: (path: string, command: object) => Promise<SocketResponse>;
 }) => Promise<void>, profileAdventureID = seedID) {
-  const root = await mkdtemp(join(tmpdir(), "corvran-catalog-"));
+  const root = await mkdtemp(join(tmpdir(), "aec-cat-"));
   const daemons: Daemon[] = [];
   try {
     const home = join(root, "home");
     const runtime = join(root, "runtime");
     const profile = join(root, "profile");
     const config = join(profile, "library.json");
-    const legacyRoot = join(root, "legacy");
     const socket = join(runtime, "player.sock");
-    await Promise.all([home, runtime, join(profile, "library-data"), legacyRoot]
+    await Promise.all([home, runtime, join(profile, "library-data")]
       .map((directory) => mkdir(directory, { mode: 0o700, recursive: true })));
     await writeFile(config, JSON.stringify({
       adventureID: profileAdventureID,
@@ -207,8 +173,8 @@ async function withCatalog(run: (fixture: {
     }), { mode: 0o600 });
 
     await run({
-      root, legacyRoot,
-      async launch(provider) {
+      root, profile,
+      async launch() {
         const daemon = spawnDaemon({
           HOME: home,
           XDG_CONFIG_HOME: join(root, "config"),
@@ -217,15 +183,7 @@ async function withCatalog(run: (fixture: {
           XDG_STATE_HOME: join(root, "state"),
           XDG_RUNTIME_DIR: runtime,
           TMPDIR: root,
-          CORVRAN_HOME: join(root, "legacy-home"),
-          ADVENTURES_PATH: legacyRoot,
-          ...(provider ? {
-            CORVRAN_TEST_PROVIDER: "1",
-            CORVRAN_PROVIDER_BASE_URL: new URL("/v1", provider.url).href,
-            CORVRAN_PROVIDER_MODEL: "library",
-            CORVRAN_PROVIDER_API_KEY: "test-only",
-            CORVRAN_PROVIDER_CONTEXT_TOKENS: String(provider.contextTokens),
-          } : { CORVRAN_TEST_FIXTURE: "1" }),
+          CORVRAN_TEST_FIXTURE: "1",
           TABLE_SOCKET_PATH: socket,
           TABLE_BROWSER_ORIGIN: origin,
           TABLE_CONFIG_PATH: config,
@@ -252,13 +210,7 @@ async function withCatalog(run: (fixture: {
   }
 }
 
-function readIndex(response: SocketResponse) {
-  const value = json(response, index);
-  if (value.draft === null) assertPrivate(response, ["hidden-agent"]);
-  return value;
-}
-
-function playerPath(route: string, selection: Opened, params: Record<string, string> = {}) {
+function playerPath(route: string, selection: LibraryOpen, params: Record<string, string> = {}) {
   return `/player/${route}?${new URLSearchParams({
     adventure: selection.adventure.id, selection: selection.selection, ...params,
   })}`;
@@ -272,14 +224,13 @@ function snapshot(response: SocketResponse, character: string, memory: readonly 
   const value = json(response, PlayerSnapshotSchema);
   assert.equal(value.character.name, character);
   assert.deepEqual(value.memory, memory);
-  assertPrivate(response, ["hidden-agent"], character === createdCharacter ? [...memory, createdSheet] : memory);
-  const scoped = JSON.stringify(value.transcript);
-  assertPrivate({ ...response, body: scoped });
+  assertPrivate(response, [], character === createdCharacter ? [...memory, createdSheet] : memory);
+  assertPrivate({ ...response, body: JSON.stringify(value.transcript) });
   return value;
 }
 
 test.skipIf(process.platform !== "linux")("catalog lists the existing save and bundled systems without private details", async () => {
-  await withCatalog(async ({ launch, root, get }) => {
+  await withCatalog(async ({ launch, root, get, post }) => {
     const initial = await launch();
     assert.deepEqual(initial.adventures.map(({ id, character, system }) => ({ id, character, system })), [
       { id: seedID, character: seedCharacter, system: "freeform" },
@@ -288,313 +239,20 @@ test.skipIf(process.platform !== "linux")("catalog lists the existing save and b
     const systems = initial.systems.map(({ id }) => id);
     for (const system of ["apocrypha", "d20", "daggerheart"]) assert.ok(systems.includes(system), `Missing system: ${system}`);
     assert.equal(new Set(systems).size, systems.length, "System IDs must be unique");
-    const response = await get("/library");
-    assertPrivate(response, [root, "hidden-agent"]);
+    assertPrivate(await get("/library"), [root]);
+    const invalidOpen = await post("/library", { kind: "open", id: seedID, extra: true });
+    json(invalidOpen, libraryError, 400);
     assertRejected(await get("/player/snapshot"));
   });
 }, 30_000);
 
-test.skipIf(process.platform !== "linux")("catalog imports checkout and ADVENTURES_PATH stories without changing their sources", async () => {
-  await withCatalog(async ({ launch, get, post, root, legacyRoot, stop }) => {
-    const ruins = join(legacyRoot, "ruins-fixture");
-    const oversized = join(legacyRoot, "oversized-fixture");
-    const outside = join(root, "outside-legacy");
-    const oversizedCharacter = "Oversized Archive Keeper";
-    const oversizedSecret = "CATALOG_PRIVATE_OVERSIZED_LEGACY";
-    await writeLegacy(ruins, legacyWorld);
-    // Well inside the 512 KiB legacy file limit, but too large for mandatory GM context.
-    await writeLegacy(oversized, `${oversizedSecret}\n${"a".repeat(256 * 1024)}\n`, `# ${oversizedCharacter}\n`);
-    await writeLegacy(outside, linkedWorld);
-    await symlink(outside, join(legacyRoot, "linked-adventure"), "dir");
-    const sources = [lostMines, ruins, outside, oversized];
-    const originals = await Promise.all(sources.map(legacyContents));
-    const legacyEntries = (await readdir(legacyRoot)).sort();
-    const initial = await launch();
-    assert.deepEqual(initial.adventures.map(({ id }) => id), [seedID], "Discovery must not import");
-
-    const mines = initial.legacy.find(({ character }) => character === "Tharivol Brightblade");
-    assert.ok(mines, "The checkout's Lost Mines story was not discovered");
-    assert.match(mines.title, /Lost Mines/i);
-    assert.match(mines.character, /Tharivol Brightblade/);
-    const synthetic = initial.legacy.find(({ character }) => character === "Ruin Scout");
-    assert.ok(synthetic, "The ADVENTURES_PATH story was not discovered");
-    assert.match(synthetic.title, /Ruins Fixture/i);
-    assert.match(synthetic.character, /Ruin Scout/);
-    assert.ok(!initial.legacy.some(({ title }) => /linked adventure/i.test(title)));
-    const minesPrivateLine = originals[0].world.toString().split("\n").find((line) => line.startsWith("The frontier"));
-    assert.ok(minesPrivateLine);
-    assertPrivate(await get("/library"), [root, minesPrivateLine]);
-
-    const importOptions = { kind: "import", system: "d20", artStyle: "Pencil sketch", artEnabled: false };
-    for (const legacyId of ["linked-adventure", "../outside-legacy"]) {
-      const response = await post("/library", { ...importOptions, legacyId, title: "Denied", character: "Denied" });
-      assertRejected(response);
-      assertPrivate(response, [root, outside, minesPrivateLine]);
-      libraryError.parse(JSON.parse(response.body));
-    }
-    const tooLarge = initial.legacy.find(({ character }) => character === oversizedCharacter);
-    assert.ok(tooLarge, "The legacy file is eligible for discovery by size");
-    const rejected = await post("/library", {
-      ...importOptions, legacyId: tooLarge.id, title: tooLarge.title, character: oversizedCharacter,
-    });
-    assertRejected(rejected);
-    assertPrivate(rejected, [oversizedSecret, root]);
-    libraryError.parse(JSON.parse(rejected.body));
-    assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
-
-    const imports = [];
-    for (const [source, character] of [[mines, "Tharivol Brightblade"], [synthetic, "Ruin Scout"]] as const) {
-      const response = await post("/library", { ...importOptions, legacyId: source.id, title: source.title, character });
-      assertPrivate(response, [root, minesPrivateLine]);
-      const imported = json(response, adventure);
-      imports.push(imported);
-      assert.equal(imported.title, source.title);
-      assert.equal(imported.character, character);
-      assert.equal(imported.system, "d20");
-      assert.deepEqual(imported.art, { enabled: false, status: "off", version: null });
-      const selection = json(await post("/library", { kind: "open", id: imported.id }), opened);
-      assert.equal(selection.adventure.id, imported.id);
-      const responseSnapshot = await get(playerPath("snapshot", selection));
-      snapshot(responseSnapshot, character, []);
-      assertPrivate(responseSnapshot, [root, minesPrivateLine]);
-      if (source === synthetic) assert.match(responseSnapshot.body, /brass compass/);
-    }
-    const expected = [seedID, ...imports.map(({ id }) => id)].sort();
-    assert.equal(new Set(expected).size, expected.length);
-    await stop();
-    const restarted = await launch();
-    assert.deepEqual(restarted.adventures.map(({ id }) => id).sort(), expected);
-    assert.deepEqual(await Promise.all(sources.map(legacyContents)), originals);
-    assert.deepEqual((await readdir(legacyRoot)).sort(), legacyEntries);
-    assert.ok((await lstat(join(legacyRoot, "linked-adventure"))).isSymbolicLink());
-  });
-}, 45_000);
-
-test.skipIf(process.platform !== "linux")("legacy import expands referenced sheets and world details without copying unrelated files", async () => {
-  await withCatalog(async ({ launch, get, post, root, legacyRoot }) => {
-    const character = "Rook Archivist";
-    const fullSheet = "LEGACY_REFERENCE_HUMAN_SHEET";
-    const indexSecret = "LEGACY_REFERENCE_WORLD_INDEX";
-    const locationSecret = "LEGACY_REFERENCE_GM_LOCATION";
-    const questSecret = "LEGACY_REFERENCE_GM_QUEST";
-    const clueSecret = "LEGACY_REFERENCE_GM_WITNESS";
-    const traversalSecret = "LEGACY_REFERENCE_OUTSIDE_VIA_TRAVERSAL";
-    const symlinkSecret = "LEGACY_REFERENCE_OUTSIDE_VIA_SYMLINK";
-    const unrelatedSecret = "LEGACY_REFERENCE_UNLISTED_QUEST";
-    const unlistedClue = "LEGACY_REFERENCE_UNLISTED_CLUE";
-    const forbidden = [traversalSecret, symlinkSecret, unrelatedSecret, unlistedClue];
-    const gmReferences = [indexSecret, locationSecret, questSecret, clueSecret];
-    const privateWorld = [...gmReferences, ...forbidden];
-    const source = join(legacyRoot, "flooded-archive");
-    const world = [
-      "# The Flooded Archive", "", indexSecret, "",
-      "- Start at the [Gatehouse](locations/gatehouse.md).",
-      "- Active quest: `quests/missing-keeper.md`.",
-      "- A [witness's account](clues/witness.md) is for the GM.",
-      "",
-    ].join("\n");
-    await writeLegacy(source, world, `# ${character}\n\nAn archivist. [Full sheet](characters/rook.md)\n`);
-    for (const type of ["characters", "locations", "quests", "clues"]) {
-      await mkdir(join(source, type), { mode: 0o700 });
-    }
-    const target = join(root, "outside-symlink.md");
-    const documents = [
-      [join(source, "characters/rook.md"), `# ${character}\n\n${fullSheet}\n`],
-      [join(source, "locations/gatehouse.md"), `# Gatehouse\n\n${locationSecret}\n`],
-      [join(source, "quests/missing-keeper.md"), `# The missing keeper\n\n${questSecret}\n`],
-      [join(source, "quests/abandoned.md"), `# Unlisted quest\n\n${unrelatedSecret}\n`],
-      [join(source, "clues/witness.md"), `# The gatehouse witness\n\n${clueSecret}\n`],
-      [join(source, "clues/unlisted.md"), `# Unlisted clue\n\n${unlistedClue}\n`],
-      [join(legacyRoot, "outside-reference.md"), traversalSecret],
-      [target, symlinkSecret],
-    ] as const;
-    for (const [path, text] of documents) await writeFile(path, text, { mode: 0o600 });
-    await symlink(target, join(source, "locations/shortcut.md"));
-
-    const initial = await launch();
-    const legacy = initial.legacy.find((item) => item.character === character);
-    assert.ok(legacy, "The bootstrap character summary must support discovery");
-    assertPrivate(await get("/library"), [...privateWorld, fullSheet, root]);
-
-    const command = {
-      kind: "import", legacyId: legacy.id, system: "d20",
-      title: "The Flooded Archive", character, artStyle: "", artEnabled: false,
-    };
-    const response = await post("/library", command);
-    assertPrivate(response, [...privateWorld, fullSheet, root]);
-    const imported = json(response, adventure);
-    async function assertSavedContents(id: string) {
-      const storedPath = join(root, "profile", "saves", id, "scenario.json");
-      const saved: unknown = JSON.parse(await readFile(storedPath, "utf8"));
-      const contents = z.object({ world: z.string(), sheet: z.string() }).parse(saved);
-      assert.ok(contents.sheet.includes(fullSheet), "Copy must preserve the referenced full sheet");
-      for (const text of gmReferences) {
-        assert.ok(contents.world.includes(text), `Copy must preserve the GM reference ${text}`);
-        assert.ok(!contents.sheet.includes(text), `GM reference ${text} must not be moved to the player's sheet`);
-      }
-      for (const text of forbidden) {
-        assert.ok(!contents.world.includes(text) && !contents.sheet.includes(text), `Copy included ${text}`);
-      }
-    }
-
-    await assertSavedContents(imported.id);
-    const openResponse = await post("/library", { kind: "open", id: imported.id });
-    assertPrivate(openResponse, [...privateWorld, fullSheet, root]);
-    const selected = json(openResponse, opened);
-    const playerResponse = await get(playerPath("snapshot", selected));
-    const player = snapshot(playerResponse, character, []);
-    assert.ok(player.character.sheet?.includes(fullSheet), "The player must receive the full sheet");
-    assertPrivate(playerResponse, [...privateWorld, root]);
-
-    const beforeUnsafe = await get("/library");
-    assertPrivate(beforeUnsafe, [...privateWorld, fullSheet, root]);
-    const unsafeWorld = `${world}- [Old guide](../outside-reference.md)\n- [Shortcut](locations/shortcut.md)\n`;
-    await writeFile(join(source, "world.md"), unsafeWorld, { mode: 0o600 });
-    const refreshed = readIndex(await get("/library")).legacy.find((item) => item.character === character);
-    const unsafe = await post("/library", {
-      ...command, legacyId: refreshed?.id ?? legacy.id, title: "The Flooded Archive with unsafe references",
-    });
-    assertPrivate(unsafe, [...privateWorld, fullSheet, root]);
-    if (unsafe.status === 200) {
-      await assertSavedContents(json(unsafe, adventure).id);
-    } else {
-      assertRejected(unsafe);
-      libraryError.parse(JSON.parse(unsafe.body));
-      assert.deepEqual(readIndex(await get("/library")).adventures, readIndex(beforeUnsafe).adventures);
-    }
-    assert.equal(await readFile(join(source, "world.md"), "utf8"), unsafeWorld);
-    for (const [path, text] of documents) assert.equal(await readFile(path, "utf8"), text);
-    assert.ok((await lstat(join(source, "locations/shortcut.md"))).isSymbolicLink());
-  });
-}, 30_000);
-
-test.skipIf(process.platform !== "linux")("a large expanded legacy import can play its first turn with a capable provider", async () => {
-  const character = "Canal Courier";
-  const sheetPath = "characters/courier.md";
-  const worldPath = "locations/canal.md";
-  const sheetIndex = `# ${character}\n\n[Full sheet](${sheetPath})\n`;
-  const worldIndex = `# Canal Crossing\n\n[Canal notes](${worldPath})\n`;
-  const sheetDetails = `# Courier ledger\n\n${"The café ledger lists each courier.\n".repeat(315)}They carry a violet token.\n`;
-  const worldDetails = `# Canal secrets\n\n${"The canal bends past a shuttered café.\n".repeat(780)}The east gate hides a brass latch.\n`;
-  // About 43 KB after expanding the small legacy index files.
-  const sheet = `${sheetIndex}\n\n## ${sheetPath}\n\n${sheetDetails}`;
-  const world = `${worldIndex}\n\n## ${worldPath}\n\n${worldDetails}`;
-  const question = "How do I open the east gate?";
-  const answer = "Lift the latch.";
-  let calls = 0;
-  let providerFailure: unknown;
-  const provider = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
-    async fetch(request) {
-      calls++;
-      try {
-        assert.equal(new URL(request.url).pathname, "/v1/chat/completions");
-        const raw = await request.text();
-        const { messages, tools } = wireRequest.parse(JSON.parse(raw));
-        assert.deepEqual(tools.map(({ function: tool }) => tool.name), ["gm_turn"]);
-        const gm = z.object({
-          world: z.string(),
-          roster: z.array(z.object({ controller: z.string(), sheet: z.string().optional() })),
-          request: z.object({ id: z.string(), intent: z.object({ kind: z.literal("ask_gm"), text: z.string() }) }),
-        }).parse(JSON.parse(messages.at(-1)?.content ?? ""));
-        assert.equal(gm.world, world);
-        assert.equal(gm.roster.find(({ controller }) => controller === "human")?.sheet, sheet);
-        assert.equal(gm.request.intent.text, question);
-        return completion("gm_turn", [{ name: "answer", request: gm.request.id, text: answer }], {
-          usage: { promptTokens: Math.ceil(Buffer.byteLength(raw) / 4), completionTokens: 32 },
-        });
-      } catch (error) {
-        providerFailure = error;
-        return new Response(null, { status: 400 });
-      }
-    },
-  });
-  try {
-    await withCatalog(async ({ launch, stop, legacyRoot, post, get }) => {
-      const source = join(legacyRoot, "canal-crossing");
-      await writeLegacy(source, worldIndex, sheetIndex);
-      for (const directory of ["characters", "locations"]) await mkdir(join(source, directory), { mode: 0o700 });
-      await writeFile(join(source, sheetPath), sheetDetails, { mode: 0o600 });
-      await writeFile(join(source, worldPath), worldDetails, { mode: 0o600 });
-
-      const initial = await launch({ url: provider.url, contextTokens: 32_768 });
-      const legacy = initial.legacy.find((item) => item.character === character);
-      assert.ok(legacy, "Discovery must list the legacy source before import");
-      const command = {
-        kind: "import", legacyId: legacy.id, system: "d20", title: legacy.title, character, artStyle: "", artEnabled: false,
-      };
-      json(await post("/library", command), libraryError, 413);
-      assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
-      await stop();
-
-      await launch({ url: provider.url, contextTokens: 131_072 });
-      const imported = json(await post("/library", command), adventure);
-      const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
-      const current = async () => {
-        const response = await get(playerPath("snapshot", selected));
-        assertPrivate(response, ["The east gate hides a brass latch."]);
-        return snapshot(response, character, []);
-      };
-      const before = await current();
-      assert.equal(before.character.sheet, sheet);
-      assert.equal(calls, 0, "Import and open must not generate a turn");
-      const turn: PlayerCommand = {
-        key: crypto.randomUUID(), expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
-      };
-      const accepted = json(await post(playerPath("commands", selected), turn), PlayerReceiptSchema, 202);
-      assert.ok(accepted.requestId);
-      const deadline = performance.now() + 30_000;
-      while (performance.now() < deadline) {
-        const view = await current();
-        if (providerFailure !== undefined) throw providerFailure;
-        assert.notEqual(view.floor, "paused", view.pauseReason);
-        if (view.transcript.some(({ kind, request, text }) =>
-          kind === "answer" && request === accepted.requestId && text === answer)) {
-          assert.equal(calls, 1);
-          return;
-        }
-        await Bun.sleep(50);
-      }
-      assert.fail("The imported adventure did not deliver a GM answer");
-    });
-  } finally {
-    await provider.stop(true);
-  }
-}, 75_000);
-
-test.skipIf(process.platform !== "linux")("catalog discovers underscore slugs and opens an existing underscore adventure ID", async () => {
+test.skipIf(process.platform !== "linux")("catalog opens an existing adventure whose ID contains an underscore", async () => {
   const profileID = "my_campaign";
-  await withCatalog(async ({ launch, stop, get, post, legacyRoot }) => {
-    const stories = [
-      { directory: "ruins_under_ice", title: "Ruins Under Ice", character: "Underscore Scout",
-        sheet: "LEGACY_UNDERSCORE_SCOUT_SHEET", world: "LEGACY_PRIVATE_ICE_RUINS" },
-      { directory: "_my_campaign", title: "Harbor Watch", character: "Harbor Scout",
-        sheet: "LEGACY_LEADING_UNDERSCORE_SCOUT_SHEET", world: "LEGACY_PRIVATE_HARBOR_WATCH" },
-    ];
-    for (const story of stories) {
-      await writeLegacy(join(legacyRoot, story.directory), `# ${story.title}\n\n${story.world}\n`,
-        `# ${story.character}\n\n${story.sheet}\n`);
-    }
+  await withCatalog(async ({ launch, stop, get, post }) => {
     const initial = await launch();
-    assert.ok(initial.adventures.some(({ id }) => id === profileID), "The existing profile ID must be preserved");
-    const worlds = stories.map(({ world }) => world);
-    assertPrivate(await get("/library"), [...worlds, ...stories.map(({ sheet }) => sheet)]);
-    for (const story of stories) {
-      const legacy = initial.legacy.find(({ character }) => character === story.character);
-      assert.ok(legacy, `Legacy folder ${story.directory} must be discoverable`);
-      const imported = json(await post("/library", {
-        kind: "import", legacyId: legacy.id, system: "d20",
-        title: story.title, character: story.character, artStyle: "", artEnabled: false,
-      }), adventure);
-      assert.notEqual(imported.id, profileID, "An imported legacy folder must not replace the profile adventure");
-      const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
-      const response = await get(playerPath("snapshot", selected));
-      assert.ok(snapshot(response, story.character, []).character.sheet?.includes(story.sheet));
-      assertPrivate(response, [...worlds, ...stories.filter((other) => other !== story).map(({ sheet }) => sheet)]);
-    }
-
+    assert.deepEqual(initial.adventures.map(({ id }) => id), [profileID]);
     const openProfile = async () => {
-      const selection = json(await post("/library", { kind: "open", id: profileID }), opened);
+      const selection = json(await post("/library", { kind: "open", id: profileID }), LibraryOpenSchema);
       assert.equal(selection.adventure.id, profileID);
       return selection;
     };
@@ -612,57 +270,13 @@ test.skipIf(process.platform !== "linux")("catalog discovers underscore slugs an
   }, profileID);
 }, 45_000);
 
-test.skipIf(process.platform !== "linux")("a stale legacy ID never imports a different source after a slug collision", async () => {
-  await withCatalog(async ({ launch, get, post, legacyRoot }) => {
-    const originalName = "Original Mines Explorer";
-    const newName = "New Mines Explorer";
-    const originalSheet = `# ${originalName}\n\nCarries a silver lantern.\n`;
-    const newSheet = `# ${newName}\n\nCarries a copper lantern.\n`;
-    await writeLegacy(join(legacyRoot, "lost-mines-2"), "# Original user mines\n", originalSheet);
-    const before = await launch();
-    const bundled = before.legacy.find(({ character }) => character === "Tharivol Brightblade");
-    const original = before.legacy.find(({ character }) => character === originalName);
-    assert.ok(bundled, "The bundled Lost Mines must be discoverable");
-    assert.ok(original, "The original user story must be discoverable");
-    assert.notEqual(bundled.id, original.id);
-
-    await writeLegacy(join(legacyRoot, "lost-mines"), "# Later user mines\n", newSheet);
-    const refreshed = readIndex(await get("/library"));
-    const refreshedBundled = refreshed.legacy.find(({ character }) => character === bundled.character);
-    const refreshedOriginal = refreshed.legacy.find(({ character }) => character === originalName);
-    const added = refreshed.legacy.find(({ character }) => character === newName);
-    assert.ok(refreshedBundled);
-    assert.ok(refreshedOriginal);
-    assert.ok(added);
-    assert.equal(new Set([refreshedBundled.id, refreshedOriginal.id, added.id]).size, 3);
-
-    const command = {
-      kind: "import", legacyId: original.id, system: "d20",
-      title: "The original user story", character: originalName, artStyle: "", artEnabled: false,
-    };
-    const stale = await post("/library", command);
-    if (stale.status !== 200) {
-      assertRejected(stale);
-      libraryError.parse(JSON.parse(stale.body));
-      assert.deepEqual(readIndex(await get("/library")).adventures, before.adventures);
-    }
-    const imported = json(stale.status === 200 ? stale : await post("/library", {
-      ...command, legacyId: refreshedOriginal.id,
-    }), adventure);
-    const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
-    const copied = snapshot(await get(playerPath("snapshot", selected)), originalName, []);
-    assert.match(copied.character.sheet ?? "", /silver lantern/, "The copy must come from the originally listed source");
-    assert.doesNotMatch(copied.character.sheet ?? "", /copper lantern/);
-  });
-}, 30_000);
-
 test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, then isolates created saves and player selections across restart", async () => {
-  await withCatalog(async ({ launch, stop, get, post }) => {
+  await withCatalog(async ({ launch, stop, get, post, profile }) => {
     await launch();
     const open = async (id: string) => {
       const response = await post("/library", { kind: "open", id });
       assertPrivate(response);
-      const selection = json(response, opened);
+      const selection = json(response, LibraryOpenSchema);
       assert.equal(selection.adventure.id, id);
       return selection;
     };
@@ -673,7 +287,7 @@ test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, 
     assertPrivate(seedReceipt);
     assert.equal(json(seedReceipt, PlayerReceiptSchema, 202).key, seedCommand.key);
 
-    const first = json(await post("/library", { kind: "begin", system: "d20" }), draft);
+    const first = json(await post("/library", { kind: "begin", system: "d20" }), LibraryDraftSchema);
     assert.equal(first.system, "d20");
     assert.deepEqual(readIndex(await get("/library")).draft, first);
     await stop();
@@ -688,7 +302,7 @@ test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, 
     );
     assert.equal(readIndex(await get("/library")).draft, null);
 
-    const next = json(await post("/library", { kind: "begin", system: "daggerheart" }), draft);
+    const next = json(await post("/library", { kind: "begin", system: "daggerheart" }), LibraryDraftSchema);
     assert.equal(next.system, "daggerheart");
     assert.notEqual(next.id, first.id, "Discarded draft IDs must not be reused");
     const create = {
@@ -724,13 +338,15 @@ test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, 
     const liveSeed = await open(seedID);
     const createResponse = await post("/library", create);
     assertPrivate(createResponse);
-    const saved = json(createResponse, adventure);
+    const saved = json(createResponse, LibraryAdventureSchema);
     assert.notEqual(saved.id, seedID);
     assert.equal(saved.title, create.title);
     assert.equal(saved.character, create.character);
     assert.equal(saved.system, next.system);
     assert.equal(saved.artStyle, create.artStyle);
     assert.deepEqual(saved.art, { enabled: false, status: "off", version: null });
+    const scenario = JSON.parse(await readFile(join(profile, "saves", saved.id, "scenario.json"), "utf8"));
+    assert.deepEqual(scenario, { sheet: createdSheet, world: createdWorld });
     const afterCreate = readIndex(await get("/library"));
     assert.equal(afterCreate.draft, null);
     assert.deepEqual(afterCreate.adventures.map(({ id }) => id).sort(), [seedID, saved.id].sort());
@@ -764,9 +380,7 @@ test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, 
     const back = await open(seedID);
     assert.notEqual(back.selection, liveSeed.selection, "Reopening must not revive a stale link");
     assertRejected(await get(playerPath("snapshot", liveSeed)));
-    const returned = await get(playerPath("snapshot", back));
-    snapshot(returned, seedCharacter, [seedNote]);
-    assert.ok(!returned.body.includes(createdSheet));
+    snapshot(await get(playerPath("snapshot", back)), seedCharacter, [seedNote]);
 
     await stop();
     const restored = await launch();

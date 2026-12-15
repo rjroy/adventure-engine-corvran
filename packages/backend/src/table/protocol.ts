@@ -58,6 +58,8 @@ export const sceneArtBrief = text.max(sceneArtBriefLimit);
 export const sceneArtProposal = sceneArtTool.extend({ scene: sceneArtBrief });
 
 export const privateMemoryTools = ["remember", "recall", "search_memory", "read_memory", "update_memory"] as const;
+export const worldMemoryTools = ["search_world", "read_world", "update_world"] as const;
+const offset = z.number().int().nonnegative().safe().optional();
 
 export const tableTool = z.discriminatedUnion("name", [
   targetedText.extend({ name: z.literal("observe") }),
@@ -74,10 +76,12 @@ export const tableTool = z.discriminatedUnion("name", [
   z.strictObject({ name: z.literal("remember"), text }),
   z.strictObject({ name: z.literal("recall"), character: participantId.optional() }),
   z.strictObject({ name: z.literal("search_memory"), query: text.max(200) }),
-  z.strictObject({ name: z.literal("read_memory"), id, offset: z.number().int().nonnegative().safe().optional() }),
+  z.strictObject({ name: z.literal("read_memory"), id, offset }),
   z.strictObject({ name: z.literal("update_memory"), id, text }),
   z.strictObject({ name: z.literal("intent"), intent: characterIntent }),
-  z.strictObject({ name: z.literal("read_world") }),
+  z.strictObject({ name: z.literal("search_world"), query: text.max(200), offset }),
+  z.strictObject({ name: z.literal("read_world"), id: id.optional(), offset }),
+  z.strictObject({ name: z.literal("update_world"), id: id.optional(), text }),
   z.strictObject({ name: z.literal("write_world"), text: z.string() }),
   z.strictObject({ name: z.literal("read_roster") }),
   z.strictObject({ name: z.literal("read_character"), character: participantId.optional() }),
@@ -94,7 +98,7 @@ export type Tool = z.infer<typeof tableTool>;
 export type ToolName = Tool["name"];
 
 export const replayableReadTools = [
-  "read_world", "read_roster", "read_character", "system_reference", "recall", "search_memory", "read_memory",
+  "search_world", "read_world", "read_roster", "read_character", "system_reference", "recall", "search_memory", "read_memory",
 ] as const satisfies readonly ToolName[];
 export type ReplayableRead = Extract<Tool, { name: (typeof replayableReadTools)[number] }>;
 export const checkpointReadLimit = 64;

@@ -54,14 +54,14 @@ function isolatedHomes(cwd: string) {
 
 async function withLauncher(run: (fixture: {
   tableSocket: string;
-  legacySocket: string;
+  neighborSocket: string;
   launchOffline: () => Promise<Daemon>;
   prepareStartupFixture: () => Promise<() => Daemon>;
 }) => Promise<void>) {
   const tmp = existsSync("/tmp/opencode") ? "/tmp/opencode" : "/tmp";
   const root = await mkdtemp(join(tmp, "corvran-launch-"));
   const tableSocket = join(root, "table.sock");
-  const legacySocket = join(root, "legacy.sock");
+  const neighborSocket = join(root, "neighbor.sock");
   const daemons: Daemon[] = [];
   function spawn(cwd: string, env: Record<string, string>) {
     const daemon = spawnDaemon(cwd, env);
@@ -71,7 +71,7 @@ async function withLauncher(run: (fixture: {
   try {
     await run({
       tableSocket,
-      legacySocket,
+      neighborSocket,
       async launchOffline() {
         const cwd = join(root, `offline-${daemons.length}`);
         const config = join(cwd, "table.json");
@@ -79,8 +79,6 @@ async function withLauncher(run: (fixture: {
         await writeFile(config, JSON.stringify(tableConfig), { mode: 0o600 });
         return spawn(cwd, {
           ...isolatedHomes(cwd),
-          CORVRAN_HOME: join(cwd, "corvran"),
-          DAEMON_SOCKET: legacySocket,
           TABLE_SOCKET_PATH: tableSocket,
           TABLE_BROWSER_ORIGIN: browserOrigin,
           TABLE_PLAYER_AUTHORITY: authority,
@@ -198,19 +196,19 @@ async function waitForExit(daemon: Daemon) {
 }
 
 test.skipIf(process.platform !== "linux")("launches a protected Table socket without disturbing a neighboring socket", async () => {
-  await withLauncher(async ({ tableSocket, legacySocket, launchOffline }) => {
+  await withLauncher(async ({ tableSocket, neighborSocket, launchOffline }) => {
     const neighbor = Bun.serve({
-      unix: legacySocket,
+      unix: neighborSocket,
       development: false,
       fetch: (request) => new URL(request.url).pathname === "/health"
         ? new Response("neighbor ready")
         : new Response(null, { status: 404 }),
     });
     try {
-      const health = await get(legacySocket, "/health");
+      const health = await get(neighborSocket, "/health");
       assert.equal(health.status, 200);
       assert.equal(health.body, "neighbor ready");
-      const neighborNode = await lstat(legacySocket, { bigint: true });
+      const neighborNode = await lstat(neighborSocket, { bigint: true });
 
       const table = await launchOffline();
       expectSnapshot(await waitForHttp(table, tableSocket, snapshotPath));
@@ -225,9 +223,9 @@ test.skipIf(process.platform !== "linux")("launches a protected Table socket wit
       expectPlayerError(await get(tableSocket, snapshotPath, { Host: "unexpected.invalid" }), 403, "forbidden");
       expectPlayerError(await get(tableSocket, snapshotPath, { Origin: "http://unexpected.invalid" }), 403, "forbidden");
       expectPlayerError(await get(tableSocket, "/health"), 404, "not_found");
-      assert.equal((await get(legacySocket, snapshotPath)).status, 404);
-      assert.deepEqual(await get(legacySocket, "/health"), health);
-      assert.equal((await lstat(legacySocket, { bigint: true })).ino, neighborNode.ino, "Table replaced the neighboring socket");
+      assert.equal((await get(neighborSocket, snapshotPath)).status, 404);
+      assert.deepEqual(await get(neighborSocket, "/health"), health);
+      assert.equal((await lstat(neighborSocket, { bigint: true })).ino, neighborNode.ino, "Table replaced the neighboring socket");
     } finally {
       await neighbor.stop(true);
     }

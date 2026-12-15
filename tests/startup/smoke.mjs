@@ -82,8 +82,7 @@ async function runSetup(checkout, env, lockfile) {
   const staleMarker = "Startup smoke: stale Next.js route validator";
   await mkdir(dirname(staleValidator), { recursive: true });
   await writeFile(staleValidator, `// ${staleMarker}
-export type DeletedAdventure = typeof import("../../app/adventure/[id]/page.js");
-export type DeletedDaemonRoute = typeof import("../../app/api/daemon/[...path]/route.js");
+export type StaleRoute = typeof import("../../app/smoke-stale-route/page.js");
 `);
   const run = launch(checkout, "./setup", env);
   try {
@@ -178,10 +177,6 @@ async function assertLibraryRoot(origin, note) {
   const catalog = await library(origin);
   assert.ok(catalog, "The adventure library must remain available after opening a save");
   assert.ok(!JSON.stringify(catalog).includes(note), "A private note must not appear in the catalog");
-
-  const legacy = await request(`${origin}/api/daemon/adventures`);
-  await legacy.body?.cancel();
-  assert.ok(legacy.status >= 400, "The legacy adventures API must not be available");
 }
 
 async function saveNote(origin, query, initial, text) {

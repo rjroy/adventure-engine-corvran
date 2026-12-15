@@ -24,12 +24,7 @@ Each combatant rolls initiative to determine turn order:
 Initiative = d20 + Dexterity modifier
 ```
 
-Use the mcp__corvran__roll_dice tool for initiative rolls:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 20 }], "modifier": 2 }
-```
+For example, a combatant with a +2 Dexterity modifier rolls 1d20 + 2 for initiative.
 
 Order combatants from highest to lowest initiative. Ties between players are resolved by player choice; ties between monsters use GM discretion.
 
@@ -96,12 +91,7 @@ Attack Roll = d20 + Ability Modifier + Proficiency Bonus (if proficient)
 - **Natural 20**: Critical Hit. Always hits. Double all damage dice.
 - **Natural 1**: Automatic miss regardless of modifiers.
 
-Use the mcp__corvran__roll_dice tool for attack rolls:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 20 }], "modifier": 5 }
-```
+For example, an attacker with a +5 bonus rolls 1d20 + 5 against the target's AC. At the Table, state the modifier and stakes in the check offer, then apply the modifier to the d20 recorded after acceptance.
 
 ### Advantage and Disadvantage
 
@@ -130,12 +120,7 @@ On a hit, roll the weapon's damage dice plus your ability modifier:
 Damage = Weapon Dice + Ability Modifier
 ```
 
-Use the mcp__corvran__roll_dice tool for damage:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 8 }], "modifier": 3 }
-```
+For example, on a hit with a d8 weapon and a +3 ability modifier, roll 1d8 + 3 damage.
 
 ### Common Weapon Damage
 

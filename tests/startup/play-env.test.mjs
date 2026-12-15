@@ -25,7 +25,7 @@ function parseProcStat(stat) {
   return { state: fields[0], session: Number(fields[3]), startTime: fields[19] };
 }
 
-async function prepareSandbox(tmp) {
+async function prepareSandbox(tmp, webStderr = []) {
   const checkout = join(tmp, "checkout");
   const copy = async (path) => {
     const target = join(checkout, path);
@@ -83,7 +83,7 @@ async function prepareSandbox(tmp) {
           const authority = process.env.TABLE_PLAYER_AUTHORITY ?? new URL(process.env.TABLE_BROWSER_ORIGIN).host;
           if (req.headers.host !== authority) return res.writeHead(403).end();
         }
-        const catalog = JSON.stringify({ adventures: [], systems: [], legacy: [], draft: null });
+        const catalog = JSON.stringify({ adventures: [], systems: [], draft: null });
         res.writeHead(paths.includes(req.url) ? 200 : 404, { "Content-Type": "application/json" }).end(catalog);
       });
       if (role === "daemon") server.listen(socketPath);
@@ -107,7 +107,10 @@ async function prepareSandbox(tmp) {
   ].join("\n"), { mode: 0o700 });
   const browser = join(bin, "browser");
   await writeFile(browser, '#!/bin/sh\nprintf "%s\\n" "$1" > "$(dirname -- "$0")/../browser-url"\n', { mode: 0o700 });
-  await writeFile(next, `require(${JSON.stringify(capture)})("web");\n`);
+  await writeFile(next, `
+    for (const line of ${JSON.stringify(webStderr)}) console.error(line);
+    require(${JSON.stringify(capture)})("web");
+  `);
   await writeFile(join(web, ".next/BUILD_ID"), "test-stub\n");
 
   return {
@@ -180,10 +183,10 @@ async function removeOwnedSocketDirectory({ socketPath, socketDirectory }) {
   await rm(dir, { recursive: true, force: true });
 }
 
-async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn } = {}) {
+async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn, webStderr } = {}) {
   const tmp = await mkdtemp(join(tmpdir(), "table-env-"));
   try {
-    const { checkout, env } = await prepareSandbox(tmp);
+    const { checkout, env } = await prepareSandbox(tmp, webStderr);
     Object.assign(env, overrides);
     await beforeSpawn?.();
     const child = spawn("./play", [], { cwd: checkout, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -214,7 +217,7 @@ async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn }
         if (data.every(Boolean)) return data;
       });
       assert.ok(records, `./play did not become ready and record all three children:\n${output}`);
-      await run({ child, closed, env, output, records, tmp });
+      await run({ child, closed, env, output, readOutput: () => output, records, tmp });
     } finally {
       try {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -250,6 +253,19 @@ test("./play strips ambient secrets from the Bun probe, daemon, and web environm
     assert.ok(daemon.TABLE_CONFIG_PATH, "Daemon must receive the selected config");
     assert.equal(daemon.TABLE_LIBRARY_ROOT, dirname(daemon.TABLE_CONFIG_PATH));
   });
+});
+
+test("./play keeps private web server stderr out of launcher output", async () => {
+  const webStderr = [
+    "PRIVATE_NEXT_STDERR",
+    "[table-web] PRIVATE_PREFIX_ONLY",
+    '[table-web] {"event":"fixture.unrecognized","message":"PRIVATE_WEB_CONTEXT"}',
+  ];
+  await withPlay(async ({ child, closed, readOutput }) => {
+    assert.ok(child.kill("SIGTERM"));
+    assert.ok(await closesWithin(closed, 7_000), "./play did not exit on SIGTERM");
+    assert.doesNotMatch(readOutput(), /PRIVATE_/);
+  }, { webStderr });
 });
 
 test("./play without service settings opens the default loopback URL in the browser", async () => {

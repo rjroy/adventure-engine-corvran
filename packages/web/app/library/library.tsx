@@ -2,17 +2,16 @@
 
 import {
   LibraryAdventureSchema, LibraryDraftSchema, LibraryOpenSchema,
-  type LibraryAdventure, type LibraryCommand, type LibraryDraft, type LibraryIndex, type LibraryLegacy,
+  type LibraryAdventure, type LibraryCommand, type LibraryDraft, type LibraryIndex,
 } from "@corvran/shared";
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Artwork, artStatus } from "./artwork";
-import { ArtworkForm, Conversation, ImportForm, ReviewForm, SystemPicker, fromDraft, type Review } from "./forms";
+import { ArtworkForm, Conversation, ReviewForm, SystemPicker, fromDraft, type Review } from "./forms";
 import { changeLibrary, LibraryRequestError, readLibrary } from "./service";
 import styles from "./library.module.css";
 
-type Pane = { kind: "shelf" | "systems" | "chat" | "review" } |
-  { kind: "import"; source: LibraryLegacy } | { kind: "art"; id: string };
+type Pane = { kind: "shelf" | "systems" | "chat" | "review" } | { kind: "art"; id: string };
 
 type DraftReview = Pick<LibraryDraft, "id" | "revision"> & { values: Review };
 
@@ -27,7 +26,6 @@ const activity = {
   chat: "The Game Master is writing a reply. This can take a minute.",
   create: "Creating your adventure…",
   discard: "Discarding the draft…",
-  import: "Making a separate copy…",
   art: "Saving artwork settings…",
 } satisfies Record<LibraryCommand["kind"], string>;
 
@@ -393,16 +391,6 @@ export function Library() {
           busy={locked || loadingError} feedback={<Notice busy={busy} error={error} />} onChat={() => show({ kind: "chat" })}
           onSubmit={(details) => createFromReview(review, details)} />, true);
     }
-    if (pane.kind === "import") {
-      const { source } = pane;
-      return workspace("Import a copy", "The copy includes the world and character sheet, not the transcript, journal, or play history. Your original save stays untouched.",
-        <ImportForm key={source.id} source={source} systems={index.systems} busy={locked}
-          onSubmit={(details) => void apply({ kind: "import", legacyId: source.id, ...details },
-            LibraryAdventureSchema, (adventure) => {
-              saveEntry(adventure);
-              show({ kind: "shelf" });
-            })} />);
-    }
     if (pane.kind === "art") {
       const adventure = index.adventures.find(({ id }) => id === pane.id);
       if (adventure) return workspace("Artwork settings", adventure.title,
@@ -446,7 +434,7 @@ export function Library() {
               <div className={styles.empty}>
                 <Bookmark />
                 <p>No saved adventures yet.</p>
-                <span>Start a new adventure or bring a copy of an older save into the library.</span>
+                <span>{draft ? "Resume Session Zero to finish your first adventure." : "Start a new adventure with Session Zero."}</span>
               </div>
             ) : (
               <div className={styles.loading}>
@@ -463,23 +451,6 @@ export function Library() {
             <section className={styles.collection} aria-labelledby="saved-adventures">
               <h2 id="saved-adventures">Saved adventures</h2>
               <ul>{adventures.slice(1).map((adventure) => <li key={adventure.id}>{entry(adventure)}</li>)}</ul>
-            </section>
-          )}
-          {!!index?.legacy.length && (
-            <section className={styles.collection} aria-labelledby="legacy-saves">
-              <h2 id="legacy-saves">Older saves</h2>
-              <p>Copy the world and character sheet into a new adventure. Play history stays with the original save.</p>
-              <ul>{index.legacy.map((source) => (
-                <li className={styles.legacy} key={source.id}>
-                  <div>
-                    <h3>{source.title}</h3>
-                    <p>{source.character || "No character selected"}{source.system ? ` · ${systemName(source.system)}` : ""}</p>
-                  </div>
-                  <button type="button" className={styles.button} disabled={locked} onClick={() => show({ kind: "import", source })}>
-                    Import a copy
-                  </button>
-                </li>
-              ))}</ul>
             </section>
           )}
           <footer className={styles.footer}>Adventure Engine of Corvran</footer>

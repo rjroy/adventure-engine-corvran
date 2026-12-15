@@ -102,8 +102,8 @@ Fear above 6 that isn't being spent is a missed narrative beat.
 ### Setup
 
 1. Establish the scene: positions, threats, environment
-2. Note current Hope (on character sheet) and Fear (in `adventure.md` frontmatter)
-3. Write adversary blocks into `world.md` for significant adversaries (see `ap-adversaries` skill)
+2. Check the current Hope on the character sheet and Fear in the GM notes
+3. Record keyword blocks for significant adversaries in the GM notes (see `ap-adversaries` skill)
 4. Set up encounter tracking using `references/encounter-template.md`
 
 ### Flow
@@ -127,22 +127,17 @@ Combat ends when:
 
 ### After Combat
 
-- Update adversary stress in `world.md` (for surviving adversaries)
+- Update surviving adversaries' stress in the GM notes
 - Update keyword stress on character sheet
-- Update Fear in `adventure.md` frontmatter
+- Record the remaining Fear in the GM notes
 - Note consequences and story developments
 
-## Dice Tool Examples
+## Check Examples
 
-**Attack roll** (keyword +2, adversary difficulty 14):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2, "threshold": 14 }
-```
+At the Table, offer the difficulty, stakes, and applicable modifier before rolling the accepted check with `roll_check`.
 
-**Defensive reaction** (keyword +1, difficulty 17):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 1, "threshold": 17 }
-```
+- **Attack roll:** Hope + Fear + 2 for the relevant keyword, against adversary difficulty 14.
+- **Defensive reaction:** Hope + Fear + 1 for the relevant keyword, against difficulty 17.
 
 ## Stress Conditions Reference
 

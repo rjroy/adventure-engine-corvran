@@ -489,10 +489,7 @@ test("rejects browser-selected identities, tool calls, and malformed cursors", a
 });
 
 test.each([
-  ["GET", "/adventures/letter/history"],
-  ["GET", "/adventures/letter/files"],
-  ["GET", `/adventures/letter/file?path=characters%2F${hiddenActor}.md`],
-  ["POST", "/adventures/letter/message"],
+  ["GET", "/player/private"],
   ["GET", commandsPath],
   ["POST", snapshotPath],
   ["POST", eventsPath],

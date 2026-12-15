@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  action, actionResult, artVersion, copyId, createdId, firstMessage, firstReply, legacy,
+  action, actionResult, artVersion, createdId, firstMessage, firstReply,
   playerLine, saved, secondMessage, secondReply, suggestion, systems, unfinishedTurn, untitledTurn, uuid,
 } from "./fixture.mjs";
 import { expect, withLibraryBrowser } from "./harness.mjs";
@@ -76,11 +76,10 @@ async function playTurn(page, fixture, adventure, selection) {
   await expect(page.getByRole("region", { name: /transcript/i }).getByText(actionResult, { exact: true })).toBeVisible();
 }
 
-async function continueAndImport({ page, origin, fixture }) {
+async function continueAndReload({ page, origin, fixture }) {
   await loadLibrary(page, origin);
   await expect(heading(page, saved.title)).toBeVisible();
-  await expect(page.getByText(legacy.title, { exact: true })).toBeVisible();
-  assert.deepEqual(fixture.mutations, [], "Visiting the library must not select or import anything");
+  assert.deepEqual(fixture.mutations, [], "Visiting the library must not start a mutation");
   const selection = await openAdventure(page, fixture, saved);
   const count = fixture.playerRequests.length;
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -91,29 +90,7 @@ async function continueAndImport({ page, origin, fixture }) {
   )).toBe(true);
   assert.deepEqual(fixture.mutations, [{ kind: "open", id: saved.id }], "Reload must not reopen the adventure");
 
-  await loadLibrary(page, origin);
-  const importAction = /^(import|import a copy|copy|copy to library)$/i;
-  await control(entry(page, legacy.title, importAction), importAction).click();
-  const title = "Clockwork Gate Copy";
-  await text(page, /^(adventure )?title$/i).fill(title);
-  await expect(artOptIn(page)).not.toBeChecked();
-  assert.deepEqual(fixture.mutations.map(({ kind }) => kind), ["open"], "Opening the copy form must not import");
-
-  await button(page, /^(import|import copy|import a copy|copy to library)$/i).click();
-  await expect(heading(page, title)).toBeVisible();
-  const imports = fixture.mutations.filter(({ kind }) => kind === "import");
-  assert.equal(imports.length, 1, "Explicit import must make exactly one copy");
-  assert.equal(imports[0].legacyId, legacy.id);
-  assert.equal(imports[0].title, title);
-  assert.equal(imports[0].character, legacy.character);
-  assert.equal(imports[0].system, legacy.system);
-  assert.equal(imports[0].artEnabled, false);
-  assert.deepEqual(fixture.images, [], "Importing without art opt-in must not request a background");
-
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await expect(page.getByText(legacy.title, { exact: true }), "The legacy source is still listed separately").toBeVisible();
-  await expect(heading(page, saved.title)).toBeVisible();
-  await openAdventure(page, fixture, { id: copyId, title });
+  assert.deepEqual(fixture.images, [], "Playing with art disabled must not request a background");
 }
 
 async function talk(page, message, reply) {
@@ -395,7 +372,7 @@ async function reviewAfterRestore(page, other, origin, fixture) {
 
 await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   const desktop = await newPage({ viewport: { width: 1280, height: 850 } });
-  await continueAndImport({ page: desktop, origin, fixture });
+  await continueAndReload({ page: desktop, origin, fixture });
   await desktop.context().close();
 
   const drafting = await newPage(mobile);
@@ -420,4 +397,4 @@ await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   await untitled.context().close();
 });
 
-console.log("Library Chromium smoke passed: Continue, legacy copy, mobile Session Zero, background art, selected gameplay, and library and draft restoration.");
+console.log("Library Chromium smoke passed: Continue and reload, mobile Session Zero, background art, selected gameplay, and library and draft restoration.");

@@ -121,12 +121,12 @@ export async function loadGame(store: Store, adventureID: string, system: string
         if (game.progress?.owner === owner) delete game.progress;
         item.memory = text ? [text] : [];
         // External Markdown is a whole-journal replacement. Old slot
-        // addresses must not resolve to a different record after the import.
+        // addresses must not resolve to a different record after an edit.
         delete item.memoryNamespace;
         bindPrivateMemory(item);
         if (note && note.memories) {
           // The owner may also replace the summary. Its old journal index
-          // cannot describe the newly imported entry in either case.
+          // cannot describe the replacement entry in either case.
           note.memories = 0;
           note.outdated = true;
         }

@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync } from "node:fs";
-import { mkdir, open, rename, unlink } from "node:fs/promises";
+import { mkdir, open, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { LibraryAdventureSchema, LibraryDraftSchema } from "@corvran/shared";
 import { z } from "zod";
@@ -18,7 +18,8 @@ const catalog = z.object({
   (draft?.revision ?? 0) === chatKeys.length && (draft?.messages.length ?? 0) === chatKeys.length * 2
   && new Set(chatKeys).size === chatKeys.length);
 export type CatalogData = z.infer<typeof catalog>;
-const scenario = z.object({ sheet: z.string().min(1), world: z.string().min(1) }).strict();
+const scenario = z.strictObject({ sheet: z.string().min(1), world: z.string().min(1) });
+type Scenario = z.infer<typeof scenario>;
 const privateDirectory = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
 function checkPrivate(path: string, directory: boolean) {
@@ -63,7 +64,7 @@ function profileSummary(config: LaunchConfig) {
 }
 
 // Admission and the eventual first open must use exactly the same roster and rules.
-export function newGame(entry: Summary, { sheet, world }: z.infer<typeof scenario>,
+export function newGame(entry: Summary, { sheet, world }: Scenario,
   packageDirectories: LaunchConfig["game"]["packageDirectories"]): LaunchConfig["game"] {
   return {
     adventureID: entry.id, system: entry.system, world, packageDirectories,
@@ -110,7 +111,7 @@ export async function openSaves(config: LaunchConfig) {
 
     // The manifest publishes a new save and consumes its draft in one rename.
     // Until then the prepared directory is unreachable by any library request.
-    async function commit(next: CatalogData) {
+    async function commit(next: CatalogData, signal?: AbortSignal) {
       const validated = catalog.parse(next);
       const candidate = join(root, `.catalog-${crypto.randomUUID()}`);
       try {
@@ -119,6 +120,7 @@ export async function openSaves(config: LaunchConfig) {
         if (prior?.ino !== published?.ino || prior?.dev !== published?.dev || prior?.ctimeMs !== published?.ctimeMs) {
           throw new LaunchError("The library manifest changed outside the daemon");
         }
+        signal?.throwIfAborted();
         await rename(candidate, manifest);
       } catch (error) {
         await unlink(candidate).catch((failure: NodeJS.ErrnoException) => {
@@ -131,8 +133,9 @@ export async function openSaves(config: LaunchConfig) {
       fsyncSync(fd);
     }
 
-    async function prepare(id: string, contents: z.infer<typeof scenario>) {
+    async function publish(id: string, contents: Scenario, next: CatalogData, signal: AbortSignal) {
       z.string().uuid().parse(id);
+      signal.throwIfAborted();
       if (!checkPrivate(saves, true)) {
         await mkdir(saves, { mode: 0o700 });
         fsyncSync(fd);
@@ -140,15 +143,37 @@ export async function openSaves(config: LaunchConfig) {
       const parent = await open(saves, privateDirectory);
       try {
         const path = `/proc/self/fd/${parent.fd}/${id}`;
+        signal.throwIfAborted();
         await mkdir(path, { mode: 0o700 });
-        const child = await open(path, privateDirectory);
+        let child: FileHandle | undefined;
         try {
+          child = await open(path, privateDirectory);
+          signal.throwIfAborted();
           await writeNew(`/proc/self/fd/${child.fd}/scenario.json`, scenario.parse(contents));
           await child.sync();
+          await parent.sync();
+          signal.throwIfAborted();
+          await commit(next, signal);
+        } catch (error) {
+          // A failure syncing the manifest can happen *after* its rename.
+          // Only undo a save which is definitely still unpublished.
+          if (!current.adventures.some((item) => item.id === id)) {
+            try {
+              if (child) {
+                await unlink(`/proc/self/fd/${child.fd}/scenario.json`).catch((failure: NodeJS.ErrnoException) => {
+                  if (failure.code !== "ENOENT") throw failure;
+                });
+              }
+              await rmdir(path);
+              await parent.sync();
+            } catch (cleanup) {
+              throw new AggregateError([error, cleanup], "Failed to remove an unpublished library save");
+            }
+          }
+          throw error;
         } finally {
-          await child.close();
+          await child?.close();
         }
-        await parent.sync();
       } finally {
         await parent.close();
       }
@@ -166,7 +191,7 @@ export async function openSaves(config: LaunchConfig) {
       return { root: path, game: newGame(entry, contents, config.game.packageDirectories) };
     }
 
-    return { get data() { return current; }, prepare, load, commit, close: () => closeSync(fd) };
+    return { get data() { return current; }, publish, load, commit, close: () => closeSync(fd) };
   } catch (error) {
     closeSync(fd);
     throw error;

@@ -20,24 +20,13 @@ Six traits define a character: Agility, Strength, Finesse, Instinct, Presence, a
 
 ## Dice Convention
 
-Use the `mcp__corvran__roll_dice` tool for all rolls. Label the two d12 groups as "hope" and "fear" so the engine returns which die rolled higher.
+At the Table, use `offer_check` to state the difficulty, stakes, and applicable modifier. After the player accepts, use `roll_check` to record the two Duality Dice. The Table check records only those two dice; the advantage and damage examples describe separate dice procedures.
 
-**Action roll** (Instinct +2 vs difficulty 15):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2, "threshold": 15 }
-```
+- **Action roll:** Hope + Fear + 2 for Instinct against difficulty 15.
+- **Action roll with advantage:** Add 1d6 to the action roll total. Compare only the two d12s to determine Hope or Fear.
+- **Damage roll:** Roll 2d8 + 3 for a d8 weapon at Proficiency 2.
 
-**Action roll with advantage** (+1d6):
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }, { "n": 1, "d": 6, "label": "advantage" }], "modifier": 2, "threshold": 15 }
-```
-
-**Damage roll** (Proficiency 2, d8 weapon +3):
-```json
-{ "groups": [{ "n": 2, "d": 8, "label": "damage" }], "modifier": 3 }
-```
-
-After every action roll, compare the hope and fear die values to determine the outcome type: "Hope die 9, Fear die 4, total 16 vs difficulty 15. Success with Hope."
+After every action roll, compare the Hope and Fear die values to determine the outcome type. For example: "Hope die 9, Fear die 4, and Instinct +2 give a total of 15 against difficulty 15. Success with Hope."
 
 ## Narrative Philosophy
 
@@ -77,6 +66,6 @@ When no character sheet exists, guide the player through Daggerheart character c
 7. Record Evasion, HP slots, Stress slots, and starting equipment
 8. Name the character, establish their background, and create connections to other characters
 
-When no world document exists, establish a starting scenario that puts the characters in motion. Open with a moment of tension or discovery that lets the first Duality Dice roll happen naturally: a stranger's warning, a sound in the dark, a door that shouldn't be open.
+When the setting is not yet established, build a starting scenario that puts the characters in motion. Open with a moment of tension or discovery that lets the first Duality Dice roll happen naturally: a stranger's warning, a sound in the dark, a door that shouldn't be open.
 
 Use the dh-* skills for rules lookup, combat management, domain cards, adversary stat blocks, campaign framing, and character advancement procedures.
