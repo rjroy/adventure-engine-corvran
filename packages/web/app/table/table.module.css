@@ -24,8 +24,15 @@
   pointer-events: none;
 }
 
-.atmosphereStatus {
+.atmosphereActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem 0.75rem;
   margin-bottom: .75rem;
+}
+
+.atmosphereStatus {
   font-size: .9rem;
   color: var(--text-secondary);
 }

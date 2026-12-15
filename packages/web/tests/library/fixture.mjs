@@ -35,12 +35,13 @@ export const artVersion = "00000000-0000-4000-8000-000000000100";
 export const playerLine = (title) => `The opening scene of ${title}.`;
 export const action = "I check the first milepost.";
 export const actionResult = "A small brass plate lists the names of the drowned.";
+export const redrawAnswer = "I’ll redraw the current scene without changing it.";
 
 export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 // Small in-memory PNG response. No files, provider, or generated art.
 const pixel = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yQWQAAAAASUVORK5CYII=",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
   "base64",
 );
 
@@ -64,6 +65,7 @@ export async function startFixture(socketPath) {
   const adventures = new Map([[saved.id, saved]]);
   const mutations = [];
   const playerRequests = [];
+  const redraws = [];
   const images = [];
   const streams = new Set();
   let draft = null;
@@ -72,6 +74,8 @@ export async function startFixture(socketPath) {
   let drafts = 0;
   let creations = 0;
   let failure;
+  let redrawAwaitingReceipt;
+  let heldIndexResponses;
 
   function requireDraft(command) {
     assert.ok(draft, "There must be a Session Zero draft");
@@ -152,16 +156,47 @@ export async function startFixture(socketPath) {
     }
   }
 
+  function sendIndex(response) {
+    json(response, 200, { adventures: [...adventures.values()], systems, draft });
+  }
+
   function serveLibrary(url, response) {
-    if (!url.search) return json(response, 200, { adventures: [...adventures.values()], systems, draft });
+    if (!url.search) {
+      const held = heldIndexResponses;
+      if (!held) return sendIndex(response);
+      held.add(response);
+      response.once("close", () => held.delete(response));
+      return;
+    }
     const id = url.searchParams.get("art");
     const version = url.searchParams.get("version");
     images.push({ id, version });
     const art = adventures.get(id)?.art;
-    assert.equal(art?.status, "ready", "An unverified background must not be fetched");
+    assert.ok(art?.enabled && art.version, "An unverified background must not be fetched");
     assert.equal(art.version, version);
     response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
     response.end(pixel);
+  }
+
+  function emit({ selection, snapshot }, event) {
+    const cursor = ++snapshot.cursor;
+    for (const stream of streams) {
+      if (stream.selection !== selection) continue;
+      stream.response.write(`id: ${cursor}\nevent: player\ndata: ${JSON.stringify({
+        version: 1, cursor, ...event,
+      })}\n\n`);
+    }
+  }
+
+  function deliver(table, delivery) {
+    table.snapshot.transcript.push(delivery);
+    emit(table, { kind: "delivery", delivery });
+  }
+
+  function setPlayerState(table, updates) {
+    Object.assign(table.snapshot, updates);
+    const { character, sceneRevision, floor, pending, memory } = table.snapshot;
+    emit(table, { kind: "state", state: { character, sceneRevision, floor, pending, memory } });
   }
 
   async function servePlayer(request, response, url) {
@@ -195,16 +230,25 @@ export async function startFixture(socketPath) {
       const command = await bodyOf(request);
       assert.equal(command.expectedRevision, snapshot.sceneRevision);
       assert.match(command.key, uuid);
+      if (command.intent.kind === "ask_gm") {
+        const art = adventures.get(adventure).art;
+        assert.ok(art.enabled && art.status !== "pending", "Redraw requires enabled art with no pending job");
+        assert.equal(redrawAwaitingReceipt, undefined, "Only one redraw may be submitted at a time");
+        redraws.push({ adventure, selection, ...command });
+        redrawAwaitingReceipt = { response, command, table: active };
+        return; // The test releases the receipt after checking the sending state.
+      }
       assert.deepEqual(command.intent, { kind: "perform_action", text: action });
+      const entry = adventures.get(adventure);
+      const advancesScene = entry.art.status === "ready";
       json(response, 202, { version: 1, key: command.key, status: "accepted" });
-      const delivery = { id: "result", kind: "observation", text: actionResult };
-      const cursor = ++snapshot.cursor;
-      snapshot.transcript.push(delivery);
-      for (const stream of streams) {
-        if (stream.selection !== selection) continue;
-        stream.response.write(`id: ${cursor}\nevent: player\ndata: ${JSON.stringify({
-          version: 1, cursor, kind: "delivery", delivery,
-        })}\n\n`);
+      if (advancesScene) {
+        setPlayerState(active, { floor: "table", pending: true });
+        adventures.set(adventure, { ...entry, art: { ...entry.art, status: "pending" } });
+      }
+      deliver(active, { id: "result", kind: "observation", text: actionResult });
+      if (advancesScene) {
+        setPlayerState(active, { floor: "human", pending: false, sceneRevision: snapshot.sceneRevision + 1 });
       }
       return;
     }
@@ -233,6 +277,7 @@ export async function startFixture(socketPath) {
   return {
     mutations,
     playerRequests,
+    redraws,
     images,
     get selection() { return active?.selection; },
     recordLastPlayed(id, lastPlayed) {
@@ -244,6 +289,30 @@ export async function startFixture(socketPath) {
       const adventure = adventures.get(id);
       assert.equal(adventure?.art.status, "pending");
       adventures.set(id, { ...adventure, art: { enabled: true, status: "ready", version: artVersion } });
+    },
+    holdLibraryIndex() {
+      assert.equal(heldIndexResponses, undefined, "Library index responses are already held");
+      const held = new Set();
+      heldIndexResponses = held;
+      return () => {
+        heldIndexResponses = undefined;
+        for (const response of held) sendIndex(response);
+      };
+    },
+    acceptRedraw() {
+      assert.ok(redrawAwaitingReceipt, "There must be a redraw awaiting its receipt");
+      const { response, command, table } = redrawAwaitingReceipt;
+      redrawAwaitingReceipt = undefined;
+      const adventure = adventures.get(table.id);
+      adventures.set(table.id, { ...adventure, art: { ...adventure.art, status: "pending" } });
+      json(response, 202, { version: 1, key: command.key, status: "accepted", requestId: command.key });
+      deliver(table, { id: command.key, kind: "answer", request: command.key, text: redrawAnswer });
+    },
+    failRedraw(id) {
+      const adventure = adventures.get(id);
+      assert.equal(adventure?.art.status, "pending");
+      assert.ok(adventure.art.version, "A redraw replaces an existing background in this test");
+      adventures.set(id, { ...adventure, art: { ...adventure.art, status: "failed" } });
     },
     check() { if (failure) throw failure; },
     async close() {
