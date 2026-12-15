@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "bun:test";
 import { collectLegacySources, discoverLegacy } from "../../src/library/legacy";
@@ -21,7 +22,7 @@ async function withStory(run: (fixture: {
   story: string;
   selected: string;
 }) => Promise<void>) {
-  const root = await mkdtemp("/tmp/opencode/corvran-migration-sources-");
+  const root = await mkdtemp(join(tmpdir(), "corvran-migration-sources-"));
   try {
     const sources = [join(root, "legacy")];
     const story = join(sources[0], adventure);
