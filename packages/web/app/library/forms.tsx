@@ -249,6 +249,16 @@ export function ImportForm({ source, systems, busy, onSubmit }: {
             {systems.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
         </label>
+        <p>
+          Supported play history and scene archives are available to the Game Master. Only the linked player character’s
+          journal is copied, as private player notes. Journals aren’t sent for migration.
+        </p>
+        <p>
+          Every import requires OpenCode to be running and signed in with an active subscription so the Table can check
+          the model’s limits. Only if the save is too large to import directly does the Table send eligible world,
+          character, and history files through OpenCode to your subscription provider to summarize them.
+          This is separate from optional artwork.
+        </p>
         <ArtFields value={value} update={update} />
         <div className={styles.actions}>
           <button type="submit" className={styles.primary} disabled={!value.system || !value.title.trim() || !value.character.trim()}>

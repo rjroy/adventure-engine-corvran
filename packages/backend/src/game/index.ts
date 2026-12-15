@@ -62,6 +62,7 @@ export async function openGame(options: OpenGameOptions) {
       if (!turn.signal.aborted) selectedScene = scene;
     }),
     packageDirectories: options.packageDirectories,
+    worldSources: options.worldSources,
     random: options.random,
     activationBudget: options.activationBudget,
     toolCallBudget: options.toolCallBudget,
@@ -109,6 +110,7 @@ export async function openGame(options: OpenGameOptions) {
   const saved = await loadGame(store, adventureID, options.system, humanId);
   const live = saved ? await restoreTable(saved.state, runtime) : await openTable({
     ...runtime, participants: options.participants, system: options.system, world: options.world,
+    initialHumanMemory: options.initialHumanMemory,
   });
   committed = saved ?? await publish(store, {
     adventureID, version: 1, state: live.inspect(), controls: [], cursor: 0, continuity: [],

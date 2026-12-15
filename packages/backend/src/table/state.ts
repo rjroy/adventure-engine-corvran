@@ -57,6 +57,8 @@ export interface TableState {
   system: { id: string; version: number };
   participants: ParticipantRecord[];
   world: string;
+  /** The originals stay in the immutable scenario, not in each turn's checkpoint. */
+  worldMemory: { namespace: string; notes: string[] };
   sceneRevision: number;
   nextId: number;
   pending: Request[];

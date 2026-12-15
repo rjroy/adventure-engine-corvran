@@ -4,6 +4,7 @@ import {
   LibraryDraftSchema,
   LibraryIndexSchema,
   LibraryOpenSchema,
+  libraryWriteTimeoutMs,
   type LibraryCommand,
 } from "@corvran/shared";
 import {
@@ -14,7 +15,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const commandLimit = 1024 * 1024;
-const postTimeoutMs = 90_000;
 const imageType = "image/png";
 const errorMessages = {
   400: "The library request is invalid.",
@@ -109,7 +109,8 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
     connection.headers.Accept = imageType;
   }
 
-  const deadline = method === "POST" ? AbortSignal.timeout(postTimeoutMs) : undefined;
+  const deadlines = kind === "import" ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
+  const deadline = method === "POST" ? AbortSignal.timeout(deadlines.proxy) : undefined;
   const signal = deadline ? AbortSignal.any([req.signal, deadline]) : req.signal;
   try {
     const response = await requestTable(connection, method, path, signal, {

@@ -46,9 +46,10 @@ export async function runTableDaemon(): Promise<void> {
     } else {
       stage = "open the game";
       game = await openAdventure(config, { root, game: config.game }, startup.signal);
-      handle = createPlayerApp({
+      const player = createPlayerApp({
         game: game.session.game, browserOrigin: config.browserOrigin, authority: config.authority,
-      }).fetch;
+      });
+      handle = (request) => player.fetch(request);
     }
     if (stopping()) return;
     stage = "bind the player listener";

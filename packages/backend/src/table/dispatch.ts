@@ -1,10 +1,11 @@
 import { memorySlot, readMemory, recallMemory, searchMemory, type MemoryMatch } from "./memory";
-import { isReplayableRead, privateMemoryTools, tableTool, type Participant, type ToolName } from "./protocol";
+import { isReplayableRead, privateMemoryTools, tableTool, worldMemoryTools, type Participant, type ToolName } from "./protocol";
 import {
   addParticipant, advanceScene, deliver, enqueueIntent, findParticipant, nextId, replyWake,
   type Check, type Delivery, type Request, type Roll, type TableState,
 } from "./state";
 import type { ResolvedSystem } from "./systems";
+import { readWorld, searchWorld, updateWorld, type WorldSource } from "./world";
 
 export type DurableRoll = (requestId: string, checkId: string, produce: () => number[]) => Promise<number[]>;
 
@@ -14,6 +15,7 @@ export type ToolResult =
     ok: true;
     id?: string;
     text?: string;
+    source?: string;
     memory?: readonly string[];
     matches?: readonly MemoryMatch[];
     nextOffset?: number;
@@ -23,7 +25,7 @@ export type ToolResult =
 
 const gmTools: readonly ToolName[] = [
   "observe", "answer", "refuse", "adjudicate", "invite", "advance_scene", "handoff",
-  "read_world", "write_world", "read_roster", "read_character", "change_character", "create_character",
+  ...worldMemoryTools, "write_world", "read_roster", "read_character", "change_character", "create_character",
   "system_reference",
 ];
 const characterTools: readonly ToolName[] = [...privateMemoryTools, "intent", "read_character", "system_reference"];
@@ -63,6 +65,7 @@ export class RoleDispatch {
     private readonly request?: Request,
     private readonly durableRoll?: DurableRoll,
     private readonly narrationEnabled = false,
+    private readonly worldSources: readonly WorldSource[] = [],
   ) {
     this.tools = new Set(availableTools(actor, system, isClarification(state, request)));
   }
@@ -167,8 +170,14 @@ export class RoleDispatch {
         advanceScene(this.state);
         this.fictionChanged = true;
         return { ok: true };
+      case "search_world":
+        return searchWorld(this.state, this.worldSources, tool.query, tool.offset);
       case "read_world":
-        return { ok: true, text: this.state.world };
+        return readWorld(this.state, this.worldSources, tool.id, tool.offset) ?? rejected("Invalid world record or offset");
+      case "update_world": {
+        const id = updateWorld(this.state.worldMemory, tool.text, tool.id);
+        return id ? { ok: true, id } : rejected("No such editable world note");
+      }
       case "write_world":
         if (!this.canChangeFiction()) return rejected("This exchange cannot update the world");
         if (this.state.world !== tool.text) this.fictionChanged = true;

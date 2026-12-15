@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
 import {
   LibraryAdventureSchema, LibraryCommandSchema, LibraryDraftSchema, LibraryIndexSchema,
-  LibraryOpenSchema, type LibraryCommand, type LibraryDraft,
+  LibraryOpenSchema, libraryWriteTimeoutMs, type LibraryCommand, type LibraryDraft,
 } from "@corvran/shared";
-import { fitsOpeningTurn } from "../game/cast";
+import { fitsOpeningTurn, openingTurnRoom } from "../game/cast";
 import { openAdventure, providerFor } from "../launcher/adventure";
 import { allowsArtwork, LaunchError, type LaunchConfig } from "../launcher/config";
 import { allowedRequest, createPlayerApp } from "../player-api";
 import { discoverSystems } from "../table/systems";
 import { createArtwork } from "./art";
 import { converse, InvalidSessionZeroProposal, SessionZeroLimit } from "./creation";
-import { discoverLegacy, importLegacy, LegacyTooLarge } from "./legacy";
-import { newGame, openSaves, type Summary } from "./saves";
+import { collectLegacySources, currentRecords, discoverLegacy, LegacyTooLarge, sourceAuthority } from "./legacy";
+import { migrate } from "./migration";
+import { newGame, openSaves, type Scenario, type Summary } from "./saves";
 
 type Active = {
   id: string;
@@ -171,26 +172,55 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     return next;
   }
 
-  async function save(command: Save) {
+  async function convert(item: Summary, legacyId: string, signal: AbortSignal): Promise<Scenario> {
+    const legacy = await collectLegacySources(sources, legacyId);
+    if (!legacy) throw new Rejected(404, "This legacy adventure cannot be imported.");
+    signal.throwIfAborted();
+    // Bounded searches should show current records before older claims.
+    legacy.sources.sort((a, b) => sourceAuthority[b.kind] - sourceAuthority[a.kind]);
+    const { sheet, world } = currentRecords(legacy.sources);
+    const game = (text: string) => newGame(item, { sheet, world: text }, directories);
+    // Include history in admission only, never in the mandatory opening prompt.
+    const history = legacy.sources.filter(({ kind }) => kind === "history" || kind === "archive");
+    const combined = [world, ...history.map(({ text }) => text)].join("\n\n");
+    // The active model may be narrower than the Table even for an exact import.
+    // Only offline fixtures have no provider to constrain admission.
+    const location = await providerFor(config, root, item.system, signal);
+    try {
+      if (await fitsOpeningTurn(game(combined), location?.provider)) return { sheet, world, legacy };
+      if (!location) throw new Rejected(503, "Migrating this adventure requires an available subscription.");
+      const room = await openingTurnRoom(game(""), location.provider);
+      if (room < 1) {
+        throw new Rejected(413, "The current character sheet cannot fit this Table's opening turn.");
+      }
+      const briefing = await migrate(item.id, legacy.sources, room, location.provider, signal);
+      if (!await fitsOpeningTurn(game(briefing), location.provider)) {
+        throw new Rejected(413, "The migrated briefing and sheet cannot fit the opening turn.");
+      }
+      return { sheet, world: briefing, legacy };
+    } finally {
+      await location?.close();
+    }
+  }
+
+  async function save(command: Save, signal: AbortSignal) {
     const creating = command.kind === "create";
     const system = creating ? editing(command).system : command.system;
     checkSystem(system);
-    const contents = creating ? { sheet: command.sheet, world: command.world }
-      : await importLegacy(sources, command.legacyId);
-    if (!contents) throw new Rejected(404, "This legacy adventure cannot be imported.");
     const item: Summary = {
       id: crypto.randomUUID(), title: command.title, system, character: command.character,
       artStyle: command.artStyle, lastPlayed: null,
     };
+    const contents = creating ? { sheet: command.sheet, world: command.world }
+      : await convert(item, command.legacyId, signal);
     const limits = config.mode === "test-provider" ? config.provider : undefined;
-    if (!await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
+    if (creating && !await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
       throw new Rejected(413, overBudget);
     }
-    await saves.prepare(item.id, contents);
-    await saves.commit({
+    await saves.publish(item.id, contents, {
       ...saves.data, adventures: [...saves.data.adventures, item],
       ...(creating ? { draft: null, chatKeys: [] } : {}),
-    });
+    }, signal);
     if (!command.artEnabled) return describe(item);
     return configure(item, true, command.artStyle).catch(() => unavailableArt(item));
   }
@@ -223,7 +253,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
         await saves.commit({ ...saves.data, draft: null, chatKeys: [] });
         return { ok: true };
       case "create":
-      case "import": return save(command);
+      case "import": return save(command, signal);
       case "art": {
         // The artwork store owns both the visible settings and the render
         // inputs. A settings edit must not also commit the library manifest.
@@ -250,7 +280,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems, legacy }), { headers });
   }
 
-  async function handle(request: Request) {
+  async function handle(request: Request, allowLongResponse?: () => void) {
     const url = new URL(request.url);
     if (url.pathname !== "/library") return player.fetch(request);
     if (!allowedRequest(request, authority, browserOrigin)) return failure(403, "Request not allowed.");
@@ -261,7 +291,9 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
       const command = !url.search && await parseCommand(request).catch(() => undefined);
       if (!command) return failure(400, "Invalid library command.");
       action = command.kind;
-      const signal = AbortSignal.any([shutdown, request.signal, AbortSignal.timeout(85_000)]);
+      const deadlines = command.kind === "import" ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
+      if (command.kind === "import") allowLongResponse?.();
+      const signal = AbortSignal.any([shutdown, request.signal, AbortSignal.timeout(deadlines.daemon)]);
       // Validate revisions and resolve identities *inside* the same queue as publication.
       const result = writes.then(() => change(command, signal));
       writes = result.then(() => {}, () => {});

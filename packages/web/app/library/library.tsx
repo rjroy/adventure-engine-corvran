@@ -395,7 +395,7 @@ export function Library() {
     }
     if (pane.kind === "import") {
       const { source } = pane;
-      return workspace("Import a copy", "The copy includes the world and character sheet, not the transcript, journal, or play history. Your original save stays untouched.",
+      return workspace("Import a copy", "Bring the world and character sheet into a new adventure without changing your original save.",
         <ImportForm key={source.id} source={source} systems={index.systems} busy={locked}
           onSubmit={(details) => void apply({ kind: "import", legacyId: source.id, ...details },
             LibraryAdventureSchema, (adventure) => {
@@ -468,7 +468,7 @@ export function Library() {
           {!!index?.legacy.length && (
             <section className={styles.collection} aria-labelledby="legacy-saves">
               <h2 id="legacy-saves">Older saves</h2>
-              <p>Copy the world and character sheet into a new adventure. Play history stays with the original save.</p>
+              <p>Start a new adventure with the world, character sheet, and supported history from an older save.</p>
               <ul>{index.legacy.map((source) => (
                 <li className={styles.legacy} key={source.id}>
                   <div>

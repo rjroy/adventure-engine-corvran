@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "bun:test";
 import { LibraryCommandSchema, PlayerReceiptSchema, PlayerSnapshotSchema, type PlayerCommand } from "@corvran/shared";
 import { z } from "zod";
-import { completion, wireRequest } from "../game/provider-fixture";
+import { completion, toolCompletion, wireRequest } from "../game/provider-fixture";
 
 const repo = join(import.meta.dir, "../../../..");
 const entry = join(repo, "packages/backend/src/table-daemon.ts");
@@ -93,7 +92,7 @@ interface SocketResponse {
   body: string;
 }
 
-function socketRequest(socketPath: string, path: string, command?: object): Promise<SocketResponse> {
+function socketRequest(socketPath: string, path: string, command?: object, timeout = 3_000): Promise<SocketResponse> {
   const body = command === undefined ? undefined : JSON.stringify(command);
   return new Promise((resolve, reject) => {
     const outgoing = request({
@@ -103,7 +102,7 @@ function socketRequest(socketPath: string, path: string, command?: object): Prom
         Origin: origin,
         ...(body === undefined ? {} : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }),
       },
-      signal: AbortSignal.timeout(3_000),
+      signal: AbortSignal.timeout(timeout),
     }, (response) => {
       const status = response.statusCode;
       if (response.headers["content-type"]?.startsWith("text/event-stream")) {
@@ -181,9 +180,9 @@ async function withCatalog(run: (fixture: {
   launch: (provider?: { url: URL; contextTokens: number }) => Promise<z.infer<typeof index>>;
   stop: () => Promise<void>;
   get: (path: string) => Promise<SocketResponse>;
-  post: (path: string, command: object) => Promise<SocketResponse>;
+  post: (path: string, command: object, timeout?: number) => Promise<SocketResponse>;
 }) => Promise<void>, profileAdventureID = seedID) {
-  const root = await mkdtemp(join(tmpdir(), "corvran-catalog-"));
+  const root = await mkdtemp("/tmp/opencode/corvran-catalog-");
   const daemons: Daemon[] = [];
   try {
     const home = join(root, "home");
@@ -240,7 +239,7 @@ async function withCatalog(run: (fixture: {
         await stopDaemon(daemon, true);
       },
       get: (path) => socketRequest(socket, path),
-      post: (path, command) => socketRequest(socket, path, command),
+      post: (path, command, timeout) => socketRequest(socket, path, command, timeout),
     });
   } finally {
     try {
@@ -337,9 +336,9 @@ test.skipIf(process.platform !== "linux")("catalog imports checkout and ADVENTUR
     const rejected = await post("/library", {
       ...importOptions, legacyId: tooLarge.id, title: tooLarge.title, character: oversizedCharacter,
     });
-    assertRejected(rejected);
     assertPrivate(rejected, [oversizedSecret, root]);
-    libraryError.parse(JSON.parse(rejected.body));
+    const { error } = json(rejected, libraryError, 503);
+    assert.match(error, /requires an available subscription/i);
     assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
 
     const imports = [];
@@ -510,24 +509,19 @@ test.skipIf(process.platform !== "linux")("a large expanded legacy import can pl
     },
   });
   try {
-    await withCatalog(async ({ launch, stop, legacyRoot, post, get }) => {
+    await withCatalog(async ({ launch, legacyRoot, post, get }) => {
       const source = join(legacyRoot, "canal-crossing");
       await writeLegacy(source, worldIndex, sheetIndex);
       for (const directory of ["characters", "locations"]) await mkdir(join(source, directory), { mode: 0o700 });
       await writeFile(join(source, sheetPath), sheetDetails, { mode: 0o600 });
       await writeFile(join(source, worldPath), worldDetails, { mode: 0o600 });
 
-      const initial = await launch({ url: provider.url, contextTokens: 32_768 });
+      const initial = await launch({ url: provider.url, contextTokens: 131_072 });
       const legacy = initial.legacy.find((item) => item.character === character);
       assert.ok(legacy, "Discovery must list the legacy source before import");
       const command = {
         kind: "import", legacyId: legacy.id, system: "d20", title: legacy.title, character, artStyle: "", artEnabled: false,
       };
-      json(await post("/library", command), libraryError, 413);
-      assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
-      await stop();
-
-      await launch({ url: provider.url, contextTokens: 131_072 });
       const imported = json(await post("/library", command), adventure);
       const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
       const current = async () => {
@@ -561,6 +555,298 @@ test.skipIf(process.platform !== "linux")("a large expanded legacy import can pl
     await provider.stop(true);
   }
 }, 75_000);
+
+const migrationWindow = 32_768;
+const migrationTimeout = 95_000;
+const migrationCharacter = "Mira Vale";
+const migrationTitle = "The Drowned Causeway";
+const sheetIndex = `# ${migrationCharacter}\n\n[Full sheet](characters/mira.md)\n`;
+const currentSheet = `# ${migrationCharacter}\r\n\r\nHP: 7/11  \r\nSlots: 1/3\r\nInventory: oil × 2; silver hook × 1\r\n`;
+const exactMigrationSheet = `${sheetIndex}\n\n## characters/mira.md\n\n${currentSheet}`;
+const presentSituation = "Mira stands at the eastern sluice as the second bell rings.";
+const openingBriefing = "Resume at the eastern sluice at the second bell. The bridge warden is waiting for Mira.";
+const firstQuestion = "What is happening at the sluice?";
+const firstAnswer = "The second bell rings. The bridge warden turns to greet you.";
+const journal = "I suspect the warden forged the tally, but I never saw the ledger.";
+const unknownJournal = "UNATTRIBUTED_TALLY_SUSPICION";
+const early = { query: "moon-key witness", detail: "The key was riveted beneath the seventh pier." };
+const history = { query: "ferry oath", detail: "Mira promised to return the borrowed lantern after the flood." };
+const archive = { query: "bellfounder pact", detail: "The bellfounder asked Mira to shelter two swallows." };
+const narrativeMarkers = [early.detail, "The cinder gates opened at dawn.",
+  "The third sentinel took off her bronze mask.", "The final boat waited for the bridge warden."];
+const hiddenMigration = [early.detail, history.detail, archive.detail, journal, unknownJournal, openingBriefing];
+
+function fieldNotes(section: string, lines: number) {
+  return Array.from({ length: lines }, (_, i) =>
+    `${section} ${i + 1}: The keeper watched the lanterns from the café beside the winding river.\n`).join("");
+}
+
+function migrationFiles(oversized: boolean) {
+  return {
+    "character.md": sheetIndex,
+    "characters/mira.md": currentSheet,
+    "world.md": [
+      `# ${migrationTitle}`, presentSituation,
+      ...(oversized ? ["[Chronicle](lore/causeway.md) and [Survey](lore/survey.md)."] : []),
+      "",
+    ].join("\n\n"),
+    "history.md": `# Current session\n\nAbout the ${history.query}: ${history.detail}\nEarlier sheet: HP: 2/11.\n`,
+    "past/scene-001.md": `# Archived session\n\nAbout the ${archive.query}: ${archive.detail}\n`,
+    "characters/mira/journal.md": `# Mira's journal\n\n${journal}\n`,
+    "characters/stranger/journal.md": `# Unsigned notes\n\n${unknownJournal}\n`,
+    ...(oversized ? {
+      // About 174 KB in one document and 221 KB overall, like the oversized campaign.
+      "lore/causeway.md": `# Chronicle: ${early.query}\n\n` + narrativeMarkers.map((marker, i) =>
+        `${marker}\n\n${fieldNotes(`Watch ${i + 1}`, 507)}\n`).join(""),
+      "lore/survey.md": "# River survey\n\n" + fieldNotes("Survey", 548),
+    } : {}),
+  };
+}
+
+async function writeMigrationFixture(source: string, files: Record<string, string>) {
+  for (const [name, text] of Object.entries(files)) {
+    const path = join(source, name);
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, text, { mode: 0o600 });
+  }
+  return async (path = source) => {
+    const expected = new Set(Object.keys(files));
+    for (const name of Object.keys(files)) {
+      for (let parent = dirname(name); parent !== "."; parent = dirname(parent)) expected.add(parent);
+    }
+    assert.deepEqual((await readdir(path, { recursive: true })).sort(), [...expected].sort());
+    for (const [name, text] of Object.entries(files)) {
+      assert.ok((await readFile(join(path, name))).equals(Buffer.from(text)), `Import changed ${name}`);
+    }
+  };
+}
+
+const migrationWire = wireRequest.extend({
+  max_tokens: z.number().optional(),
+  max_completion_tokens: z.number().optional(),
+});
+const gmMigrationContext = z.object({
+  world: z.string(),
+  roster: z.array(z.object({ controller: z.string(), sheet: z.string().optional() })),
+  request: z.object({ id: z.string(), intent: z.object({ kind: z.literal("ask_gm"), text: z.string() }) }),
+  results: z.array(z.object({ call: z.object({ name: z.string() }), result: z.unknown() })),
+});
+
+function migrationProvider(root: string, { rejectLaterPass = false, requireBriefing = true } = {}) {
+  const passes: string[] = [];
+  let error: unknown;
+  const provider = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      try {
+        assert.equal(new URL(request.url).pathname, "/v1/chat/completions");
+        const raw = await request.text();
+        const wire = migrationWire.parse(JSON.parse(raw));
+        const output = wire.max_tokens ?? wire.max_completion_tokens;
+        assert.ok(output && Buffer.byteLength(raw) + output <= migrationWindow,
+          "Provider call exceeded its context window");
+        const context = wire.messages.at(-1)?.content ?? "";
+        for (const secret of [journal, unknownJournal, root]) assert.ok(!raw.includes(secret),
+          `GM provider input leaked ${secret}`);
+        const names = wire.tools.map(({ function: tool }) => tool.name);
+        if (names.includes("save_migration")) {
+          assert.deepEqual(names, ["save_migration"]);
+          passes.push(context);
+          if (rejectLaterPass && passes.length >= 2) {
+            return new Response(`Migration failed near ${early.detail} at ${root}`, { status: 400 });
+          }
+          const briefing = context.includes(presentSituation) || context.includes(openingBriefing)
+            ? openingBriefing : "The current situation has not yet been established.";
+          return toolCompletion("save_migration", { briefing });
+        }
+
+        assert.deepEqual(names, ["gm_turn"]);
+        const gm = gmMigrationContext.parse(JSON.parse(context));
+        assert.ok(gm.world.includes(openingBriefing) || (!requireBriefing && gm.world.includes(presentSituation)),
+          "The GM did not receive the current situation");
+        assert.ok(Buffer.byteLength(gm.world) < 4_096, "The opening briefing was not compact");
+        assert.equal(gm.roster.find(({ controller }) => controller === "human")?.sheet, exactMigrationSheet);
+        const { text } = gm.request.intent;
+        const requestId = gm.request.id;
+        if (text === firstQuestion) {
+          for (const detail of [early.detail, history.detail, archive.detail]) {
+            assert.ok(!raw.includes(detail), `Opening context included unrelated long-term detail: ${detail}`);
+          }
+          return completion("gm_turn", [{ name: "answer", request: requestId, text: firstAnswer }]);
+        }
+
+        const lookup = [early, history, archive].find(({ query }) => text === lookupQuestion(query));
+        assert.ok(lookup, `Unexpected GM request: ${text}`);
+        const read = gm.results.find(({ call }) => call.name === "read_world");
+        if (read) {
+          const record = z.object({ ok: z.literal(true), text: z.string() }).parse(read.result);
+          assert.ok(record.text.includes(lookup.detail), `World read did not recover: ${lookup.detail}`);
+          return completion("gm_turn", [{ name: "answer", request: requestId, text: lookupAnswer }]);
+        }
+        const search = gm.results.find(({ call }) => call.name === "search_world");
+        if (search) {
+          const { matches } = z.object({ ok: z.literal(true), matches: z.array(z.object({
+            id: z.string().min(1), excerpt: z.string(),
+          })) }).parse(search.result);
+          assert.ok(matches[0], `World search did not find: ${lookup.query}`);
+          return toolCompletion("gm_turn", { calls: JSON.stringify([{ name: "read_world", id: matches[0].id }]) });
+        }
+        return toolCompletion("gm_turn", { calls: JSON.stringify([{ name: "search_world", query: lookup.query }]) });
+      } catch (failure) {
+        error ??= failure;
+        return new Response(null, { status: 400 });
+      }
+    },
+  });
+  return {
+    passes,
+    launchConfig: { url: provider.url, contextTokens: migrationWindow },
+    check() { if (error !== undefined) throw error; },
+    stop: () => provider.stop(true),
+  };
+}
+
+const lookupQuestion = (query: string) => `Consult your notes about the ${query}.`;
+const lookupAnswer = "I found the entry in my notes.";
+type CatalogFixture = Parameters<Parameters<typeof withCatalog>[0]>[0];
+
+async function playMigrationTurn(
+  { get, post }: CatalogFixture, selected: Opened, provider: ReturnType<typeof migrationProvider>,
+  question: string, answer: string,
+) {
+  async function current() {
+    const response = await get(playerPath("snapshot", selected));
+    assertPrivate(response, hiddenMigration.filter((secret) => secret !== journal));
+    const view = json(response, PlayerSnapshotSchema);
+    assert.equal(view.character.name, migrationCharacter);
+    assert.equal(view.character.sheet, exactMigrationSheet);
+    assert.ok(view.memory.some((note) => note.includes(journal)), "The owner's journal did not survive import");
+    assertPrivate({ ...response, body: JSON.stringify(view.transcript) }, hiddenMigration);
+    return view;
+  }
+
+  const before = await current();
+  const receipt = await post(playerPath("commands", selected), {
+    key: crypto.randomUUID(), expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
+  } satisfies PlayerCommand);
+  assertPrivate(receipt, hiddenMigration);
+  const { requestId } = json(receipt, PlayerReceiptSchema, 202);
+  assert.ok(requestId);
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
+    provider.check();
+    const view = await current();
+    assert.notEqual(view.floor, "paused", view.pauseReason);
+    if (view.transcript.some(({ kind, request, text }) =>
+      kind === "answer" && request === requestId && text === answer)) return;
+    await Bun.sleep(50);
+  }
+  assert.fail(`The migrated adventure did not answer: ${question}`);
+}
+
+function migrationCommand(initial: z.infer<typeof index>) {
+  const source = initial.legacy.find(({ character }) => character === migrationCharacter);
+  assert.ok(source, "The legacy adventure must be discoverable");
+  return LibraryCommandSchema.parse({
+    kind: "import", legacyId: source.id, system: "d20", title: migrationTitle, character: migrationCharacter,
+    artStyle: "", artEnabled: false,
+  });
+}
+
+test.skipIf(process.platform !== "linux")("Library migrates an oversized chronicle and the GM retrieves an early detail after restart", async () => {
+  await withCatalog(async (fixture) => {
+    const { root, legacyRoot, launch, stop, get, post } = fixture;
+    const files = migrationFiles(true);
+    const source = join(legacyRoot, "drowned-causeway");
+    const unchanged = await writeMigrationFixture(source, files);
+    const provider = migrationProvider(root);
+    try {
+      const initial = await launch(provider.launchConfig);
+      assertPrivate(await get("/library"), [...hiddenMigration, root]);
+      const response = await post("/library", migrationCommand(initial), migrationTimeout);
+      provider.check();
+      assertPrivate(response, [...hiddenMigration, root]);
+      const imported = json(response, adventure);
+      const narrativePasses = provider.passes.filter((text) => /Watch [1-4] \d+:/.test(text));
+      assert.ok(narrativePasses.length > 1, "The oversized chronicle must reach the agent in multiple bounded passes");
+      assert.ok(narrativePasses.some((text) => /Watch 1 [1-9]:/.test(text)), "Migration skipped the start of the chronicle");
+      assert.ok(narrativePasses.some((text) => /Watch 4 50[0-7]:/.test(text)), "Migration skipped the end of the chronicle");
+      for (const { detail } of [history, archive]) {
+        assert.ok(provider.passes.some((text) => text.includes(detail)), `Migration ignored historical evidence: ${detail}`);
+      }
+      await unchanged();
+      async function open() {
+        const openedResponse = await post("/library", { kind: "open", id: imported.id });
+        assertPrivate(openedResponse, [...hiddenMigration, root]);
+        return json(openedResponse, opened);
+      }
+      await playMigrationTurn(fixture, await open(), provider, firstQuestion, firstAnswer);
+
+      const passesAtImport = provider.passes.length;
+      await stop();
+      // Retrieval must come from the imported save, not from reopening legacy files.
+      const retained = join(root, "retained-original");
+      await rename(source, retained);
+      await launch(provider.launchConfig);
+      assertPrivate(await get("/library"), [...hiddenMigration, root]);
+      const reopened = await open();
+      await playMigrationTurn(fixture, reopened, provider, lookupQuestion(early.query), lookupAnswer);
+      assert.equal(provider.passes.length, passesAtImport, "Reopening must load the persisted conversion");
+      await unchanged(retained);
+    } finally {
+      await provider.stop();
+    }
+  });
+}, 150_000);
+
+test.skipIf(process.platform !== "linux")("Library migration retains history even when the current indexes fit", async () => {
+  await withCatalog(async (fixture) => {
+    const { root, legacyRoot, launch, post } = fixture;
+    await writeMigrationFixture(join(legacyRoot, "drowned-causeway"), migrationFiles(false));
+    const provider = migrationProvider(root, { requireBriefing: false });
+    try {
+      const response = await post("/library", migrationCommand(await launch(provider.launchConfig)), migrationTimeout);
+      provider.check();
+      assertPrivate(response, [...hiddenMigration, root]);
+      const imported = json(response, adventure);
+      const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
+      await playMigrationTurn(fixture, selected, provider, lookupQuestion(history.query), lookupAnswer);
+      await playMigrationTurn(fixture, selected, provider, lookupQuestion(archive.query), lookupAnswer);
+    } finally {
+      await provider.stop();
+    }
+  });
+}, 165_000);
+
+test.skipIf(process.platform !== "linux")("Library does not publish a partial adventure when a later migration pass fails", async () => {
+  await withCatalog(async ({ root, legacyRoot, launch, stop, get, post }) => {
+    const unchanged = await writeMigrationFixture(join(legacyRoot, "drowned-causeway"), migrationFiles(true));
+    const provider = migrationProvider(root, { rejectLaterPass: true });
+    try {
+      const initial = await launch(provider.launchConfig);
+      async function savedEntries() {
+        return (await readdir(join(root, "profile", "saves")).catch((error: unknown) => {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+          throw error;
+        })).sort();
+      }
+      const originalSaves = await savedEntries();
+      const response = await post("/library", migrationCommand(initial), migrationTimeout);
+      provider.check();
+      assert.ok(provider.passes.length >= 2, "Failure must occur after an accepted migration pass");
+      assert.ok(response.status && response.status >= 400 && response.status < 600, response.body);
+      libraryError.parse(JSON.parse(response.body));
+      assertPrivate(response, [...hiddenMigration, root]);
+      assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
+      assert.deepEqual(await savedEntries(), originalSaves);
+      await stop();
+      assert.deepEqual((await launch(provider.launchConfig)).adventures, initial.adventures);
+      await unchanged();
+    } finally {
+      await provider.stop();
+    }
+  });
+}, 120_000);
 
 test.skipIf(process.platform !== "linux")("catalog discovers underscore slugs and opens an existing underscore adventure ID", async () => {
   const profileID = "my_campaign";

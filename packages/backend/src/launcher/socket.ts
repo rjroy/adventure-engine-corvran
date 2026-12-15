@@ -5,6 +5,7 @@ import {
 import { createConnection } from "node:net";
 import { constants as osConstants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { libraryWriteTimeoutMs } from "@corvran/shared";
 import { LaunchError } from "./config";
 
 const uid = process.getuid?.();
@@ -123,7 +124,10 @@ export async function claimSocket(socketPath: string, legacySocket: string) {
   }
 }
 
-export function listenOnSocket(path: string, handle: (request: Request) => Response | Promise<Response>) {
+export function listenOnSocket(
+  path: string,
+  handle: (request: Request, allowLongResponse?: () => void) => Response | Promise<Response>,
+) {
   // Bun can replace a pre-existing path when it binds. Never pass one to it.
   if (lstatSync(path, { throwIfNoEntry: false })) throw new LaunchError("The Table socket path is already occupied");
   const handlers = new Set<Promise<Response>>();
@@ -134,11 +138,12 @@ export function listenOnSocket(path: string, handle: (request: Request) => Respo
         unix: path,
         development: false,
         fetch(request, server) {
-          // The library owns the longer, abortable Session Zero request deadline.
-          if (request.method === "POST" && new URL(request.url).pathname === "/library") {
-            server.timeout(request, 90);
-          }
-          const response: Promise<Response> = Promise.try(() => handle(request));
+          const libraryPost = request.method === "POST" && new URL(request.url).pathname === "/library";
+          if (libraryPost) server.timeout(request, libraryWriteTimeoutMs.ordinary.proxy / 1000);
+          // Keep the upload bounded. A validated import replaces the idle timer with
+          // the catalog's longer abortable deadline while it waits to send a reply.
+          const allowLongResponse = libraryPost ? () => server.timeout(request, 0) : undefined;
+          const response: Promise<Response> = Promise.try(() => handle(request, allowLongResponse));
           handlers.add(response);
           return response.finally(() => { handlers.delete(response); });
         },

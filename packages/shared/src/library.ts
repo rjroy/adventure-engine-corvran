@@ -8,6 +8,12 @@ const label = z.string().trim().min(1).max(120);
 const artStyle = z.string().trim().max(240);
 export const libraryDescriptionLimit = 16_000;
 
+// Give each outer layer time to receive the inner layer's import result.
+export const libraryWriteTimeoutMs = {
+  ordinary: { daemon: 85_000, proxy: 90_000, browser: 90_000 },
+  import: { daemon: 30 * 60_000, proxy: 30 * 60_000 + 30_000, browser: 31 * 60_000 },
+} as const;
+
 export const LibraryArtSchema = z.object({
   enabled: z.boolean(),
   status: z.enum(["off", "idle", "pending", "ready", "failed"]),

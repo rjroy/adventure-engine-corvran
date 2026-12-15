@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, opendir, readdir, type FileHandle } from "node:fs/promises";
 import type { LibraryLegacy } from "@corvran/shared";
+import { z } from "zod";
 
 const directory = constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW;
 const maxDocument = 512 * 1024;
@@ -36,7 +37,7 @@ async function document(folder: FileHandle, name: string, read: boolean, optiona
     if (bytesRead !== bytes.length || after.size !== info.size || after.ctimeMs !== info.ctimeMs) {
       throw new Error("Legacy document changed while reading");
     }
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!text.trim()) throw new Error("Empty legacy document");
     return text;
   } finally {
@@ -69,19 +70,6 @@ async function referencedDocument(folder: FileHandle, type: string, name: string
   } finally {
     await parent.close();
   }
-}
-
-async function expand(folder: FileHandle, index: string, audience: "human" | "gm") {
-  const parts = [index];
-  let size = Buffer.byteLength(index);
-  for (const { type, name, path } of references(index, audience)) {
-    const content = await referencedDocument(folder, type, name);
-    const section = `\n\n## ${path}\n\n${content}`;
-    size += Buffer.byteLength(section);
-    if (size > maxDocument) throw new LegacyTooLarge();
-    parts.push(section);
-  }
-  return parts.join("");
 }
 
 async function* stories(sources: readonly string[]) {
@@ -124,7 +112,7 @@ export async function discoverLegacy(sources: readonly string[]) {
       await document(folder, "world.md", false);
       const sheet = await document(folder, "character.md", true);
       const title = name.replace(/[-_]/g, " ").replace(/\b[a-z]/g, (letter) => letter.toUpperCase()).trim();
-      const character = /^#[ \t]+([^\r\n]{1,120})(?:\r?\n|$)/.exec(sheet)?.[1]?.trim() ?? "";
+      const character = /^\uFEFF?#[ \t]+([^\r\n]{1,120})(?:\r?\n|$)/.exec(sheet)?.[1]?.trim() ?? "";
       entries.push({ id, title, character, system: bundled && name === "lost-mines" ? "d20" : null });
     } catch {
       // Unreadable, incomplete and unsafe stories aren't library candidates.
@@ -133,24 +121,40 @@ export async function discoverLegacy(sources: readonly string[]) {
   return entries;
 }
 
-export async function importLegacy(sources: readonly string[], selected: string) {
-  for await (const { folder, id } of stories(sources)) {
-    if (id !== selected) continue;
-    try {
-      const sheet = await expand(folder, await document(folder, "character.md", true), "human");
-      const world = await expand(folder, await document(folder, "world.md", true), "gm");
-      return { sheet, world };
-    } catch (error) {
-      if (error instanceof LegacyTooLarge) throw error;
-      return;
-    }
-  }
-}
+const original = z.strictObject({ path: z.string().min(1), text: z.string().min(1) });
+export const legacyCollection = z.strictObject({
+  sources: z.array(original.extend({
+    kind: z.enum(["character-index", "character-sheet", "world-index", "world-reference", "history", "archive"]),
+  })).max(maxCollectionFiles),
+  journals: z.array(original.extend({ owner: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}$/) })).max(1),
+}).refine(({ journals, sources }) => journals.every(({ owner, path }) =>
+  path === `characters/${owner}/journal.md` && sources.some((source) =>
+    source.kind === "character-sheet" && source.path === `characters/${owner}.md`)));
+export type LegacySourceCollection = z.infer<typeof legacyCollection>;
+export type LegacySource = LegacySourceCollection["sources"][number];
+type LegacyJournal = LegacySourceCollection["journals"][number];
 
-type SourceKind = "character-index" | "character-sheet" | "world-index" | "world-reference" | "history" | "archive";
-type LegacySource = { kind: SourceKind; path: string; text: string };
-type LegacyJournal = { owner: string; path: string; text: string };
-type LegacySourceCollection = { sources: LegacySource[]; journals: LegacyJournal[] };
+export const sourceAuthority: Record<LegacySource["kind"], number> = {
+  archive: 0, history: 1, "world-reference": 2, "character-index": 3, "character-sheet": 4, "world-index": 5,
+};
+
+// Expand only current records, in the original index order, without a second
+// filesystem pass. An explicit archive link is still historical evidence.
+export function currentRecords(sources: readonly LegacySource[]) {
+  const documents = new Map(sources.map((source) => [source.path, source]));
+  function expand(path: string, audience: "human" | "gm") {
+    const index = documents.get(path);
+    if (!index) throw new Error("Missing legacy index");
+    const parts = [index.text];
+    for (const ref of references(index.text, audience)) {
+      const source = documents.get(ref.path);
+      if (!source) throw new Error("Missing legacy reference");
+      if (source.kind !== "archive") parts.push(`\n\n## ${source.path}\n\n${source.text}`);
+    }
+    return parts.join("");
+  }
+  return { sheet: expand("character.md", "human"), world: expand("world.md", "gm") };
+}
 
 const archiveName = /^(?:scene-[0-9]{3,}|[0-9]{1,13}-history)\.md$/;
 const sceneArchivePrefix = "past/scene-";
@@ -206,7 +210,7 @@ async function collect(folder: FileHandle): Promise<LegacySourceCollection> {
       throw new LegacyTooLarge();
     }
   }
-  function add(kind: SourceKind, path: string, text: string) {
+  function add(kind: LegacySource["kind"], path: string, text: string) {
     account(text);
     sources.push({ kind, path, text });
     collected.add(path);

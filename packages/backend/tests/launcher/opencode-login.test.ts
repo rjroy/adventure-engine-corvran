@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  LibraryDraftSchema, LibraryOpenSchema, PlayerReceiptSchema, PlayerSnapshotSchema,
+  LibraryAdventureSchema, LibraryDraftSchema, LibraryIndexSchema, LibraryOpenSchema, PlayerReceiptSchema,
+  PlayerSnapshotSchema,
   type LibraryCommand, type PlayerCommand,
 } from "@corvran/shared";
 import type { JsonValue } from "@opencode/client";
@@ -32,6 +33,7 @@ type BudgetCase = {
   answerParagraphs: number;
   ample?: boolean;
   sessionZero?: boolean;
+  importLegacy?: boolean;
 };
 const budgetCases = new Map<string, BudgetCase>([
   ["ample", {
@@ -54,6 +56,13 @@ const budgetCases = new Map<string, BudgetCase>([
     answerTokens: 32,
     answerParagraphs: 0,
   }],
+  ["legacy-import", {
+    title: "native login imports a 43 KB legacy adventure into a playable 32 KiB opening",
+    limit: { context: 32_768, output: 900 },
+    answerTokens: 32,
+    answerParagraphs: 0,
+    importLegacy: true,
+  }],
 ]);
 // These URLs are matched by the injected transport, never fetched.
 const providerBase = "https://api.openai.com/v1";
@@ -69,6 +78,25 @@ const serviceAuth = { type: "basic", username: "opencode", password: servicePass
 const basicHeader = Service.headers({ url: browserOrigin, auth: serviceAuth })?.authorization;
 const question = "Which door did the courier use?";
 const shortAnswer = "The courier used the blue door.";
+const legacyCharacter = "Canal Courier";
+const legacySheetIndex = `# ${legacyCharacter}\n\n[Full sheet](characters/courier.md)\n`;
+const legacySheetDetails = `# Courier ledger\n\n${"The café ledger lists each courier.\n".repeat(315)}HP: 7/11\n`;
+const legacySheet = `${legacySheetIndex}\n\n## characters/courier.md\n\n${legacySheetDetails}`;
+const legacyWorldDetails = `# Canal records\n\n${"The canal bends past a shuttered café.\n".repeat(780)}The courier used the blue door.\n`;
+const legacyBriefing = "Resume at the canal gate. The courier used the blue door.";
+
+async function writeLegacyCanal(root: string) {
+  const directory = join(root, "canal-crossing");
+  for (const folder of ["characters", "locations"]) {
+    await mkdir(join(directory, folder), { recursive: true, mode: 0o700 });
+  }
+  for (const [path, text] of [
+    ["character.md", legacySheetIndex],
+    ["characters/courier.md", legacySheetDetails],
+    ["world.md", "# Canal Crossing\n\n[Canal records](locations/canal.md)\n"],
+    ["locations/canal.md", legacyWorldDetails],
+  ]) await writeFile(join(directory, path), text, { mode: 0o600 });
+}
 function gameplayAnswer(paragraphs: number) {
   return [shortAnswer, ...Array.from({ length: paragraphs }, (_, i) =>
     `The lockkeeper's ledger marks lantern ${i + 1} as blue, for the couriers. `
@@ -95,7 +123,7 @@ function safeOutput(output: string): string {
 }
 
 function completion(
-  call: { name: "gm_turn" | "session_zero"; input: object } | undefined,
+  call: { name: "gm_turn" | "session_zero" | "save_migration"; input: object } | undefined,
   outputTokens: number,
 ) {
   const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model: defaultModel };
@@ -256,11 +284,12 @@ async function signInFixture(host: OpenCode.Interface) {
     "The fixture must have an active synthetic OAuth connection");
 }
 
-async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZero }: BudgetCase) {
+async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZero, importLegacy }: BudgetCase) {
   const answer = gameplayAnswer(answerParagraphs);
   const pendingAnswer = Promise.withResolvers<string>();
   let gameplayOutputBudget: number | undefined;
   let setupOutputBudget: number | undefined;
+  let migrationCalls = 0;
   let unexpectedTransport = false;
   await using host = await startHost(limit, async (input, init) => {
     const request = new Request(input, init);
@@ -300,6 +329,12 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       assert.ok(inputBytes <= limit.input, "The request exceeded the model's independent input ceiling");
     }
     const grants = tools.map((tool) => tool.function.name);
+    if (grants.includes("save_migration")) {
+      assert.ok(importLegacy, "Unexpected migration call");
+      assert.deepEqual(grants, ["save_migration"]);
+      migrationCalls++;
+      return completion({ name: "save_migration", input: { briefing: legacyBriefing } }, 32);
+    }
     if (grants.includes("session_zero")) {
       assert.deepEqual(grants, ["session_zero"]);
       assert.ok(body.includes(setupMessage), "Expected the player's Session Zero message");
@@ -310,6 +345,7 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
     }
     assert.deepEqual(grants, ["gm_turn"]);
     assert.ok(body.includes(question), "Expected the GM's question");
+    if (importLegacy) assert.ok(body.includes(legacyBriefing), "Opening turn did not receive the migrated briefing");
     gameplayOutputBudget = budget;
     if (budget < answerTokens) return completion(undefined, budget);
     return completion({
@@ -343,13 +379,25 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
         assert.ok(performance.now() < deadline, "Timed out waiting for Table startup");
         await Bun.sleep(25);
       }
+      let selectedID = adventureID;
+      if (importLegacy) {
+        const library = LibraryIndexSchema.parse(await readTable(await tableRequest("/library"), 200));
+        const source = library.legacy.find(({ character }) => character === legacyCharacter);
+        assert.ok(source, "The native Library did not discover the Canal fixture");
+        const imported = LibraryAdventureSchema.parse(await readTable(await tableRequest("/library", {
+          kind: "import", legacyId: source.id, title: source.title, character: source.character,
+          system, artStyle: "", artEnabled: false,
+        }, 35_000), 200));
+        selectedID = imported.id;
+      }
       const opened = LibraryOpenSchema.parse(await readTable(await tableRequest("/library", {
-        kind: "open", id: adventureID,
+        kind: "open", id: selectedID,
       }, 25_000), 200));
       const selection = new URLSearchParams({ adventure: opened.adventure.id, selection: opened.selection });
       const snapshotPath = `/player/snapshot?${selection}`;
       const before = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
       assert.equal(before.floor, "human");
+      if (importLegacy) assert.equal(before.character.sheet, legacySheet, "Migration changed the mechanical sheet");
       if (limit.input !== undefined) {
         // The request fits the shared context but cannot reach the model intact.
         const oversized = { kind: "ask_gm", text: `${question} ${"canal ".repeat(1_500).trim()}` } as const;
@@ -379,6 +427,7 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
         await Bun.sleep(25);
       }
       assert.ok(gameplayOutputBudget !== undefined && gameplayOutputBudget >= answerTokens);
+      if (importLegacy) assert.ok(migrationCalls > 0, "The narrow native model needs a migration briefing");
       if (ample) {
         assert.ok(gameplayOutputBudget >= ampleGameplayBudget, "Gameplay should have ample output when the model has room");
       } else {
@@ -429,6 +478,7 @@ function fixtureEnvironment(cwd: string) {
     XDG_STATE_HOME: join(cwd, "state"),
     XDG_RUNTIME_DIR: join(cwd, "runtime"),
     GIT_CONFIG_NOSYSTEM: "1",
+    ADVENTURES_PATH: join(cwd, "legacy"),
     TABLE_SOCKET_PATH: join(cwd, "table.sock"),
     TABLE_BROWSER_ORIGIN: browserOrigin,
     TABLE_CONFIG_PATH: join(cwd, "profile", "library.json"),
@@ -452,7 +502,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
 } else {
   const isolatedTest = test.skipIf(process.platform !== "linux" || !existsSync(sandbox)
     || lstatSync("/etc/opencode", { throwIfNoEntry: false }) !== undefined);
-  for (const [caseID, { title }] of budgetCases) {
+  for (const [caseID, { title, importLegacy }] of budgetCases) {
     isolatedTest(title, async () => {
       const cwd = await mkdtemp(join(tmpdir(), "corvran-login-"));
       try {
@@ -473,6 +523,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
             { id: "player", name: "Player", role: "character", controller: "human" },
           ],
         }), { mode: 0o600 });
+        if (importLegacy) await writeLegacyCanal(env.ADVENTURES_PATH);
         // The SDK's injected fetch handles only fixture responses. A separate
         // network namespace also rules out real egress by any other transport.
         const readOnlyPaths = [checkout, process.execPath].filter((path) => path.startsWith("/tmp/"));
