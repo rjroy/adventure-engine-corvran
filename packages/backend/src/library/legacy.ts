@@ -1,17 +1,30 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readdir, type FileHandle } from "node:fs/promises";
+import { open, opendir, readdir, type FileHandle } from "node:fs/promises";
 import type { LibraryLegacy } from "@corvran/shared";
 
 const directory = constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW;
 const maxDocument = 512 * 1024;
+const maxCollectionBytes = 4 * 1024 * 1024;
+const maxCollectionFiles = 1024;
 export class LegacyTooLarge extends Error {}
+
+function missing(error: unknown): undefined {
+  if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+  throw error;
+}
 
 // Anchor both document lookups to the same real directory. Never accept a filename
 // from a request, follow a link, or open a FIFO in blocking mode.
-async function document(folder: FileHandle, name: string, read: boolean) {
+function document(folder: FileHandle, name: string, read: boolean): Promise<string>;
+function document(folder: FileHandle, name: string, read: boolean, optional: true): Promise<string | undefined>;
+async function document(folder: FileHandle, name: string, read: boolean, optional = false) {
   const file = await open(`/proc/self/fd/${folder.fd}/${name}`,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: unknown) => {
+    if (!optional) throw error;
+    return missing(error);
+  });
+  if (!file) return;
   try {
     const info = await file.stat();
     if (!info.isFile() || info.nlink !== 1 || !info.size) throw new Error("Unsafe legacy document");
@@ -35,10 +48,8 @@ async function document(folder: FileHandle, name: string, read: boolean) {
 // explicit local paths, never directories, URL tails or links inside a reference.
 const reference = /(?:^|[\s(`])(?:\.\/)?([a-zA-Z0-9][a-zA-Z0-9_-]{0,119})\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,119}\.md)(?=$|[\s)`]|[.,;:!?](?:\s|$))/g;
 
-async function expand(folder: FileHandle, index: string, audience: "human" | "gm") {
+function* references(index: string, audience: "human" | "gm") {
   const included = new Set<string>();
-  const parts = [index];
-  let size = Buffer.byteLength(index);
   for (const [, type, name] of index.matchAll(reference)) {
     // World indexes define their own reference types. Only the character
     // bootstrap can contribute a full sheet to the player's view.
@@ -47,16 +58,28 @@ async function expand(folder: FileHandle, index: string, audience: "human" | "gm
     if (included.has(path)) continue;
     if (audience === "human" && included.size) throw new Error("Ambiguous player sheet");
     included.add(path);
-    const parent = await open(`/proc/self/fd/${folder.fd}/${type}`, directory);
-    try {
-      const content = await document(parent, name, true);
-      const section = `\n\n## ${path}\n\n${content}`;
-      size += Buffer.byteLength(section);
-      if (size > maxDocument) throw new LegacyTooLarge();
-      parts.push(section);
-    } finally {
-      await parent.close();
-    }
+    yield { type, name, path };
+  }
+}
+
+async function referencedDocument(folder: FileHandle, type: string, name: string) {
+  const parent = await open(`/proc/self/fd/${folder.fd}/${type}`, directory);
+  try {
+    return await document(parent, name, true);
+  } finally {
+    await parent.close();
+  }
+}
+
+async function expand(folder: FileHandle, index: string, audience: "human" | "gm") {
+  const parts = [index];
+  let size = Buffer.byteLength(index);
+  for (const { type, name, path } of references(index, audience)) {
+    const content = await referencedDocument(folder, type, name);
+    const section = `\n\n## ${path}\n\n${content}`;
+    size += Buffer.byteLength(section);
+    if (size > maxDocument) throw new LegacyTooLarge();
+    parts.push(section);
   }
   return parts.join("");
 }
@@ -117,6 +140,119 @@ export async function importLegacy(sources: readonly string[], selected: string)
       const sheet = await expand(folder, await document(folder, "character.md", true), "human");
       const world = await expand(folder, await document(folder, "world.md", true), "gm");
       return { sheet, world };
+    } catch (error) {
+      if (error instanceof LegacyTooLarge) throw error;
+      return;
+    }
+  }
+}
+
+type SourceKind = "character-index" | "character-sheet" | "world-index" | "world-reference" | "history" | "archive";
+type LegacySource = { kind: SourceKind; path: string; text: string };
+type LegacyJournal = { owner: string; path: string; text: string };
+type LegacySourceCollection = { sources: LegacySource[]; journals: LegacyJournal[] };
+
+const archiveName = /^(?:scene-[0-9]{3,}|[0-9]{1,13}-history)\.md$/;
+const sceneArchivePrefix = "past/scene-";
+
+function compareSources(a: LegacySource, b: LegacySource) {
+  const aScene = a.kind === "archive" && a.path.startsWith(sceneArchivePrefix);
+  const bScene = b.kind === "archive" && b.path.startsWith(sceneArchivePrefix);
+  // Group the numbered scenes at their shared path prefix so their numeric
+  // order remains consistent even alongside similarly named world references.
+  if (aScene && bScene) {
+    return a.path.localeCompare(b.path, undefined, { numeric: true }) || a.path.localeCompare(b.path);
+  }
+  return (aScene ? sceneArchivePrefix : a.path).localeCompare(bScene ? sceneArchivePrefix : b.path);
+}
+
+async function readJournal(characters: FileHandle, owner: string): Promise<LegacyJournal | undefined> {
+  const character = await open(`/proc/self/fd/${characters.fd}/${owner}`, directory).catch(missing);
+  if (!character) return;
+  try {
+    const text = await document(character, "journal.md", true, true);
+    if (text !== undefined) return { owner, path: `characters/${owner}/journal.md`, text };
+  } finally {
+    await character.close();
+  }
+}
+
+async function* archives(folder: FileHandle, collected: ReadonlySet<string>) {
+  const past = await open(`/proc/self/fd/${folder.fd}/past`, directory).catch(missing);
+  if (!past) return;
+  try {
+    const entries = await opendir(`/proc/self/fd/${past.fd}`);
+    for await (const { name } of entries) {
+      const path = `past/${name}`;
+      if (archiveName.test(name) && !collected.has(path)) {
+        // Read every recognized name through the regular-file checks, including
+        // unsafe entries. Only absence of the archive directory is optional.
+        yield { path, text: await document(past, name, true) };
+      }
+    }
+  } finally {
+    await past.close();
+  }
+}
+
+async function collect(folder: FileHandle): Promise<LegacySourceCollection> {
+  const sources: LegacySource[] = [];
+  const journals: LegacyJournal[] = [];
+  const collected = new Set<string>();
+  let bytes = 0;
+  function account(text: string) {
+    bytes += Buffer.byteLength(text);
+    if (bytes > maxCollectionBytes || sources.length + journals.length >= maxCollectionFiles) {
+      throw new LegacyTooLarge();
+    }
+  }
+  function add(kind: SourceKind, path: string, text: string) {
+    account(text);
+    sources.push({ kind, path, text });
+    collected.add(path);
+  }
+
+  const character = await document(folder, "character.md", true);
+  add("character-index", "character.md", character);
+  for (const { name, path } of references(character, "human")) {
+    const characters = await open(`/proc/self/fd/${folder.fd}/characters`, directory);
+    try {
+      add("character-sheet", path, await document(characters, name, true));
+      // The explicit player sheet alone establishes ownership. Resolve the
+      // corresponding journal relative to the same open characters directory.
+      const journal = await readJournal(characters, name.slice(0, -".md".length));
+      if (journal) {
+        account(journal.text);
+        journals.push(journal);
+      }
+    } finally {
+      await characters.close();
+    }
+  }
+
+  const world = await document(folder, "world.md", true);
+  add("world-index", "world.md", world);
+  for (const { type, name, path } of references(world, "gm")) {
+    if (collected.has(path)) continue;
+    const kind = type === "past" && archiveName.test(name) ? "archive" : "world-reference";
+    add(kind, path, await referencedDocument(folder, type, name));
+  }
+
+  const history = await document(folder, "history.md", true, true);
+  if (history !== undefined) add("history", "history.md", history);
+  for await (const { path, text } of archives(folder, collected)) {
+    add("archive", path, text);
+  }
+  sources.sort(compareSources);
+  return { sources, journals };
+}
+
+// Server-side migration input. Never expose this collection through discovery.
+export async function collectLegacySources(sources: readonly string[], selected: string) {
+  for await (const { folder, id } of stories(sources)) {
+    if (id !== selected) continue;
+    try {
+      return await collect(folder);
     } catch (error) {
       if (error instanceof LegacyTooLarge) throw error;
       return;

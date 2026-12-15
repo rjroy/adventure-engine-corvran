@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { Document, Json, MarkdownEdit, Store } from "../storage";
-import type { TableState, Tool } from "../table";
+import type { TableState } from "../table";
+import type { ReplayableRead } from "../table/protocol";
+import { bindPrivateMemory, findParticipant } from "../table/state";
 import { updates } from "./player";
 
 export interface Continuity {
@@ -20,7 +22,7 @@ export interface TurnProgress {
   requestId?: string;
   note?: Continuity;
   fragment?: { kind: "prior" | "record"; offset: number; text: string };
-  reads: Tool[];
+  reads: ReplayableRead[];
 }
 
 export interface GameRecord {
@@ -31,6 +33,18 @@ export interface GameRecord {
   controls: { key: string; kind: "pause" | "resume" }[];
   continuity: Continuity[];
   progress?: TurnProgress;
+}
+
+export function continuityAfterTurn(game: GameRecord, state: TableState, owner: string, staged?: Continuity) {
+  const note = staged ?? game.continuity.find((entry) => entry.owner === owner);
+  if (!note) return game.continuity;
+  const before = findParticipant(game.state, owner)?.memory ?? [];
+  const after = findParticipant(state, owner)?.memory ?? [];
+  const other = game.continuity.filter((entry) => entry.owner !== owner);
+  // A summary can mix old journal text with exchanges. Rebuild it rather
+  // than replay an edited entry on top of a summary that may contradict it.
+  if (before.slice(0, note.memories).some((text, index) => text !== after[index])) return other;
+  return staged ? [...other, staged] : game.continuity;
 }
 
 // Only the daemon's exclusive store may supply this versioned private record.
@@ -106,6 +120,10 @@ export async function loadGame(store: Store, adventureID: string, system: string
       if (text !== journal(item.memory)) {
         if (game.progress?.owner === owner) delete game.progress;
         item.memory = text ? [text] : [];
+        // External Markdown is a whole-journal replacement. Old slot
+        // addresses must not resolve to a different record after the import.
+        delete item.memoryNamespace;
+        bindPrivateMemory(item);
         if (note && note.memories) {
           // The owner may also replace the summary. Its old journal index
           // cannot describe the newly imported entry in either case.

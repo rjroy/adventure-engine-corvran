@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "bun:test";
 import { LibraryCommandSchema, PlayerReceiptSchema, PlayerSnapshotSchema, type PlayerCommand } from "@corvran/shared";
 import { z } from "zod";
+import { completion, wireRequest } from "../game/provider-fixture";
 
 const repo = join(import.meta.dir, "../../../..");
 const entry = join(repo, "packages/backend/src/table-daemon.ts");
@@ -177,7 +178,7 @@ async function legacyContents(directory: string) {
 async function withCatalog(run: (fixture: {
   root: string;
   legacyRoot: string;
-  launch: () => Promise<z.infer<typeof index>>;
+  launch: (provider?: { url: URL; contextTokens: number }) => Promise<z.infer<typeof index>>;
   stop: () => Promise<void>;
   get: (path: string) => Promise<SocketResponse>;
   post: (path: string, command: object) => Promise<SocketResponse>;
@@ -207,7 +208,7 @@ async function withCatalog(run: (fixture: {
 
     await run({
       root, legacyRoot,
-      async launch() {
+      async launch(provider) {
         const daemon = spawnDaemon({
           HOME: home,
           XDG_CONFIG_HOME: join(root, "config"),
@@ -218,7 +219,13 @@ async function withCatalog(run: (fixture: {
           TMPDIR: root,
           CORVRAN_HOME: join(root, "legacy-home"),
           ADVENTURES_PATH: legacyRoot,
-          CORVRAN_TEST_FIXTURE: "1",
+          ...(provider ? {
+            CORVRAN_TEST_PROVIDER: "1",
+            CORVRAN_PROVIDER_BASE_URL: new URL("/v1", provider.url).href,
+            CORVRAN_PROVIDER_MODEL: "library",
+            CORVRAN_PROVIDER_API_KEY: "test-only",
+            CORVRAN_PROVIDER_CONTEXT_TOKENS: String(provider.contextTokens),
+          } : { CORVRAN_TEST_FIXTURE: "1" }),
           TABLE_SOCKET_PATH: socket,
           TABLE_BROWSER_ORIGIN: origin,
           TABLE_CONFIG_PATH: config,
@@ -460,6 +467,100 @@ test.skipIf(process.platform !== "linux")("legacy import expands referenced shee
     assert.ok((await lstat(join(source, "locations/shortcut.md"))).isSymbolicLink());
   });
 }, 30_000);
+
+test.skipIf(process.platform !== "linux")("a large expanded legacy import can play its first turn with a capable provider", async () => {
+  const character = "Canal Courier";
+  const sheetPath = "characters/courier.md";
+  const worldPath = "locations/canal.md";
+  const sheetIndex = `# ${character}\n\n[Full sheet](${sheetPath})\n`;
+  const worldIndex = `# Canal Crossing\n\n[Canal notes](${worldPath})\n`;
+  const sheetDetails = `# Courier ledger\n\n${"The café ledger lists each courier.\n".repeat(315)}They carry a violet token.\n`;
+  const worldDetails = `# Canal secrets\n\n${"The canal bends past a shuttered café.\n".repeat(780)}The east gate hides a brass latch.\n`;
+  // About 43 KB after expanding the small legacy index files.
+  const sheet = `${sheetIndex}\n\n## ${sheetPath}\n\n${sheetDetails}`;
+  const world = `${worldIndex}\n\n## ${worldPath}\n\n${worldDetails}`;
+  const question = "How do I open the east gate?";
+  const answer = "Lift the latch.";
+  let calls = 0;
+  let providerFailure: unknown;
+  const provider = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      calls++;
+      try {
+        assert.equal(new URL(request.url).pathname, "/v1/chat/completions");
+        const raw = await request.text();
+        const { messages, tools } = wireRequest.parse(JSON.parse(raw));
+        assert.deepEqual(tools.map(({ function: tool }) => tool.name), ["gm_turn"]);
+        const gm = z.object({
+          world: z.string(),
+          roster: z.array(z.object({ controller: z.string(), sheet: z.string().optional() })),
+          request: z.object({ id: z.string(), intent: z.object({ kind: z.literal("ask_gm"), text: z.string() }) }),
+        }).parse(JSON.parse(messages.at(-1)?.content ?? ""));
+        assert.equal(gm.world, world);
+        assert.equal(gm.roster.find(({ controller }) => controller === "human")?.sheet, sheet);
+        assert.equal(gm.request.intent.text, question);
+        return completion("gm_turn", [{ name: "answer", request: gm.request.id, text: answer }], {
+          usage: { promptTokens: Math.ceil(Buffer.byteLength(raw) / 4), completionTokens: 32 },
+        });
+      } catch (error) {
+        providerFailure = error;
+        return new Response(null, { status: 400 });
+      }
+    },
+  });
+  try {
+    await withCatalog(async ({ launch, stop, legacyRoot, post, get }) => {
+      const source = join(legacyRoot, "canal-crossing");
+      await writeLegacy(source, worldIndex, sheetIndex);
+      for (const directory of ["characters", "locations"]) await mkdir(join(source, directory), { mode: 0o700 });
+      await writeFile(join(source, sheetPath), sheetDetails, { mode: 0o600 });
+      await writeFile(join(source, worldPath), worldDetails, { mode: 0o600 });
+
+      const initial = await launch({ url: provider.url, contextTokens: 32_768 });
+      const legacy = initial.legacy.find((item) => item.character === character);
+      assert.ok(legacy, "Discovery must list the legacy source before import");
+      const command = {
+        kind: "import", legacyId: legacy.id, system: "d20", title: legacy.title, character, artStyle: "", artEnabled: false,
+      };
+      json(await post("/library", command), libraryError, 413);
+      assert.deepEqual(readIndex(await get("/library")).adventures, initial.adventures);
+      await stop();
+
+      await launch({ url: provider.url, contextTokens: 131_072 });
+      const imported = json(await post("/library", command), adventure);
+      const selected = json(await post("/library", { kind: "open", id: imported.id }), opened);
+      const current = async () => {
+        const response = await get(playerPath("snapshot", selected));
+        assertPrivate(response, ["The east gate hides a brass latch."]);
+        return snapshot(response, character, []);
+      };
+      const before = await current();
+      assert.equal(before.character.sheet, sheet);
+      assert.equal(calls, 0, "Import and open must not generate a turn");
+      const turn: PlayerCommand = {
+        key: crypto.randomUUID(), expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
+      };
+      const accepted = json(await post(playerPath("commands", selected), turn), PlayerReceiptSchema, 202);
+      assert.ok(accepted.requestId);
+      const deadline = performance.now() + 30_000;
+      while (performance.now() < deadline) {
+        const view = await current();
+        if (providerFailure !== undefined) throw providerFailure;
+        assert.notEqual(view.floor, "paused", view.pauseReason);
+        if (view.transcript.some(({ kind, request, text }) =>
+          kind === "answer" && request === accepted.requestId && text === answer)) {
+          assert.equal(calls, 1);
+          return;
+        }
+        await Bun.sleep(50);
+      }
+      assert.fail("The imported adventure did not deliver a GM answer");
+    });
+  } finally {
+    await provider.stop(true);
+  }
+}, 75_000);
 
 test.skipIf(process.platform !== "linux")("catalog discovers underscore slugs and opens an existing underscore adventure ID", async () => {
   const profileID = "my_campaign";

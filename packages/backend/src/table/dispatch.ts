@@ -1,4 +1,5 @@
-import { tableTool, type Participant, type ToolName } from "./protocol";
+import { memorySlot, readMemory, recallMemory, searchMemory, type MemoryMatch } from "./memory";
+import { isReplayableRead, privateMemoryTools, tableTool, type Participant, type ToolName } from "./protocol";
 import {
   addParticipant, advanceScene, deliver, enqueueIntent, findParticipant, nextId, replyWake,
   type Check, type Delivery, type Request, type Roll, type TableState,
@@ -14,6 +15,8 @@ export type ToolResult =
     id?: string;
     text?: string;
     memory?: readonly string[];
+    matches?: readonly MemoryMatch[];
+    nextOffset?: number;
     roster?: readonly Participant[];
     roll?: Roll;
   };
@@ -23,7 +26,7 @@ const gmTools: readonly ToolName[] = [
   "read_world", "write_world", "read_roster", "read_character", "change_character", "create_character",
   "system_reference",
 ];
-const characterTools: readonly ToolName[] = ["remember", "recall", "intent", "read_character", "system_reference"];
+const characterTools: readonly ToolName[] = [...privateMemoryTools, "intent", "read_character", "system_reference"];
 const narratorTools: readonly ToolName[] = ["ask_gm", "narrate"];
 const clarificationTools: readonly ToolName[] = ["answer", "refuse"];
 
@@ -64,11 +67,12 @@ export class RoleDispatch {
     this.tools = new Set(availableTools(actor, system, isClarification(state, request)));
   }
 
-  call(input: unknown, canRecordRoll: () => boolean): ToolResult | Promise<ToolResult> {
+  call(input: unknown, canRecordRoll: () => boolean, mode: "fresh" | "replay" = "fresh"): ToolResult | Promise<ToolResult> {
     if (this.ended) return rejected("Activation already ended");
     const parsed = tableTool.safeParse(input);
     if (!parsed.success) return rejected("Invalid Table tool call");
     const tool = parsed.data;
+    if (mode === "replay" && !isReplayableRead(tool)) return rejected("Only read-only tools can be replayed");
     // Artwork is metadata on a provider GM batch, not an in-memory Table call.
     if (tool.name === "update_scene_art" || !this.tools.has(tool.name)) {
       return rejected("Tool is not available to this role");
@@ -96,8 +100,24 @@ export class RoleDispatch {
       }
       case "recall":
         return !tool.character || tool.character === this.actor.id
-          ? { ok: true, memory: [...(findParticipant(this.state, this.actor.id)?.memory ?? [])] }
+          ? recallMemory(findParticipant(this.state, this.actor.id)?.memory ?? [])
           : rejected("Cannot read another character's memory");
+      case "search_memory":
+      case "read_memory":
+      case "update_memory": {
+        const record = findParticipant(this.state, this.actor.id);
+        if (!record) throw new Error("Missing private memory owner");
+        if (tool.name === "search_memory") return searchMemory(record, tool.query);
+        const slot = memorySlot(record, tool.id);
+        const text = slot === undefined ? undefined : record.memory[slot];
+        if (slot === undefined || text === undefined) return rejected("No such private memory");
+        if (tool.name === "update_memory") {
+          record.memory[slot] = tool.text;
+          return { ok: true };
+        }
+        const result = readMemory(text, tool.offset);
+        return result ?? rejected("Invalid private memory offset");
+      }
       case "intent": {
         const result = tool.intent.kind === "wait" ? { ok: true } as const
           : enqueueIntent(this.state, this.actor.id, tool.intent);

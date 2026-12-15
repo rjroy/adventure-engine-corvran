@@ -3,7 +3,8 @@ import { openOpenCode, type OpenCodeProvider, type RoleDispatch } from "../agent
 import { characterTurn, gmTurn, type RoleTool } from "../agents/role-protocol";
 import { openTable, type OpenTableOptions } from "../table";
 import type { Activation, CharacterIntent, Delivery, Request, Roll, Table, TableState, Tool, ToolName, ToolResult } from "../table";
-import { sceneArtLimit } from "../table/protocol";
+import { fitMemoryReply } from "../table/memory";
+import { checkpointReadLimit, isReplayableRead, replayableReadTools, sceneArtLimit, type ReplayableRead } from "../table/protocol";
 import { enqueueIntent } from "../table/state";
 import type { Continuity, GameRecord, TurnProgress } from "./checkpoint";
 import { runNarration, type AskRole } from "./narration";
@@ -28,11 +29,24 @@ const operations: Record<ToolName, string> = {
   roll_check: "id (accepted check)",
   remember: "text (private)",
   recall: "",
+  search_memory: "query (case-insensitive substring; returns private IDs and excerpts)",
+  read_memory: "id,offset? (read one private record; use nextOffset to continue)",
+  update_memory: "id,text (full replacement of your own record)",
   intent: "intent:{kind,text?,to?,id?,choice?}",
   ask_gm: "question (private)",
   narrate: "text (complete account)",
 };
-const queries = new Set<ToolName>(["read_world", "read_roster", "read_character", "system_reference", "roll_check", "recall"]);
+const queries = new Set<ToolName>([...replayableReadTools, "roll_check"]);
+const memoryQueries = new Set<ToolName>(["recall", "search_memory", "read_memory"]);
+
+function checkpointReads(reads: readonly ReplayableRead[]): ReplayableRead[] {
+  // Preserve the latest memory cursor even if newer non-memory reads fill the window.
+  const memory = reads.findLast(({ name }) => memoryQueries.has(name));
+  const other = reads.filter(({ name }) => !memoryQueries.has(name));
+  const otherLimit = checkpointReadLimit - (memory ? 1 : 0);
+  const recent = other.slice(-otherLimit);
+  return memory ? [...recent, memory] : recent;
+}
 
 const sceneArtInstructions = `
 Optional final-batch operation: update_scene_art: ${operations.update_scene_art}.
@@ -58,6 +72,9 @@ For accepted checks, refuse or roll. Resolve rolls already in results. Never inv
   ? "\nThe human's observation history is what the player actually saw. Honor harmless details from the account without turning decoration into a clue."
   : ""}`
     : `Play only yourself. Keep beliefs, uncertainties, motives and sources private with remember.
+Prefer search_memory to recall, which previews recent notes. Use search result IDs to read or correct your notes.
+Send one private memory query per batch. Only the latest private result is shown; follow nextOffset to continue reading.
+Use update_memory in the final batch. A direct read takes precedence over an older summary of that note.
 End with at most one intent. Use ask_gm, say (optional to), perform_action or request_character_change with text,
 check_response with id, choice accept/decline/negotiate and optional text, or wait with no other fields.`;
   return `${role}
@@ -247,6 +264,17 @@ function privateContext(game: GameRecord, turn: ContextTurn, budget: number, dic
     return (hasRecords || note.text.length > 0) && reflectionRoom(results) >= reflectionReserveBytes;
   }
   async function next(results: QueryResult[], ask: Ask, available: () => number) {
+    const memory = results.find(({ call }) => memoryQueries.has(call.name));
+    if (memory?.result.ok) {
+      const other = results.filter((item) => item !== memory);
+      const offset = memory.call.name === "read_memory" ? memory.call.offset ?? 0 : 0;
+      const result = fitMemoryReply(memory.result, offset, (reply) => {
+        const candidate = [...other, { call: memory.call, result: reply }];
+        return reflectionRoom(candidate) >= reflectionReserveBytes || wireSize(prompt, render(candidate)) <= budget;
+      });
+      if (!result) throw new Error("Private memory result cannot fit beside required context");
+      results = [...other, { call: memory.call, result }];
+    }
     // Size for adjudication *before* authorizing a draw. The placeholder
     // never enters the provider input or the journal.
     const reserved = roll && !results.some(({ result }) => result.ok && result.roll) ? [...results, roll] : results;
@@ -364,16 +392,26 @@ export function openCast(
       ? game.state.participants.find(({ participant }) => participant.controller === "human")?.participant.id
       : undefined;
     const context = privateContext(game, turn, budget, checkDice);
-    stage(context.progress);
     const results: QueryResult[] = [];
+    let memoryResult: QueryResult | undefined;
+    function collectRead(call: Tool, result: ToolResult) {
+      if (memoryQueries.has(call.name)) memoryResult = { call, result };
+      else results.push({ call, result });
+    }
+    function currentResults() {
+      return memoryResult ? [...results, memoryResult] : results;
+    }
     // Resume a query round without asking the model to request the same
-    // reads again. Re-authorize and charge each read against current data;
-    // never replay a change or a draw from scratch space.
+    // reads again. Re-authorize against current data without spending the
+    // fresh tool allowance; never replay a change or draw from scratch space.
+    const reads = context.progress.reads;
+    if (!reads.every(isReplayableRead)) throw new Error("Invalid suspended read");
+    context.progress.reads = checkpointReads(reads);
+    stage(context.progress);
     for (const call of context.progress.reads) {
-      if (!queries.has(call.name) || call.name === "roll_check") throw new Error("Invalid suspended read");
-      const result = await turn.call(call);
+      const result = await turn.replayRead(call);
       if (!result.ok) throw new Error("Rejected suspended read");
-      results.push({ call, result });
+      collectRead(call, result);
     }
     const check = turn.relatedCheck;
     let needsRoll = check?.status === "accepted";
@@ -386,7 +424,7 @@ export function openCast(
       results.push(rollResult(receipt));
     }
     for (;;) {
-      const input = await context.next(results, ask, available);
+      const input = await context.next(currentResults(), ask, available);
       const artPrompt = context.prompt + sceneArtInstructions;
       // Don't compact, defer or refuse a playable turn to fit optional guidance.
       const prompt = sceneRecipient && wireSize(artPrompt, input) <= Math.min(budget, available())
@@ -396,6 +434,7 @@ export function openCast(
       const query = queries.has(calls[0].name);
       if (calls.some(({ name }, index) => !turn.tools.includes(name) || queries.has(name) !== query
         || (name === "intent" && index !== calls.length - 1))
+        || calls.filter(({ name }) => memoryQueries.has(name)).length > 1
         || (!query && needsRoll && !calls.some(({ name }) => name === "refuse"))) {
         throw new Error("Denied role batch");
       }
@@ -414,12 +453,12 @@ export function openCast(
       for (const call of otherCalls) {
         const result = await turn.call(call);
         if (!result.ok) throw new Error("Rejected Table operation");
-        if (query) {
-          results.push({ call, result });
-          context.progress.reads.push(call);
+        if (isReplayableRead(call)) {
+          collectRead(call, result);
+          context.progress.reads = checkpointReads([...context.progress.reads, call]);
         }
       }
-      if (draws.length && otherCalls.length) await context.next(results, ask, available);
+      if (draws.length && otherCalls.length) await context.next(currentResults(), ask, available);
       for (const call of draws) {
         const result = await turn.call(call);
         if (!result.ok || !result.roll) throw new Error("Rejected Table roll");
