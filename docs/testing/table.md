@@ -19,7 +19,11 @@ bun test packages/backend/tests/library
 
 The [handoff test](../../packages/backend/tests/library/handoff.test.ts) uses a disposable profile, the real daemon socket, and a loopback model fixture. It drafts an adventure, resumes the draft after a restart, saves reviewed edits, and plays a turn in the selected save.
 
-The [artwork tests](../../packages/backend/tests/library/art.test.ts) use a test-owned `codex` executable. They check opt-in, rejection of API-key and missing logins, no automatic retries or fallback, and rejection of unsafe staging and invalid output. They also check that the filtered scene description reaches Codex through standard input without incidental actions. They do not use a real Codex login or generate live images.
+The [artwork tests](../../packages/backend/tests/library/art.test.ts) use a test-owned `codex` executable. They check opt-in, rejection of API-key and missing logins, no automatic retries or provider fallback, and rejection of unsafe staging and invalid output. They inspect the outer brief sent to Codex on standard input for opt-in, style changes, scene shifts, and requested redraws. This covers the blank-style fallback and checks that embedded nonvisual instructions stay in untrusted reference data. The tests also check that incidental actions are omitted from filtered scene descriptions.
+
+The fixture does not log in to Codex or generate live images. It cannot inspect the prompt Codex passes to `image_gen` or confirm that the output follows the requested style. In Codex `rust-v0.174.0`, `codex exec --json` emits no image-generation items and exposes neither the original tool prompt nor the revised image prompt. Capturing the outer brief does not reveal either prompt. Table does not log raw briefs or private game content for artwork diagnostics.
+
+For a live visual check, use the same non-private scene with two contrasting saved styles, such as scratchy pencil with two-tone oil pastel accents and photorealism. Redraw the scene in each style and compare the results. The subject and wide framing should stay consistent while the requested medium dominates each image.
 
 ## Durable storage
 
