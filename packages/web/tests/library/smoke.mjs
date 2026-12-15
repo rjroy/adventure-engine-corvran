@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   action, actionResult, artVersion, createdId, firstMessage, firstReply,
-  playerLine, saved, secondMessage, secondReply, suggestion, systems, unfinishedTurn, untitledTurn, uuid,
+  playerLine, redrawAnswer, saved, secondMessage, secondReply, suggestion, systems, unfinishedTurn, untitledTurn, uuid,
 } from "./fixture.mjs";
 import { expect, withLibraryBrowser } from "./harness.mjs";
 
@@ -10,6 +10,13 @@ const heading = (scope, name) => scope.getByRole("heading", { name, exact: true 
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 const text = (scope, name) => scope.getByRole("textbox", { name, exact: true });
 const artOptIn = (scope) => scope.getByRole("checkbox", { name: /art|background/i });
+const redrawScene = (scope) => button(scope, "Redraw scene");
+
+function tableBackground(page, adventure) {
+  const path = `/api/library?${new URLSearchParams({ art: adventure.id, version: artVersion })}`;
+  const url = new URL(path, page.url()).href;
+  return page.locator(`img:is([src="${path}"], [src="${url}"])`);
+}
 
 function control(scope, name) {
   return button(scope, name).or(scope.getByRole("link", { name, exact: true }));
@@ -80,7 +87,17 @@ async function continueAndReload({ page, origin, fixture }) {
   await loadLibrary(page, origin);
   await expect(heading(page, saved.title)).toBeVisible();
   assert.deepEqual(fixture.mutations, [], "Visiting the library must not start a mutation");
-  const selection = await openAdventure(page, fixture, saved);
+  const [library, selection] = await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/library" && !url.search && response.request().method() === "GET";
+    }),
+    openAdventure(page, fixture, saved),
+  ]);
+  const { adventures } = await library.json();
+  assert.equal(adventures.find(({ id }) => id === saved.id)?.art.enabled, false);
+  await expect(redrawScene(page)).toBeHidden();
+
   const count = fixture.playerRequests.length;
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByText(playerLine(saved.title), { exact: true })).toBeVisible();
@@ -203,6 +220,8 @@ async function playWhileArtIsPending(page, origin, fixture, adventure) {
   await expect(card.getByText(/pending|generating|queued|painting|preparing/i)).toBeVisible();
   assert.deepEqual(fixture.images, [], "Pending art must leave the placeholder in place");
   const selection = await openAdventure(page, fixture, adventure);
+  await expect(redrawScene(page)).toBeVisible();
+  await expect(redrawScene(page)).toBeDisabled();
   await playTurn(page, fixture, adventure, selection);
   assert.deepEqual(fixture.images, [], "Pending art must not block play or be fetched before it is ready");
 
@@ -212,6 +231,85 @@ async function playWhileArtIsPending(page, origin, fixture, adventure) {
   await expect.poll(() => fixture.images.some(({ id, version }) => id === adventure.id && version === artVersion),
     { message: "The browser must request the known ready background and its version" }).toBe(true);
   await noHorizontalOverflow(page, "Library with ready artwork");
+}
+
+async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
+  const selection = await openAdventure(page, fixture, adventure);
+  const redraw = redrawScene(page);
+  await expect(tableBackground(page, adventure)).toHaveAttribute("data-loaded", "true");
+  await expect(redraw).toBeEnabled();
+
+  const releaseIndex = fixture.holdLibraryIndex();
+  try {
+    await playTurn(page, fixture, adventure, selection);
+    await expect(button(page, "Wait")).toBeEnabled();
+    // No refresh or poll can have received the new art status yet.
+    assert.equal(await redraw.isDisabled(), true,
+      "Redraw must already be disabled when a normal turn yields the floor, before artwork status arrives");
+  } finally {
+    releaseIndex();
+  }
+
+  await expect(page.getByText("Artwork pending", { exact: true })).toBeVisible();
+  await expect(redraw).toBeDisabled();
+  fixture.finishArt(adventure.id);
+  await loadLibrary(page, origin);
+}
+
+async function redrawCurrentScene(page, fixture, adventure) {
+  const selection = await openAdventure(page, fixture, adventure);
+  const redraw = redrawScene(page);
+  const act = page.getByRole("radio", { name: "Act", exact: true });
+  const message = text(page, "Message");
+  const draft = "I ask the market keeper to read the waxed ledger.";
+  const background = tableBackground(page, adventure);
+  const replies = page.getByRole("region", { name: /transcript/i }).getByText(redrawAnswer, { exact: true });
+  const commandCount = () => fixture.playerRequests.filter(
+    (request) => request.path === "/player/commands" && request.selection === selection,
+  ).length;
+  const start = fixture.redraws.length;
+  const libraryMutations = fixture.mutations.length;
+
+  await expect(background).toHaveAttribute("data-loaded", "true");
+  await act.press("Space");
+  await expect(act).toBeChecked();
+  await message.fill(draft);
+  await expect(button(page, "Submit")).toBeEnabled();
+  assert.equal(commandCount(), 0, "Opening the Table and composing must not request a redraw");
+
+  async function requestRedraw(attempt) {
+    await expect(redraw).toBeEnabled();
+    await redraw.click();
+    await expect.poll(() => fixture.redraws.length - start).toBe(attempt);
+    const request = fixture.redraws[start + attempt - 1];
+    assert.equal(request.adventure, adventure.id);
+    assert.equal(request.selection, selection);
+    assert.equal(request.intent.kind, "ask_gm", "Redraw must ask the GM privately even in Act mode");
+    assert.match(request.intent.text, /\bredraw\b/i);
+    assert.match(request.intent.text, /\bcurrent scene\b/i);
+    assert.ok(!request.intent.text.includes(draft), "The composer draft must not go to the GM");
+    await expect(redraw).toBeDisabled();
+    await expect(message).toHaveValue(draft);
+
+    fixture.acceptRedraw();
+    await expect(replies).toHaveCount(attempt);
+    await expect(page.getByText("Artwork pending", { exact: true })).toBeVisible();
+    await expect(button(page, "Submit")).toBeEnabled();
+    await expect(redraw).toBeDisabled();
+    await expect(background).toBeVisible();
+    await expect(background).toHaveAttribute("data-loaded", "true");
+    await expect(message).toHaveValue(draft);
+    await expect(act).toBeChecked();
+    assert.equal(commandCount(), attempt, "Each redraw click must send exactly one player command");
+    assert.equal(fixture.mutations.length, libraryMutations, "Redraw must not change library settings");
+    return request.key;
+  }
+
+  const firstKey = await requestRedraw(1);
+  fixture.failRedraw(adventure.id);
+  await expect(page.getByText("Artwork unavailable", { exact: true })).toBeVisible();
+  const retryKey = await requestRedraw(2);
+  assert.notEqual(retryKey, firstKey, "Retrying failed artwork must submit a fresh request");
 }
 
 async function restoreLibrary(page, origin, fixture) {
@@ -382,6 +480,8 @@ await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   const resumed = await newPage(mobile);
   const adventure = await resumeReviewAndCreate(resumed, origin, fixture);
   await playWhileArtIsPending(resumed, origin, fixture, adventure);
+  await redrawWhileSceneArtIsPending(resumed, origin, fixture, adventure);
+  await redrawCurrentScene(resumed, fixture, adventure);
   await resumed.context().close();
 
   const restored = await newPage({ viewport: { width: 1280, height: 850 } });
@@ -397,4 +497,4 @@ await withLibraryBrowser(async ({ newPage, origin, fixture }) => {
   await untitled.context().close();
 });
 
-console.log("Library Chromium smoke passed: Continue and reload, mobile Session Zero, background art, selected gameplay, and library and draft restoration.");
+console.log("Library Chromium smoke passed: Continue and reload, mobile Session Zero, background art and redraw, selected gameplay, and library and draft restoration.");

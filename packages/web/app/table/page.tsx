@@ -16,6 +16,11 @@ const modes = [
   { label: "Act", kind: "perform_action", hint: "Describe what you try. The Game Master decides what happens." },
 ] as const;
 
+const redrawIntent = {
+  kind: "ask_gm",
+  text: "Please redraw the current scene with a fresh illustration. Keep the scene as it is and do not advance the story.",
+} satisfies PlayerIntent;
+
 const deliveryLabels = {
   observation: "Scene",
   answer: "Game Master · Private answer",
@@ -207,7 +212,14 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
       </header>
       <div className={styles.workspace}>
         <div className={styles.play}>
-          {view && adventureId && <TableAtmosphere adventureId={adventureId} />}
+          {view && adventureId && (
+            <TableAtmosphere
+              adventureId={adventureId}
+              latestDeliveryId={view.transcript.at(-1)?.id ?? null}
+              redrawDisabled={!canCompose}
+              onRedraw={() => { if (canCompose) turn.start(view, redrawIntent); }}
+            />
+          )}
           <section ref={playbackPanel} className={styles.playback} aria-label="Playback" data-attention={paused || resuming}>
             <div className={styles.rail}>
               <p role="status" className={styles.floor} data-floor={view?.floor}>

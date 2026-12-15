@@ -6,8 +6,15 @@ import { Artwork, artStatus } from "../library/artwork";
 import { readLibrary } from "../library/service";
 import styles from "./table.module.css";
 
-export function TableAtmosphere({ adventureId }: { adventureId: string }) {
-  const [art, setArt] = useState<LibraryArt | null>(null);
+export function TableAtmosphere({ adventureId, latestDeliveryId, redrawDisabled, onRedraw }: {
+  adventureId: string;
+  latestDeliveryId: string | null;
+  redrawDisabled: boolean;
+  onRedraw: () => void;
+}) {
+  const [reading, setReading] = useState<{ art: LibraryArt | null; checkedAfter: string | null } | null>(null);
+  // Observations and private answers can both queue artwork between polls.
+  // Require a reading after the latest delivery before allowing another redraw.
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -19,10 +26,11 @@ export function TableAtmosphere({ adventureId }: { adventureId: string }) {
         const library = await readLibrary(signal);
         if (controller.signal.aborted) return;
         const latest = library.adventures.find(({ id }) => id === adventureId)?.art ?? null;
-        setArt((current) => current?.enabled === latest?.enabled && current?.status === latest?.status
-          && current?.version === latest?.version ? current : latest);
+        setReading((current) => current && current.checkedAfter === latestDeliveryId
+          && current.art?.enabled === latest?.enabled && current.art?.status === latest?.status
+          && current.art?.version === latest?.version ? current : { art: latest, checkedAfter: latestDeliveryId });
       } catch {
-        // Background requests never interrupt the game or its event stream.
+        // Keep the last verified artwork. The next poll can still confirm its status.
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(refresh, 5_000);
       }
@@ -33,9 +41,12 @@ export function TableAtmosphere({ adventureId }: { adventureId: string }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [adventureId]);
+  }, [adventureId, latestDeliveryId]);
 
-  if (!art?.enabled) return null;
+  if (!reading?.art?.enabled) return null;
+  const { art, checkedAfter } = reading;
+  const checkingArt = checkedAfter !== latestDeliveryId;
+  const disabled = redrawDisabled || checkingArt || art.status === "pending";
   return (
     <>
       {art.version && (
@@ -43,7 +54,20 @@ export function TableAtmosphere({ adventureId }: { adventureId: string }) {
           <Artwork id={adventureId} art={art} sizes="100vw" />
         </div>
       )}
-      <p role="status" className={styles.atmosphereStatus}>{artStatus[art.status]}</p>
+      <div className={styles.atmosphereActions}>
+        <p role="status" id="table-artwork-status" className={styles.atmosphereStatus}>
+          {checkingArt ? "Checking artwork…" : artStatus[art.status]}
+        </p>
+        <button
+          type="button"
+          className={styles.quietButton}
+          aria-describedby="table-artwork-status"
+          aria-disabled={disabled}
+          onClick={() => { if (!disabled) onRedraw(); }}
+        >
+          Redraw scene
+        </button>
+      </div>
     </>
   );
 }
