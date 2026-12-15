@@ -1,20 +1,24 @@
 import { Plugin } from "@opencode/plugin";
 import type { SessionRetry } from "@opencode/plugin/promise/session";
 import { roleTools, validInput, type RolePrompt, type RoleResult, type RoleTool } from "../role-protocol";
-import { pluginID, roleRpc } from "../role-rpc";
+import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "../role-rpc";
 
 const names = Object.keys(roleTools) as RoleTool[];
-const turnTimeoutMs = 30_000;
 const retryDelayMs = 250;
 // Longer provider deferrals belong to a paused turn, not a held activation.
 const maxRetryDelayMs = 5_000;
+const minResponseBytes = 1024 * 1024;
+const maxResponseBytes = 16 * 1024 * 1024;
+// A provider can send one JSON/SSE envelope per token-sized delta.
+const responseBytesPerOutputToken = 512;
 
 class Turn {
   readonly controller = new AbortController();
   readonly finished = Promise.withResolvers<void>();
   readonly signal: AbortSignal;
   readonly model: { providerID: string; id: string };
-  private readonly deadline = performance.now() + turnTimeoutMs;
+  private readonly responseByteLimit: number;
+  private readonly deadline = performance.now() + nativeGenerationTimeoutMs;
   private retried = false;
   private transport?: "http" | "ws";
   private httpStatus?: number;
@@ -31,7 +35,8 @@ class Turn {
   proposal?: RoleResult["proposal"];
 
   constructor(readonly prompt: RolePrompt, caller: AbortSignal) {
-    this.signal = AbortSignal.any([caller, this.controller.signal, AbortSignal.timeout(turnTimeoutMs)]);
+    this.signal = AbortSignal.any([caller, this.controller.signal, AbortSignal.timeout(nativeGenerationTimeoutMs)]);
+    this.responseByteLimit = Math.min(maxResponseBytes, Math.max(minResponseBytes, prompt.outputTokens * responseBytesPerOutputToken));
     const slash = prompt.model.indexOf("/");
     this.model = { providerID: prompt.model.slice(0, slash), id: prompt.model.slice(slash + 1) };
   }
@@ -94,7 +99,7 @@ class Turn {
 
   receive(bytes: number) {
     this.received += bytes;
-    if (!this.requested || this.received > 1024 * 1024) {
+    if (!this.requested || this.received > this.responseByteLimit) {
       this.controller.abort();
       throw new Error("Unexpected Table provider response");
     }
@@ -288,13 +293,18 @@ async function run(ctx: Plugin.Context, turn: Turn) {
       return { failure: "provider-unavailable" as const };
     }
     if (!turn.requested || (!ended && current.outcome !== "succeeded")
-      || (ended && !["stop", "tool-calls"].includes(ended.finish))) {
+      || (ended && !["stop", "tool-calls", "length"].includes(ended.finish))) {
       throw new Error("Table generation failed");
     }
     const usage = ended?.tokens ?? current.tokens;
     const input = usage.input + usage.cache.read + usage.cache.write;
     const output = usage.output + usage.reasoning;
     const tokens = input && output ? input + output : Math.max(input + output, turn.estimate);
+    // A tool can have executed inside this root before the finish event.
+    // Report the truncated step's usage, but never return its proposal.
+    if (ended?.finish === "length") {
+      return { failure: "length" as const, tokens, output, estimatedInput: turn.estimate - prompt.outputTokens };
+    }
     const result: RoleResult = {
       type: "result", ...target, ...(turn.proposal ? { proposal: turn.proposal } : {}),
       outcome: turn.proposal ? "proposed" : turn.attempted ? "denied" : "no-call",

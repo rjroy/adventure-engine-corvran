@@ -1,4 +1,4 @@
-import { temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
+import { ExchangeTokenBudgetExhausted, temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
 import { availableTools, isClarification, rejected, RoleDispatch, type DurableRoll, type ToolResult } from "./dispatch";
 import { checkpointReadLimit, humanCommand, participantInput, type Participant, type ReplayableRead, type ToolName } from "./protocol";
 import {
@@ -92,7 +92,7 @@ export class Table {
       activations: positiveLimit(runtime.activationBudget ?? 12),
       calls: positiveLimit(runtime.toolCallBudget ?? 64),
       tokens: positiveLimit(runtime.tokenBudget ?? 65_536),
-      elapsedMs: positiveLimit(runtime.elapsedBudgetMs ?? 60000),
+      elapsedMs: positiveLimit(runtime.elapsedBudgetMs ?? 5 * 60_000),
     };
   }
 
@@ -412,7 +412,9 @@ export class Table {
       if (performance.now() - started >= remainingMs) pauseForBudget("time");
       reason ??= dispatch.finish();
     } catch (error) {
-      if (error instanceof TemporaryProviderUnavailable) {
+      if (error instanceof ExchangeTokenBudgetExhausted) {
+        pauseForBudget(performance.now() - started >= remainingMs ? "time" : "tokens");
+      } else if (error instanceof TemporaryProviderUnavailable) {
         if (performance.now() - started >= remainingMs) pauseForBudget("time");
         reason ??= temporaryProviderPause;
       } else {

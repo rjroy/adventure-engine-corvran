@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { privateMemoryTools, sceneArtTool, tableTool, type Tool } from "../table/protocol";
+import { privateMemoryTools, sceneArtProposal, tableTool, type Tool } from "../table/protocol";
 
 const characterNameLimit = 120;
 export const sessionZeroReplyLimit = 1000;
@@ -92,7 +92,9 @@ export function gmTurn(input: unknown) {
   }
   // Malformed or multiple art selections don't invalidate otherwise valid gameplay.
   // Count every selection before parsing so a malformed second one can't be ignored.
-  const choice = selections.length === 1 ? sceneArtTool.safeParse(selections[0]) : undefined;
+  // The cast authorizes the larger brief only for a human redraw. Ordinary
+  // art still needs the shorter excerpt from a newly published observation.
+  const choice = selections.length === 1 ? sceneArtProposal.safeParse(selections[0]) : undefined;
   const calls = gameplayCalls(operations);
   if (calls.some(({ name }) => privateMemoryTools.some((tool) => tool === name))) {
     throw new Error("Private memory operations are only available in character batches");

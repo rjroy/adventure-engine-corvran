@@ -53,6 +53,9 @@ export const sceneArtTool = z.strictObject({
   name: z.literal("update_scene_art"),
   scene: sceneArtExcerpt,
 });
+export const sceneArtBriefLimit = 2400;
+export const sceneArtBrief = text.max(sceneArtBriefLimit);
+export const sceneArtProposal = sceneArtTool.extend({ scene: sceneArtBrief });
 
 export const privateMemoryTools = ["remember", "recall", "search_memory", "read_memory", "update_memory"] as const;
 

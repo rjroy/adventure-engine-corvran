@@ -120,6 +120,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     const game = await openAdventure(config, options, signal, {
       enabled: () => active?.id === item.id && active.illustrating,
       onPublishedScene: (scene) => art.updateScene(artworkId(item.id), scene),
+      onRequestedRedraw: (scene) => art.redrawScene(artworkId(item.id), scene),
     });
     try {
       const lastPlayed = new Date().toISOString();

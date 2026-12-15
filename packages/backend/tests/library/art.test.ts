@@ -22,7 +22,32 @@ const style = "Charcoal sketch with pale copper highlights";
 const keywordScene = "You enter the flooded cavern. Blue crystals light a rope bridge above a black river.";
 const scene = "Vermilion canvas billows over a sawdust ring. Paper moons hang from gilded trapezes, and rose-colored lamplight pools beneath striped pennants.";
 const publicObservation = `You count three silver coins in your purse. ${scene} The ringmaster whispers the password marigold.`;
-const visualCanaries = [style, scene, "silver coins", "marigold"];
+const redrawQuestion = "Please redraw this scene from near the floor with a warmer palette. My private codeword is moonspindle.";
+const redrawAnswer = "Of course. The new framing leaves the scene as it is. Private reply codeword: candlelace.";
+const redrawBrief = [
+  "Low-angle view of the circus ring from sawdust level, with warm amber light on the canvas and paper moons.",
+  "Place the ring just below the middle of the wide frame so the draped ceiling fills the upper half.",
+  "Vermilion fabric and the curved row of lamps lead the eye toward the gilded trapezes at the center.",
+  "Layer soft-edged amber light near the ring against the deeper rust tones at the edges of the tent.",
+  "Let the paper moons catch the brightest highlights, with pale rims and soft gray shadows.",
+  "Keep the sawdust in the foreground matte and textured, and let the paper pennants read as small silhouettes.",
+  "The warm palette and low vantage point should do the work; keep the composition quiet and the ring empty.",
+].join(" ");
+const witnessDetail = "Only Witness sees the hidden onyx key under the trapdoor.";
+const witnessMemory = "I privately suspect the key belongs to the stagehand.";
+const witnessQuestion = "Please redraw the ring so I can see the onyx key.";
+const witnessAnswer = "The key is hidden underneath the west trapdoor.";
+const privateCanaries = [
+  "please redraw this scene", "moonspindle", "new framing leaves the scene as it is", "candlelace",
+  "onyx key", witnessMemory, witnessAnswer,
+];
+const queueVisuals = {
+  firstRedraw: "A close view of the circus ring framed by indigo pennants.",
+  secondRedraw: "A high view of the circus ring with the trapezes in silhouette.",
+  earlierAmbient: "Morning light washes over the red canvas.",
+  latestAmbient: "White paper lanterns cast a cool sheen on the canvas.",
+} as const;
+const visualCanaries = [style, scene, redrawBrief, ...Object.values(queueVisuals), "silver coins", "marigold"];
 const keyCanary = "synthetic-art-api-key-canary";
 const codexKeyCanary = "synthetic-codex-api-key-canary";
 const gmKeyCanary = "synthetic-gm-provider";
@@ -50,7 +75,7 @@ interface CodexControl {
   ink: number;
   hold?: boolean;
   staging?: "codex-home" | "cwd";
-  publication?: { path: string; text: string };
+  publication?: { path: string; text: string; kind?: "answer" | "observation" };
 }
 
 interface Call {
@@ -60,6 +85,9 @@ interface Call {
   briefInArgv: boolean;
   styleOnStdin: boolean;
   sceneOnStdin: boolean;
+  redrawBriefOnStdin: boolean;
+  queueBriefsOnStdin: string[];
+  hasPrivateDetail: boolean;
   hasIncidentalDetail: boolean;
   publicAtLaunch: boolean | null;
 }
@@ -132,7 +160,7 @@ async function runFakeCodex(root: string, args: string[]) {
   const publicAtLaunch = publication
     ? await tableRequest(join(root, "table.sock"), publication.path)
       .then(async (response) => PlayerSnapshotSchema.parse(await response.json()).transcript
-        .some(({ kind, text }) => kind === "observation" && text === publication.text))
+        .some(({ kind, text }) => kind === (publication.kind ?? "observation") && text === publication.text))
       .catch(() => false)
     : null;
   const call: Call = {
@@ -142,6 +170,9 @@ async function runFakeCodex(root: string, args: string[]) {
     briefInArgv: visualCanaries.some((value) => argv.toLowerCase().includes(value.toLowerCase())),
     styleOnStdin: prompt.includes(style),
     sceneOnStdin: prompt.includes(scene),
+    redrawBriefOnStdin: prompt.includes(redrawBrief),
+    queueBriefsOnStdin: Object.entries(queueVisuals).filter(([, text]) => prompt.includes(text)).map(([label]) => label),
+    hasPrivateDetail: privateCanaries.some((value) => credentials.toLowerCase().includes(value.toLowerCase())),
     hasIncidentalDetail: /silver coins|marigold/i.test(input),
     publicAtLaunch,
   };
@@ -376,8 +407,11 @@ async function withFixture(run: (root: string, env: ReturnType<typeof fixtureEnv
 
 const selectScene = (text: string) => ({ name: "update_scene_art", scene: text } as const);
 const observe = (text: string, to = "player") => ({ name: "observe", to, text } as const);
+const answer = (request: string, text = redrawAnswer) => ({ name: "answer", request, text } as const);
 const gmContext = z.object({ request: z.object({ id: z.string(), intent: z.object({ text: z.string() }) }) });
-type GmBatch = readonly Tool[] | ((request: string) => readonly Tool[]);
+type GmBatch = readonly Tool[] | ((request: string, input: string) => readonly Tool[]);
+type GmScript = { text: string; calls: GmBatch };
+type WitnessScript = (input: string) => readonly Tool[];
 
 async function playingFixture(root: string, env: ReturnType<typeof fixtureEnvironment>, narrator = false) {
   const profile = join(root, "profile");
@@ -395,7 +429,8 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
     ],
   }), { mode: 0o600 });
 
-  let script: { key: string; calls: GmBatch } | undefined;
+  const gmScript: GmScript[] = [];
+  const witnessScript: WitnessScript[] = [];
   let failure: Error | undefined;
   let gmRequests = 0;
   let narrationRequests = 0;
@@ -411,13 +446,20 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
           // Keep the GM's raw observation unpublished by failing the synthetic Narrator call.
           return new Response(null, { status: 400 });
         }
-        assert.deepEqual(tools.map(({ function: tool }) => tool.name), ["gm_turn"]);
-        assert.ok(script, "Unexpected GM request");
+        const grants = tools.map(({ function: tool }) => tool.name);
+        const input = messages.map(({ content }) => content).join("\n");
+        if (grants.includes("character_turn")) {
+          assert.deepEqual(grants, ["character_turn"]);
+          const next = witnessScript.shift();
+          assert.ok(next, "Unexpected Witness activation");
+          return completion("character_turn", next(input));
+        }
+        assert.deepEqual(grants, ["gm_turn"]);
+        const next = gmScript.shift();
+        assert.ok(next, "Unexpected GM request");
         const context = gmContext.parse(JSON.parse(messages.at(-1)?.content ?? ""));
-        assert.equal(context.request.intent.text, script.key);
-        const { calls } = script;
-        const batch = typeof calls === "function" ? calls(context.request.id) : calls;
-        script = undefined;
+        assert.equal(context.request.intent.text, next.text);
+        const batch = typeof next.calls === "function" ? next.calls(context.request.id, input) : next.calls;
         gmRequests++;
         return completion("gm_turn", batch);
       } catch (error) {
@@ -482,18 +524,27 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
       PlayerReceiptSchema.parse(await json(`/player/commands?${query}`, input, 202));
     return {
       path, snapshot, command, artStyle: selected.adventure.artStyle,
-      async turn(key: string, calls: GmBatch) {
-        assert.equal(script, undefined);
+      async turn(key: string, calls: GmBatch, options: {
+        kind?: "perform_action" | "ask_gm";
+        text?: string;
+        followup?: readonly GmScript[];
+        witness?: readonly WitnessScript[];
+      } = {}) {
+        assert.equal(gmScript.length + witnessScript.length, 0);
         const before = await snapshot();
-        script = { key, calls };
-        const input = { key, expectedRevision: before.sceneRevision, intent: { kind: "perform_action", text: key } } as const;
+        const text = options.text ?? key;
+        gmScript.push({ text, calls }, ...(options.followup ?? []));
+        witnessScript.push(...(options.witness ?? []));
+        const input = { key, expectedRevision: before.sceneRevision, intent: { kind: options.kind ?? "perform_action", text } };
         const receipt = await command(input);
         assert.ok(receipt.requestId);
         const after = await eventually(async () => {
           if (failure) throw failure;
           return snapshot();
-        }, (view) => script === undefined && view.floor !== "table", `GM turn ${key}`);
-        return { input, receipt, after };
+        }, (view) => view.floor === "paused" ||
+          (view.floor === "human" && gmScript.length === 0 && witnessScript.length === 0), `GM turn ${key}`);
+        assert.equal(gmScript.length + witnessScript.length, 0, "Some scripted turns did not run");
+        return { input, receipt, before, after };
       },
     };
   }
@@ -654,6 +705,217 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
       assert.deepEqual((await calls(root)).slice(baseline.length), draws, "Reopen, replay, or duplicate selection invoked Codex");
     });
   }, 40_000);
+
+  linuxTest("Ask GM can redraw the current scene with a Narrator without advancing fiction or replaying artwork", async () => {
+    await withPlayingFixture(async (root, table) => {
+      const initial = await optIn(table);
+      const baseline = await calls(root);
+      const player = await table.open();
+      const opts = { kind: "ask_gm", text: redrawQuestion } as const;
+      assert.ok(redrawBrief.length > 600 && redrawBrief.length <= 2400, "A redraw must exercise the dedicated brief allowance");
+      const redraw: GmBatch = (request, input) => {
+        assert.match(input, /\bupdate_scene_art\b/, "Enabled human questions must offer the GM the optional art action");
+        return [answer(request), selectScene(redrawBrief)];
+      };
+      await setControl(root, {
+        ...subscribed, ink: 68, publication: { path: player.path, kind: "answer", text: redrawAnswer },
+      });
+      const first = await player.turn("first-redraw", redraw, opts);
+      assert.equal(first.after.floor, "human", first.after.pauseReason);
+      assert.equal(first.after.sceneRevision, first.before.sceneRevision);
+      assert.deepEqual(first.after.transcript.slice(first.before.transcript.length).map(({ kind, text, request }) =>
+        ({ kind, text, request })), [{ kind: "answer", text: redrawAnswer, request: first.receipt.requestId }]);
+      const drawn = await eventually(table.art,
+        (art) => art.status === "ready" && art.version !== initial.version, "requested redraw");
+      assert.ok(drawn.version);
+      const image = await table.image(drawn.version);
+      assert.equal(image.status, 200);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), png(68));
+      const firstCalls = (await calls(root)).slice(baseline.length);
+      assert.deepEqual(firstCalls.map(({ kind }) => kind), ["login", "exec"]);
+      assert.ok(firstCalls.every(({ publicAtLaunch }) => publicAtLaunch === true),
+        "Artwork started before the answer was published");
+
+      await table.stop();
+      await table.start();
+      const reopened = await table.open();
+      assert.deepEqual((await reopened.snapshot()).transcript, first.after.transcript, "The answer did not survive reopening");
+      assert.deepEqual(await reopened.command(first.input), first.receipt);
+      assert.deepEqual(await table.art(), drawn);
+      const repeatAnswer = "Certainly. I will render the same framing again.";
+      await setControl(root, {
+        ...subscribed, ink: 91, publication: { path: reopened.path, kind: "answer", text: repeatAnswer },
+      });
+      const repeat = await reopened.turn("fresh-identical-redraw", (request, input) => {
+        assert.match(input, /\bupdate_scene_art\b/);
+        return [answer(request, repeatAnswer), selectScene(redrawBrief)];
+      }, opts);
+      assert.equal(repeat.after.floor, "human", repeat.after.pauseReason);
+      assert.equal(repeat.after.sceneRevision, first.after.sceneRevision);
+      assert.equal(repeat.after.transcript.at(-1)?.text, repeatAnswer);
+      const redrawn = await eventually(table.art,
+        (art) => art.status === "ready" && art.version !== drawn.version, "fresh redraw of the identical art brief");
+      assert.ok(redrawn.version);
+      const newImage = await table.image(redrawn.version);
+      assert.equal(newImage.status, 200);
+      assert.deepEqual(Buffer.from(await newImage.arrayBuffer()), png(91));
+      await table.stop();
+      const [initialRender, ...redraws] = await assertAttempts(root, 3);
+      assert.ok(initialRender && !initialRender.redrawBriefOnStdin);
+      assert.ok(redraws.every((call) => call.styleOnStdin && call.redrawBriefOnStdin && call.publicAtLaunch));
+      assert.ok(redraws.every((call) => !call.briefInArgv && !call.hasPrivateDetail),
+        "Only the dedicated visual brief should accompany the saved style");
+      assert.deepEqual(table.requests(), { gm: 2, narration: 0 });
+    }, true);
+  }, 40_000);
+
+  for (const finish of ["drain", "disable"] as const) {
+    linuxTest(`ART-01: ${finish === "drain" ? "queued redraws survive ambient coalescing" : "disabling clears queued redraws"}`, async () => {
+      await withPlayingFixture(async (root, table) => {
+        const initial = await optIn(table);
+        const player = await table.open();
+        await setControl(root, { ...subscribed, hold: true });
+        const blocker = await player.turn("Look across the circus", [observe(publicObservation), selectScene(scene)]);
+        assert.equal(blocker.after.floor, "human", blocker.after.pauseReason);
+        await eventually(() => calls(root),
+          (entries) => entries.some((call) => call.kind === "exec" && call.sceneOnStdin), "blocked renderer");
+
+        const first = await player.turn("queued-first-redraw", (request) => [
+          answer(request, "I'll frame the ring with indigo pennants."), selectScene(queueVisuals.firstRedraw),
+        ], { kind: "ask_gm", text: "Please redraw the ring from up close." });
+        const earlier = await player.turn("Look at the canvas in the morning", [
+          observe(queueVisuals.earlierAmbient), selectScene(queueVisuals.earlierAmbient),
+        ]);
+        const second = await player.turn("queued-second-redraw", (request) => [
+          answer(request, "I'll show the ring from above."), selectScene(queueVisuals.secondRedraw),
+        ], { kind: "ask_gm", text: "Please redraw the ring from high up." });
+        const latest = await player.turn("Look at the paper lanterns", [
+          observe(queueVisuals.latestAmbient), selectScene(queueVisuals.latestAmbient),
+        ]);
+        for (const { after } of [first, earlier, second, latest]) assert.equal(after.floor, "human", after.pauseReason);
+        assert.notEqual(first.receipt.requestId, second.receipt.requestId, "The redraws must be distinct player requests");
+        assert.deepEqual(await player.command(first.input), first.receipt, "A replay must not enqueue another redraw");
+        assert.equal((await table.art()).status, "pending");
+        await assertAttempts(root, 2);
+
+        if (finish === "disable") {
+          await table.configure(false);
+          assert.deepEqual(await table.art(), { enabled: false, status: "off", version: null });
+          assert.ok(initial.version);
+          assert.equal((await table.image(initial.version)).status, 404);
+          // New opt-in must start fresh, not resume any of the disabled jobs.
+          await setControl(root, subscribed);
+          await optIn(table);
+          await table.stop();
+          const renders = await assertAttempts(root, 3);
+          assert.deepEqual(renders.flatMap(({ queueBriefsOnStdin }) => queueBriefsOnStdin), []);
+        } else {
+          await writeFile(join(root, "release"), "");
+          await eventually(table.art, (art) => art.status === "ready" && art.version !== initial.version, "drained art queue");
+          await table.stop();
+          const labels = (await calls(root)).flatMap(({ queueBriefsOnStdin }) => queueBriefsOnStdin);
+          assert.deepEqual(labels.filter((label) => label.endsWith("Redraw")), ["firstRedraw", "secondRedraw"],
+            "Each distinct requested redraw must render once and in submission order");
+          assert.deepEqual(labels.filter((label) => label.endsWith("Ambient")), ["latestAmbient"],
+            "Pending ambient observations can coalesce without replacing a requested redraw");
+          await assertAttempts(root, 5);
+        }
+      });
+    }, 35_000);
+  }
+
+  linuxTest("an NPC Ask GM cannot redraw or share its private knowledge with a later human redraw", async () => {
+    await withPlayingFixture(async (root, table) => {
+      const initial = await optIn(table);
+      const player = await table.open();
+      const { before, after } = await player.turn("Look toward Witness", [
+        observe(publicObservation), observe(witnessDetail, "witness"), { name: "invite", character: "witness" },
+      ], {
+        followup: [{
+          text: witnessQuestion,
+          calls(request, input) {
+            assert.doesNotMatch(input, /\bupdate_scene_art\b/, "An NPC question must not receive the art action");
+            assert.ok(!input.includes(witnessMemory), "The GM received the NPC's private memory");
+            return [answer(request, witnessAnswer), selectScene(witnessDetail)];
+          },
+        }],
+        witness: [
+          (input) => {
+            assert.ok(input.includes(witnessDetail));
+            assert.doesNotMatch(input, /\bupdate_scene_art\b/);
+            return [
+              { name: "remember", text: witnessMemory },
+              { name: "intent", intent: { kind: "ask_gm", text: witnessQuestion } },
+            ];
+          },
+          (input) => {
+            assert.ok(input.includes(witnessAnswer), "The answer must still reach the NPC that asked");
+            assert.ok(input.includes(witnessMemory), "Witness must retain its own private memory");
+            return [{ name: "intent", intent: { kind: "wait" } }];
+          },
+        ],
+      });
+      assert.equal(after.floor, "human", after.pauseReason);
+      assert.deepEqual(after.transcript.slice(before.transcript.length).map(({ text }) => text), [publicObservation]);
+      assert.deepEqual(await table.art(), initial);
+      await assertAttempts(root, 1);
+
+      await setControl(root, {
+        ...subscribed, ink: 68, publication: { path: player.path, kind: "answer", text: redrawAnswer },
+      });
+      const human = await player.turn("human-redraw", (request, input) => {
+        assert.match(input, /\bupdate_scene_art\b/);
+        assert.ok(!input.includes(witnessMemory), "The private NPC memory leaked into the GM's human turn");
+        return [answer(request), selectScene(redrawBrief)];
+      }, { kind: "ask_gm", text: redrawQuestion });
+      assert.equal(human.after.floor, "human", human.after.pauseReason);
+      assert.equal(human.after.sceneRevision, after.sceneRevision);
+      assert.deepEqual(human.after.transcript.slice(after.transcript.length).map(({ text }) => text), [redrawAnswer]);
+      await eventually(table.art, (art) => art.status === "ready" && art.version !== initial.version, "human redraw");
+      await table.stop();
+      const [, rendered] = await assertAttempts(root, 2);
+      assert.ok(rendered?.redrawBriefOnStdin && rendered.publicAtLaunch);
+      assert.ok(!rendered.hasPrivateDetail && !rendered.hasIncidentalDetail && !rendered.sceneOnStdin,
+        "The renderer received NPC information or transcript prose outside the dedicated brief");
+    });
+  }, 35_000);
+
+  for (const mode of ["off", "art action omitted", "oversized brief", "blank brief", "failed render", "rejected answer"] as const) {
+    linuxTest(`Ask GM keeps artwork optional: ${mode}`, async () => {
+      await withPlayingFixture(async (root, table) => {
+        if (mode !== "off") await optIn(table);
+        const baseline = await table.art();
+        const player = await table.open();
+        if (mode === "failed render") await setControl(root, { ...subscribed, output: "failure" });
+        const { before, after } = await player.turn("redraw", (request, input) => {
+          if (mode === "off") assert.doesNotMatch(input, /\bupdate_scene_art\b/);
+          if (mode === "art action omitted") return [answer(request)];
+          const brief = mode === "oversized brief" ? "x".repeat(2401) : mode === "blank brief" ? "  " : redrawBrief;
+          return [
+            answer(request),
+            selectScene(brief),
+            ...(mode === "rejected answer" ? [{ name: "advance_scene" } as const] : []),
+          ];
+        }, { kind: "ask_gm", text: redrawQuestion });
+        assert.equal(after.sceneRevision, before.sceneRevision);
+        if (mode === "rejected answer") {
+          assert.equal(after.floor, "paused");
+          assert.deepEqual(after.transcript, before.transcript, "A rolled-back answer must not authorize artwork");
+        } else {
+          assert.equal(after.floor, "human", after.pauseReason);
+          assert.equal(after.transcript.at(-1)?.text, redrawAnswer);
+        }
+        if (mode === "failed render") {
+          await eventually(table.art, (art) => art.status === "failed", "optional render failure");
+          assert.deepEqual(await player.snapshot(), after, "An artwork error changed the player's turn");
+        } else {
+          assert.deepEqual(await table.art(), baseline);
+        }
+        await table.stop();
+        await assertAttempts(root, mode === "off" ? 0 : mode === "failed render" ? 2 : 1);
+      });
+    }, 30_000);
+  }
 
   linuxTest("a valid GM art action does not disrupt gameplay or probe Codex while opted out", async () => {
     await withPlayingFixture(async (root, table) => {
