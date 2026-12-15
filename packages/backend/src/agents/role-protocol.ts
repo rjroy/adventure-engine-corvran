@@ -84,6 +84,9 @@ export function characterTurn(input: unknown): TableOperation[] {
   if (calls.some(({ name }) => worldMemoryTools.some((tool) => tool === name))) {
     throw new Error("World memory operations are only available in GM batches");
   }
+  if (calls.some(({ name }) => name === "roll_dice")) {
+    throw new Error("Auxiliary dice are only available in GM batches");
+  }
   return calls;
 }
 

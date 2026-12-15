@@ -1,13 +1,14 @@
 import { PlayerCommandSchema, type PlayerCommand } from "@corvran/shared";
 import { z } from "zod";
 import type { OpenCodeProvider } from "../agents/opencode";
-import type { Store } from "../storage";
+import type { Json, Store } from "../storage";
 import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
+import { diceRollRecord } from "../table/dice";
 import { openCast, type SceneArtSelection } from "./cast";
 import { continuityAfterTurn, loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
 import { humanView, playerFeed } from "./player";
 
-export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll"> & {
+export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll" | "durableDiceRoll"> & {
   adventureID: string;
   store: Store;
   sceneArtwork?: {
@@ -24,6 +25,12 @@ export interface GameTable extends Pick<Table, "inspect" | "humanView" | "system
 }
 
 const conflict = { ok: false, reason: "Command conflicts with the current game" } as const;
+// Native check operation IDs are Table-generated decimal IDs, including in
+// existing saves. Never pass a GM-controlled ID to that namespace.
+const auxiliaryDicePrefix = "roll_dice:";
+// JSON encoding preserves IDs containing NULs or lone surrogates as text
+// without depending on SQLite's handling of those characters.
+const auxiliaryDiceKey = (id: string) => auxiliaryDicePrefix + JSON.stringify(id);
 
 /** The caller owns the exclusive store. Manual stepping and the player-driven
  * pump share the same durable boundaries, never two independent schedulers. */
@@ -53,8 +60,45 @@ export async function openGame(options: OpenGameOptions) {
     });
     return result;
   }
+
+  async function saveRoll<T extends Json>(
+    requestId: string, operationId: string, produce: () => T, parse: (saved: Json) => T, authorize: () => void,
+  ): Promise<T> {
+    const result = await serialize(async () => {
+      authorize();
+      // A throwing producer (e.g. an ended activation or the refusal probe)
+      // does not write anything. Preserve its error without poisoning the writer.
+      let skipped: { error: unknown } | undefined;
+      try {
+        const saved = await store.once(requestId, operationId, () => {
+          try {
+            return produce();
+          } catch (error) {
+            skipped = { error };
+            throw error;
+          }
+        });
+        return { value: parse(saved) };
+      } catch (error) {
+        if (skipped && skipped.error === error) return skipped;
+        throw error;
+      }
+    });
+    if ("error" in result) throw result.error;
+    return result.value;
+  }
+
   const cast = provider && openCast(
-    provider, adventureID, () => committed, (progress) => { staged = progress; }, sceneArtwork?.enabled,
+    provider, adventureID, () => committed, (progress) => { staged = progress; },
+    async (requestId) => {
+      const operations = await store.operations(requestId);
+      return operations.filter(({ id }) => id.startsWith(auxiliaryDicePrefix)).map(({ id, result }) => {
+        const roll = diceRollRecord.parse(result);
+        if (id !== auxiliaryDiceKey(roll.id)) throw new Error("Incorrect journaled dice roll ID");
+        return roll;
+      });
+    },
+    sceneArtwork?.enabled,
   );
   const runtime = {
     runAgent: cast && (async (turn: Activation) => {
@@ -73,36 +117,23 @@ export async function openGame(options: OpenGameOptions) {
       // Snapshot only the complete work at this boundary.
       if (event.budgetPause) staged = structuredClone(staged);
     },
-    async durableRoll(requestId: string, checkId: string, produce: () => number[]) {
-      const result = await serialize(async () => {
+    durableRoll(requestId: string, checkId: string, produce: () => number[]) {
+      return saveRoll(requestId, checkId, produce, (saved) => z.array(z.number().finite()).parse(saved), () => {
         const request = committed.state.pending[0];
         if (request?.id !== requestId || request.intent.kind !== "check_response"
           || request.intent.id !== checkId || request.intent.choice !== "accept") {
           throw new Error("Roll does not belong to a committed acceptance");
         }
-        // Table probes for an existing draw before refusing. A throwing
-        // producer means no storage mutation took place. Return that exact
-        // exception to Table without poisoning the serialized writer.
-        let skipped: { error: unknown } | undefined;
-        try {
-          const saved = await store.once(requestId, checkId, () => {
-            try {
-              return produce();
-            } catch (error) {
-              skipped = { error };
-              throw error;
-            }
-          });
-          return z.array(z.number().finite()).parse(saved);
-        } catch (error) {
-          if (skipped && skipped.error === error) return skipped;
-          throw error;
+      });
+    },
+    durableDiceRoll(requestId, rollId, produce) {
+      return saveRoll(requestId, auxiliaryDiceKey(rollId), produce, (saved) => diceRollRecord.parse(saved), () => {
+        if (committed.state.pending[0]?.id !== requestId) {
+          throw new Error("Dice roll does not belong to the committed request");
         }
       });
-      if (!Array.isArray(result)) throw result.error;
-      return result;
     },
-  };
+  } satisfies Partial<OpenTableOptions>;
   const human = options.participants.find((p) => p.controller === "human");
   if (!human) throw new Error("Missing configured human");
   const humanId = human.id;

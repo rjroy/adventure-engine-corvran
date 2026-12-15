@@ -34,7 +34,7 @@ Use `offer_check` on the character's action or negotiation request. Include the 
 
 For example, an offer at difficulty 14 might read: “Use Scarred Veteran at +2. On failure, the guard hears the drawer.” If Hope is 9 and Fear is 4, the total is 15.
 
-The current Table does not implement Hope rerolls. Calling `roll_check` again for the same offer returns its existing receipt; it never spends Hope or draws again.
+The current Table does not implement Hope rerolls. Calling `roll_check` again for the same offer returns its existing receipt; it never spends Hope or draws again. Use `roll_dice` only for a separate effect that calls for its own dice, not to redraw a Hope or Fear die.
 
 After every roll, compare the hope and fear die values to determine the outcome type: "Hope die 9, Fear die 4, total 15 vs difficulty 14. Success with Hope."
 

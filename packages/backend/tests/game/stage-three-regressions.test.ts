@@ -752,6 +752,205 @@ linuxTest("GAME-04: an admitted Apocrypha acceptance can adjudicate after receiv
   });
 }, timeout);
 
+linuxTest("BTR-01: a durable damage roll remains playable after a replacement search and provider failure", () =>
+  adventure(async (root) => {
+    const outputTokens = 512;
+    const contextTokens = 4_250;
+    const cast = scriptedProvider({ contextTokens, outputTokens });
+    let draws = 0;
+    const limits = { toolCallBudget: 2, random: () => { draws++; return 0.9999; } };
+    const longSearch = { name: "search_world", query: "查".repeat(200) } as const;
+    const shortSearch = { name: "search_world", query: "hinge" } as const;
+    const damage = {
+      name: "roll_dice", id: "damage", groups: [
+        { count: 4, sides: 1000, label: "Impact", modifier: 3 },
+        { count: 4, sides: 1000, label: "Sparks", modifier: -2 },
+        { count: 4, sides: 1000, label: "Debris", modifier: 0 },
+      ],
+    } satisfies Tool;
+    const observation = "The cabinet door breaks open.";
+    const diceReceipt = z.object({
+      id: z.string(),
+      groups: z.array(z.object({ faces: z.array(z.number()), total: z.number() }).passthrough()),
+      total: z.number(),
+    }).passthrough();
+    const prompt = z.object({
+      results: z.array(z.object({
+        call: z.object({ name: z.string(), query: z.string().optional() }),
+        result: z.object({ diceRoll: diceReceipt.optional() }),
+      })),
+    });
+    function results(input: string, bytes: number) {
+      assert.ok(bytes + outputTokens <= contextTokens, "the real provider request must fit its context");
+      return prompt.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1))).results;
+    }
+
+    const id = await play(root, cast.provider, async ({ table, store, player }) => {
+      const id = await request(table, "strike-cabinet", { kind: "perform_action", text: "I strike the cabinet." });
+      await cast.turn(table, "gm", (tool, input, bytes) => {
+        assert.equal(tool, "gm_turn");
+        const read = results(input, bytes).find(({ call }) => call.name === "search_world");
+        if (!read) return completion(tool, [longSearch]);
+        assert.deepEqual(read.call, longSearch);
+        // Only the search should survive the pause, not this over-budget draft.
+        return completion(tool, [
+          { name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }] },
+          { name: "handoff" },
+        ]);
+      });
+      assert.equal(table.humanView().floor, "paused");
+      assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
+      const checkpoint = await store.restoreCheckpoint();
+      const saved = z.object({ progress: z.object({ reads: z.array(z.unknown()) }) }).parse(checkpoint?.state);
+      assert.deepEqual(saved.progress.reads, [longSearch]);
+      assert.deepEqual((await player.snapshot()).transcript, []);
+      assert.deepEqual(await store.operations(id), []);
+      return id;
+    }, limits);
+
+    const interrupted = await play(root, cast.provider, async ({ table, store, player }) => {
+      await table.resume();
+      let received: z.infer<typeof diceReceipt> | undefined;
+      await cast.turn(table, "gm", (tool, input, bytes) => {
+        assert.equal(tool, "gm_turn");
+        const batch = results(input, bytes);
+        const read = batch.find(({ call }) => call.name === "search_world");
+        const roll = batch.find(({ call }) => call.name === "roll_dice")?.result.diceRoll;
+        if (!roll) {
+          assert.deepEqual(read?.call, longSearch, "the first resume must replay the long checkpointed search");
+          return completion(tool, [shortSearch, damage]);
+        }
+        assert.deepEqual(read?.call, shortSearch, "the provider must see the replacement search with the committed dice");
+        received = roll;
+        return new Response(null, { status: 503 });
+      });
+      assert.ok(received, `the provider must fail after the GM sees dice; drew ${draws}, pause: ${table.humanView().pauseReason}`);
+      assert.equal(received.id, damage.id);
+      assert.deepEqual(received.groups.map(({ faces }) => faces), damage.groups.map(() => Array<number>(4).fill(1000)));
+      assert.equal(received.total, 12_001);
+      assert.equal(draws, 12);
+      assert.equal(table.humanView().floor, "paused");
+      assert.deepEqual((await player.snapshot()).transcript, []);
+      assert.deepEqual((await store.pending()).map((work) => work.id), [id]);
+      const operations = await store.operations(id);
+      assert.equal(operations.length, 1, "the roll must be in the real operation journal");
+      return { received, operations };
+    }, limits);
+
+    const attempts: { calls: number; pauseReason?: string }[] = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const finished = await play(root, cast.provider, async ({ table, store, player }) => {
+        assert.equal(table.humanView().floor, "paused");
+        await table.resume();
+        let calls = 0;
+        await cast.turn(table, "gm", (tool, input, bytes) => {
+          calls++;
+          assert.equal(tool, "gm_turn");
+          const roll = results(input, bytes).find(({ call }) => call.name === "roll_dice")?.result.diceRoll;
+          assert.deepEqual(roll, interrupted.received, "the resumed GM must get the same dice without asking to roll");
+          return completion(tool, [{ name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }] }]);
+        });
+        assert.equal(draws, 12, "resuming cannot draw new dice");
+        assert.deepEqual(await store.operations(id), interrupted.operations);
+        const snapshot = await player.snapshot();
+        attempts.push({ calls, pauseReason: table.humanView().pauseReason });
+        if (snapshot.floor === "paused") return false;
+        assert.ok(calls > 0);
+        assert.equal(snapshot.floor, "human");
+        assert.deepEqual(snapshot.transcript.map(({ text }) => text), [observation]);
+        assert.deepEqual(await store.pending(), []);
+        return true;
+      }, limits);
+      if (finished) return;
+    }
+    assert.fail(`the durable roll stranded the pending turn across two reopens: ${JSON.stringify(attempts)}`);
+  }), timeout);
+
+linuxTest("a live world page leaves room for both auxiliary dice and the accepted check", () =>
+  adventure(async (root) => {
+    const contextTokens = 5_700;
+    const outputTokens = 512;
+    const cast = scriptedProvider({ contextTokens, outputTokens });
+    const nativeDice = Array.from({ length: 6 }, (_, index) => ({ label: `glyph-${index + 1}`, sides: 10 }));
+    let draws = 0;
+    const system = await diceSystem(root, () => { draws++; return 0.5; }, nativeDice);
+    const heading = "Cabinet ledger";
+    const note = `${heading}: the hinge is brass.\n${"記".repeat(1_200)}`;
+    const damage = {
+      name: "roll_dice", id: "splinter-damage", groups: [{ count: 2, sides: 6, modifier: 3 }],
+    } satisfies Tool;
+    const observation = "The latch gives and brass splinters fly.";
+    const prompt = z.object({
+      results: z.array(z.object({
+        call: z.object({ name: z.string() }),
+        result: z.object({
+          matches: z.array(z.object({ id: z.string() })).optional(),
+          text: z.string().optional(),
+          nextOffset: z.number().optional(),
+          diceRoll: z.object({
+            id: z.string(), groups: z.array(z.object({ faces: z.array(z.number()) })), total: z.number(),
+          }).optional(),
+          roll: z.object({ check: z.string(), dice: z.array(z.object({ label: z.string(), value: z.number() })) }).optional(),
+        }),
+      })),
+    });
+
+    await play(root, cast.provider, async (game) => {
+      const { table, player, store } = game;
+      await request(table, "file-cabinet-ledger", { kind: "wait" });
+      await cast.batch(table, "gm_turn", [{ name: "update_world", text: note }, { name: "handoff" }]);
+      const { check, acceptance } = await acceptedCheck(game, cast);
+      assert.equal(draws, 0);
+
+      const rounds: string[] = [];
+      await cast.turn(table, "gm", (tool, input, bytes) => {
+        assert.ok(bytes + outputTokens <= contextTokens, "each provider request must fit the narrow model context");
+        if (tool === "save_continuity") return completion(tool, "The ledger describes the cabinet hinge.");
+        assert.equal(tool, "gm_turn");
+        const { results } = prompt.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1)));
+        const byTool = (name: string) => results.find(({ call }) => call.name === name)?.result;
+        const page = byTool("read_world");
+        if (!page) {
+          const search = byTool("search_world");
+          if (!search) {
+            rounds.push("search");
+            return completion(tool, [{ name: "search_world", query: heading }]);
+          }
+          const id = search.matches?.[0]?.id;
+          assert.ok(id, "the search must locate the test-owned world note");
+          rounds.push("mixed query");
+          return completion(tool, [{ name: "read_world", id }, damage]);
+        }
+        assert.ok(typeof page.text === "string", "the world read must have page text");
+        assert.ok(page.text.startsWith(heading));
+        assert.ok(page.nextOffset !== undefined, "the world read must have a continuation");
+        assert.equal(page.nextOffset, page.text.length);
+        assert.equal(page.text, note.slice(0, page.nextOffset));
+        assert.ok(page.nextOffset < note.length, "the world read must be a partial page");
+        assert.deepEqual(byTool("roll_dice")?.diceRoll, { id: damage.id, groups: [{ faces: [4, 4] }], total: 11 });
+        const rolled = byTool("roll_check")?.roll;
+        if (!rolled) {
+          rounds.push("auxiliary receipt");
+          return completion(tool, [{ name: "roll_check", id: check }]);
+        }
+        assert.deepEqual(rolled, { check, dice: nativeDice.map(({ label }) => ({ label, value: 6 })) });
+        rounds.push("both receipts");
+        return completion(tool, [{
+          name: "adjudicate", request: acceptance, observations: [{ to: "kael", text: observation }],
+        }]);
+      });
+
+      assert.deepEqual(rounds, ["search", "mixed query", "auxiliary receipt", "both receipts"],
+        `expected the mixed read and both dice receipts; drew ${draws}, pause: ${table.humanView().pauseReason}`);
+      assert.equal(draws, 2 + nativeDice.length, "the engine must draw each auxiliary and native die once");
+      assert.equal((await store.operations(acceptance)).length, 2);
+      assert.deepEqual(await store.pending(), []);
+      const snapshot = await player.snapshot();
+      assert.equal(snapshot.floor, "human");
+      assert.equal(snapshot.transcript.at(-1)?.text, observation);
+    }, system);
+  }), timeout);
+
 const narrowContext = 4_096;
 const reservedOutput = 512;
 const reflectionGlyphs = Array.from({ length: 480 }, (_, index) =>

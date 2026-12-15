@@ -61,6 +61,18 @@ export const privateMemoryTools = ["remember", "recall", "search_memory", "read_
 export const worldMemoryTools = ["search_world", "read_world", "update_world"] as const;
 const offset = z.number().int().nonnegative().safe().optional();
 
+export const diceRollId = text.max(64);
+export const diceModifier = z.number().int().min(-1000).max(1000);
+export const diceGroup = z.strictObject({
+  count: z.number().int().min(1).max(20),
+  sides: z.number().int().min(2).max(1000),
+  label: text.max(64).optional(),
+  modifier: diceModifier.optional(),
+});
+const diceGroups = z.array(diceGroup).min(1).max(8).refine(
+  (groups) => groups.reduce((count, group) => count + group.count, 0) <= 64, "At most 64 dice per roll",
+);
+
 export const tableTool = z.discriminatedUnion("name", [
   targetedText.extend({ name: z.literal("observe") }),
   sceneArtTool,
@@ -90,6 +102,7 @@ export const tableTool = z.discriminatedUnion("name", [
   z.strictObject({ name: z.literal("system_reference"), id }),
   z.strictObject({ name: z.literal("offer_check"), request: id, difficulty: z.number().int().positive(), stakes: text }),
   z.strictObject({ name: z.literal("roll_check"), id }),
+  z.strictObject({ name: z.literal("roll_dice"), id: diceRollId, groups: diceGroups }),
   z.strictObject({ name: z.literal("ask_gm"), question: text }),
   z.strictObject({ name: z.literal("narrate"), text }),
 ]);

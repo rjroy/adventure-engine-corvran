@@ -115,8 +115,7 @@ export const openTable: OpenTable = async ({ system, scripts, random, activation
         const view = table.systemView(actor);
         return Promise.resolve({
           introduction: view.introduction,
-          // The fixture uses "roll_dice" as its name for the dice capability.
-          tools: view.tools.map((tool) => tool === "roll_check" ? "roll_dice" : tool),
+          tools: view.tools,
           reference(kind) { return Promise.resolve(view.reference(kind)); },
         });
       },

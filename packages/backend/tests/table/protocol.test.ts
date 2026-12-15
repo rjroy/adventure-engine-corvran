@@ -22,6 +22,7 @@ const tools: readonly Tool[] = [
   { name: "system_reference", id: "rules" },
   { name: "offer_check", request: "request", difficulty: 14, stakes: "The guard hears you." },
   { name: "roll_check", id: "check" },
+  { name: "roll_dice", id: "damage", groups: [{ count: 2, sides: 6, label: "Damage", modifier: 3 }] },
 ];
 
 test("every Table tool rejects unexpected fields instead of silently stripping them", () => {
