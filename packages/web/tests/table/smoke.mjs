@@ -474,7 +474,8 @@ async function exercisePausedSave(page, fixture, origin) {
 
 async function exercisePauseFromComposer(page, fixture, origin) {
   const snapshotUrl = `${origin}/api/player/snapshot`;
-  const pause = page.getByRole("button", { name: "Pause", exact: true });
+  const header = page.locator("header").filter({ has: page.getByRole("heading", { name: "The Table", exact: true }) });
+  const pause = header.getByRole("button", { name: "Pause", exact: true });
   const resume = page.getByRole("button", { name: "Resume", exact: true });
   const send = page.getByRole("button", { name: /^(send|submit)$/i });
   const entries = page.getByRole("region", { name: /transcript/i }).getByRole("listitem");
@@ -494,8 +495,7 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   await page.getByRole("textbox", { name: /message|intent/i }).fill(question);
   await send.evaluate((button) => button.scrollIntoView({ block: "center" }));
   await expect(send).toBeInViewport({ ratio: 0.9 });
-  await expect(pause).toBeVisible();
-  await expect(pause, "UI-01: start at the composer, outside the playback controls").not.toBeInViewport();
+  await expect(pause, "UI-01: playback controls belong to the Table header").toBeEnabled();
 
   const [receipt] = await Promise.all([
     page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),

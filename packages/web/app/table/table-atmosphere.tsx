@@ -2,20 +2,16 @@
 
 import type { LibraryArt } from "@corvran/shared";
 import { useEffect, useState } from "react";
-import { Artwork, artStatus } from "../library/artwork";
+import { Artwork } from "../library/artwork";
 import { readLibrary } from "../library/service";
 import styles from "./table.module.css";
 
-export function TableAtmosphere({ adventureId, latestDeliveryId, redrawDisabled, onRedraw }: {
-  adventureId: string;
-  latestDeliveryId: string | null;
-  redrawDisabled: boolean;
-  onRedraw: () => void;
-}) {
+export function useSceneArtwork(adventureId: string | undefined, latestDeliveryId: string | null) {
   const [reading, setReading] = useState<{ art: LibraryArt | null; checkedAfter: string | null } | null>(null);
   // Observations and private answers can both queue artwork between polls.
   // Require a reading after the latest delivery before allowing another redraw.
   useEffect(() => {
+    if (!adventureId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
 
@@ -43,31 +39,14 @@ export function TableAtmosphere({ adventureId, latestDeliveryId, redrawDisabled,
     };
   }, [adventureId, latestDeliveryId]);
 
-  if (!reading?.art?.enabled) return null;
-  const { art, checkedAfter } = reading;
-  const checkingArt = checkedAfter !== latestDeliveryId;
-  const disabled = redrawDisabled || checkingArt || art.status === "pending";
+  const art = adventureId && reading?.art?.enabled ? reading.art : null;
+  return { art, checkingArt: !!art && reading?.checkedAfter !== latestDeliveryId };
+}
+
+export function TableAtmosphere({ adventureId, art }: { adventureId: string; art: LibraryArt }) {
   return (
-    <>
-      {art.version && (
-        <div className={styles.atmosphere} aria-hidden="true">
-          <Artwork id={adventureId} art={art} sizes="100vw" />
-        </div>
-      )}
-      <div className={styles.atmosphereActions}>
-        <p role="status" id="table-artwork-status" className={styles.atmosphereStatus}>
-          {checkingArt ? "Checking artwork…" : artStatus[art.status]}
-        </p>
-        <button
-          type="button"
-          className={styles.quietButton}
-          aria-describedby="table-artwork-status"
-          aria-disabled={disabled}
-          onClick={() => { if (!disabled) onRedraw(); }}
-        >
-          Redraw scene
-        </button>
-      </div>
-    </>
+    <div className={styles.atmosphere} aria-hidden="true">
+      <Artwork id={adventureId} art={art} sizes="(min-width: 60rem) and (min-aspect-ratio: 5/4) 38vw, 100vw" />
+    </div>
   );
 }

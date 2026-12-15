@@ -3,6 +3,13 @@
   isolation: isolate;
   min-height: 100dvh;
   background: linear-gradient(155deg, var(--bg-elevated), var(--bg-base) 34rem);
+  color-scheme: dark;
+}
+
+.page[data-playing] {
+  display: flex;
+  flex-direction: column;
+  block-size: 100dvh;
 }
 
 .page[data-selected] {
@@ -15,45 +22,47 @@
 }
 
 .atmosphere {
-  position: absolute;
-  inset: 5.5rem 0 auto;
-  height: clamp(18rem, 49vw, 34rem);
-  z-index: -1;
-  opacity: .22;
-  mask-image: linear-gradient(#000 5%, #000 24%, transparent);
-  pointer-events: none;
-}
-
-.atmosphereActions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.375rem 0.75rem;
-  margin-bottom: .75rem;
+  grid-area: art;
+  position: relative;
+  block-size: clamp(4.5rem, 17dvh, 17rem);
+  margin-block-end: .75rem;
+  border: 1px solid var(--accent-border);
+  border-radius: .35rem;
+  overflow: hidden;
+  background: var(--bg-surface);
 }
 
 .atmosphereStatus {
-  font-size: .9rem;
-  color: var(--text-secondary);
+  font-size: .875rem;
+  color: var(--accent-hover);
+}
+
+.headerNotes {
+  grid-column: 1 / -1;
+}
+
+.headerNotes:has(p:not(:empty), .notice) {
+  margin-block-start: .15rem;
+  padding-block-start: .35rem;
+  border-top: 1px solid var(--accent-border);
 }
 
 .header {
-  min-height: 5.5rem;
-  padding: 0.875rem max(1.25rem, env(safe-area-inset-right)) 0.875rem max(1.25rem, env(safe-area-inset-left));
+  flex: none;
+  padding: 0.625rem max(1.25rem, env(safe-area-inset-right)) 0.625rem max(1.25rem, env(safe-area-inset-left));
   border-bottom: 1px solid var(--accent-border);
   background: var(--bg-surface);
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.625rem 2rem;
+  column-gap: clamp(.65rem, 2vw, 1.85rem);
 }
 
 .identity,
 .headerActions,
+.headerPlayback,
 .journalHeading,
 .chapter,
-.rail,
 .composeActions {
   display: flex;
   align-items: center;
@@ -61,20 +70,24 @@
 }
 
 .identity,
-.headerActions {
+.headerActions,
+.headerPlayback {
   min-width: 0;
 }
 
-.headerActions {
+.headerActions,
+.headerPlayback {
   flex-wrap: wrap;
+  gap: .35rem .55rem;
 }
+
+.headerActions { justify-content: end; }
 
 .mark {
   flex: none;
   margin-right: 0.125rem;
 }
 
-.eyebrow,
 .entryLabel {
   color: var(--accent-hover);
   font-size: 0.75rem;
@@ -93,11 +106,13 @@
 }
 
 .header h1 {
-  font-size: clamp(1.75rem, 4vw, 2.35rem);
+  font-size: clamp(1.55rem, 3vw, 2.1rem);
 }
 
 .character {
   color: var(--text-secondary);
+  font-size: .875rem;
+  line-height: 1.35;
   overflow-wrap: anywhere;
 }
 
@@ -121,15 +136,60 @@
   margin-inline: auto;
 }
 
+.page[data-playing] .workspace {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  align-items: stretch;
+  padding-block: clamp(.6rem, 1.7dvh, 1.35rem) max(.4rem, env(safe-area-inset-bottom));
+  overflow: auto;
+}
+
+.page[data-playing] .play {
+  display: grid;
+  grid-template-rows: minmax(min-content, 1fr) auto;
+  container-type: inline-size;
+}
+
+.play[data-art] { max-width: none; }
+
+.stage {
+  display: grid;
+  min-inline-size: 0;
+  grid-template-areas: "transcript" "controls";
+  grid-template-rows: minmax(7rem, 1fr) auto;
+}
+
+.stage[data-art] {
+  grid-template-areas: "art" "transcript" "controls";
+  grid-template-rows: auto minmax(7rem, 1fr) auto;
+}
+
+.transcript {
+  grid-area: transcript;
+  min-block-size: 0;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.stage .controls {
+  grid-area: controls;
+  min-inline-size: 0;
+  padding: clamp(.55rem, 1.4vw, 1rem);
+}
+
 .chapter,
-.rail,
 .journalHeading {
   justify-content: space-between;
   flex-wrap: wrap;
 }
 
 .chapter {
-  margin-bottom: 0.625rem;
+  flex: none;
+  gap: .15rem .65rem;
+  margin-bottom: .15rem;
+  border-bottom: 1px solid var(--accent-border);
 }
 
 .chapter h2,
@@ -138,11 +198,15 @@
 }
 
 .storyScroll {
-  min-height: 8rem;
-  max-height: clamp(14rem, 47dvh, 38rem);
+  flex: 1;
+  min-height: 0;
+  /* The transcript track gets its size from the viewport, not its entries. */
+  contain: size;
   overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 0.75rem 0.625rem 1.25rem 0;
+  padding: .6rem .65rem .85rem .2rem;
 }
 
 .story {
@@ -210,23 +274,16 @@
   padding: 0.625rem 0.875rem;
 }
 
-.playback[data-attention="true"] {
-  background: var(--accent-dim);
-  border-color: var(--accent);
-}
-
 .floor {
-  font-size: 1.0625rem;
+  font-size: 1rem;
   font-weight: 650;
 }
 
-.playback[data-attention="true"] .floor {
-  color: var(--text-primary);
-  font: 400 1.375rem/1.2 var(--font-serif);
+.headerPlayback[data-attention="true"] .floor {
+  color: var(--accent-hover);
 }
 
 .pauseReason {
-  margin-block-start: 0.375rem;
   color: var(--text-primary);
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -246,7 +303,6 @@
 }
 
 .check + .composer,
-.characterDetails,
 .journal form {
   margin-top: 0.875rem;
 }
@@ -274,11 +330,32 @@
   font-weight: 650;
 }
 
+.composer {
+  grid-template-areas: "modes label" "hint hint" "input input" "actions actions";
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .35rem .75rem;
+}
+
+.composer > .modes { grid-area: modes; }
+.composer > label { grid-area: label; }
+.composer > .hint { grid-area: hint; }
+.composer > textarea { grid-area: input; }
+.composer > .composeActions { grid-area: actions; }
+
+.modes legend {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .modes > div {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
-  margin-top: 0.375rem;
 }
 
 .mode {
@@ -361,6 +438,8 @@
   resize: vertical;
 }
 
+.composer > textarea { min-height: 4rem; max-height: max(5rem, 22dvh); }
+
 .page :is(button, textarea, summary, a, [tabindex]):focus-visible,
 .mode input:focus-visible + span {
   outline: 2px solid var(--accent-hover);
@@ -373,7 +452,6 @@
   line-height: 1.45;
 }
 
-.playback > .hint,
 .check > * + * {
   margin-top: 0.5rem;
 }
@@ -407,6 +485,11 @@
   margin-top: 0.5rem;
 }
 
+.headerNotes > .feedback p:not(:empty),
+.headerNotes > .notice {
+  margin-block-start: .25rem;
+}
+
 .check {
   padding: 0.875rem;
   border: 1px solid var(--tool-accent-border);
@@ -417,8 +500,17 @@
   font-size: 1.25rem;
 }
 
-.characterDetails {
-  border-top: 1px solid var(--accent-border);
+.reference {
+  display: flex;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  padding-inline: .2rem;
+}
+
+.characterDetails[open] {
+  flex-basis: 100%;
+  padding-block-end: 1rem;
 }
 
 .characterDetails summary {
@@ -444,6 +536,10 @@
   flex: 0 1 23rem;
   min-width: 0;
   border-top: 2px solid var(--accent);
+  align-self: start;
+  max-block-size: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .journal h3 {
@@ -466,14 +562,41 @@
   white-space: pre-wrap;
 }
 
-@media (max-width: 54rem) {
-  .workspace {
-    display: block;
-  }
+@media (min-aspect-ratio: 5/4) {
+  @container (min-width: 57rem) {
+    .stage[data-art] {
+      grid-template-areas: "art transcript" "art controls";
+      grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr);
+      grid-template-rows: minmax(8rem, 1fr) auto;
+      gap: 0 clamp(1.25rem, 3vw, 3rem);
+    }
 
+    .stage[data-art] .atmosphere {
+      align-self: center;
+      block-size: auto;
+      aspect-ratio: 4 / 3;
+      margin-block-end: 0;
+    }
+
+    .stage[data-art] + .reference {
+      padding-inline-start: calc((100% - clamp(1.25rem, 3vw, 3rem)) * .425 + clamp(1.25rem, 3vw, 3rem));
+    }
+  }
+}
+
+@media (max-width: 64rem) {
+  .header { grid-template-columns: minmax(0, 1fr) auto; }
+  .headerPlayback { grid-column: 1 / -1; margin-block-start: .45rem; }
+}
+
+@media (max-width: 54rem) {
+  .page[data-playing] .workspace[data-journal] { display: block; }
+  .workspace[data-journal] .play { min-block-size: 100%; }
   .journal {
     max-width: 45rem;
     margin: 1.25rem auto 0;
+    max-block-size: none;
+    overflow: visible;
   }
 }
 
@@ -482,9 +605,53 @@
     padding-inline: max(0.875rem, env(safe-area-inset-left)) max(0.875rem, env(safe-area-inset-right));
   }
 
+  .header .quietButton, .header .primaryButton { padding-inline: .65rem; }
+  .identity { gap: .4rem; }
+  .mark { width: 1.9rem; height: 1.9rem; }
   .workspace {
     padding-inline: 0.875rem;
   }
+}
+
+@media (max-width: 30rem) and (max-height: 36rem),
+  (orientation: landscape) and (max-width: 64rem) and (max-height: 29rem) {
+  .stage, .stage[data-art] { grid-template-rows: minmax(7.25rem, 1fr) auto; }
+
+  .stage[data-art] {
+    grid-template-areas: "art transcript" "controls controls";
+    grid-template-columns: clamp(3.25rem, 23vw, 5.5rem) minmax(0, 1fr);
+    column-gap: .55rem;
+  }
+
+  .stage[data-art] .atmosphere {
+    align-self: stretch;
+    block-size: auto;
+    aspect-ratio: auto;
+    margin-block-end: .55rem;
+  }
+
+  .stage[data-art] + .reference { padding-inline-start: .2rem; }
+  .chapter h2 { font-size: 1.2rem; }
+  .chapter .quietButton { padding-inline: .45rem; }
+  .storyScroll { padding-block-end: .35rem; }
+}
+
+@media (orientation: landscape) and (min-width: 39rem) and (max-width: 64rem) and (max-height: 29rem) {
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .2rem .65rem;
+    padding-block: .4rem;
+  }
+
+  .header .identity { flex: 1 1 auto; }
+  .headerPlayback { margin-block-start: 0; }
+  .headerNotes { flex: 0 0 100%; min-inline-size: 0; }
+  .header .quietButton, .header .primaryButton { padding-inline: .65rem; }
+  .workspace { padding-inline: max(1.25rem, env(safe-area-inset-left)) max(1.25rem, env(safe-area-inset-right)); }
+  .stage[data-art] { grid-template-columns: clamp(8rem, 28vw, 18rem) minmax(0, 1fr); }
+  .stage .controls { padding-block: .45rem; }
+  .composer > textarea { padding-block: .45rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
