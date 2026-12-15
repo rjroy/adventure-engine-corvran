@@ -4,7 +4,7 @@ import { TemporaryProviderUnavailable } from "../activation-pause";
 const httpFailureStatus = z.number().int().min(400).max(599);
 export const providerDiagnostic = z.strictObject({
   providerCategory: z.enum([
-    "auth", "content_filter", "generation_failed", "http_error", "invalid_request", "invalid_tool_output",
+    "auth", "content_filter", "http_error", "invalid_request", "invalid_tool_output",
     "missing_tool_output", "output_limit", "provider_unavailable", "quota", "rate_limit", "stream_error",
     "subscription_limit", "timeout", "transport",
   ]),
@@ -59,7 +59,7 @@ export function providerSessionFailure(type: string, status?: number): ProviderD
   return http;
 }
 
-export function providerFailureDetails(error: unknown): { providerCategory: string; providerStatus?: number } {
+export function providerFailureDetails(error: unknown): ProviderDiagnostic | undefined {
   if (error instanceof ProviderFailure) {
     const parsed = providerDiagnostic.safeParse(error.diagnostic);
     if (parsed.success) return parsed.data;
@@ -67,8 +67,4 @@ export function providerFailureDetails(error: unknown): { providerCategory: stri
   if (error instanceof TemporaryProviderUnavailable) {
     return { providerCategory: "provider_unavailable", providerStatus: 503 };
   }
-  if (error instanceof DOMException && error.name === "TimeoutError") {
-    return { providerCategory: "timeout" };
-  }
-  return { providerCategory: "generation_failed" };
 }

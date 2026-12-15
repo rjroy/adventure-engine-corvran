@@ -83,7 +83,7 @@ async function prepareSandbox(tmp, webStderr = []) {
           const authority = process.env.TABLE_PLAYER_AUTHORITY ?? new URL(process.env.TABLE_BROWSER_ORIGIN).host;
           if (req.headers.host !== authority) return res.writeHead(403).end();
         }
-        const catalog = JSON.stringify({ adventures: [], systems: [], legacy: [], draft: null });
+        const catalog = JSON.stringify({ adventures: [], systems: [], draft: null });
         res.writeHead(paths.includes(req.url) ? 200 : 404, { "Content-Type": "application/json" }).end(catalog);
       });
       if (role === "daemon") server.listen(socketPath);
@@ -255,34 +255,16 @@ test("./play strips ambient secrets from the Bun probe, daemon, and web environm
   });
 });
 
-test("./play relays only allowlisted import diagnostics from Next stderr", async () => {
-  const event = {
-    event: "library.import.proxy_failed", importId: "1e3fa83b-50c7-4a09-8add-7f155359629c",
-    stage: "proxy", reason: "proxy_timeout", elapsedMs: 1_830_000,
-  };
-  const cancelled = {
-    ...event, event: "library.import.proxy_cancelled", reason: "request_aborted",
-    importId: "413d19ae-75c6-433b-8d70-c426b0594530", elapsedMs: 173,
-  };
-  const prefixed = (value) => `[table-web] ${JSON.stringify(value)}`;
+test("./play keeps private web server stderr out of launcher output", async () => {
   const webStderr = [
     "PRIVATE_NEXT_STDERR",
     "[table-web] PRIVATE_PREFIX_ONLY",
-    prefixed({ ...event, event: "library.import.PRIVATE_UNLISTED_EVENT" }),
-    prefixed({ ...event, reason: "PRIVATE_UNLISTED_REASON" }),
-    prefixed({ ...event, importId: "PRIVATE_MALFORMED_IMPORT_ID" }),
-    prefixed({ ...event, message: "PRIVATE_UNEXPECTED_FIELD" }),
-    prefixed(event),
-    prefixed(cancelled),
+    '[table-web] {"event":"fixture.unrecognized","message":"PRIVATE_WEB_CONTEXT"}',
   ];
   await withPlay(async ({ child, closed, readOutput }) => {
     assert.ok(child.kill("SIGTERM"));
     assert.ok(await closesWithin(closed, 7_000), "./play did not exit on SIGTERM");
-    const output = readOutput();
-    assert.doesNotMatch(output, /PRIVATE_/);
-    const relayed = output.split("\n").filter((line) => line.startsWith("[table-web] "))
-      .map((line) => JSON.parse(line.slice("[table-web] ".length)));
-    assert.deepEqual(relayed, [event, cancelled]);
+    assert.doesNotMatch(readOutput(), /PRIVATE_/);
   }, { webStderr });
 });
 

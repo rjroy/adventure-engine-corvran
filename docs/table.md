@@ -16,43 +16,22 @@ Play uses `~/.local/share/corvran-table/library/` by default, or `$XDG_DATA_HOME
 
 - `library.json` and `library-data/` are the original Table config and save, including `library-data/table/journal.sqlite3`.
 - `catalog.json` stores the library index and the single resumable Session Zero draft.
-- `saves/<id>/` holds a separate scenario and game state for each new or imported adventure. Per-adventure artwork state and images, if any, live under `art/`.
+- `saves/<id>/` holds a separate scenario and game state for each adventure created in the library.
+- `art/` holds per-adventure artwork state and images, if any.
 
 Keep the entire profile private. It can contain hidden world notes, character sheets, drafts, and journals. The config must be a regular file owned by the daemon user. Relative `adventureRoot` and `packageDirectories` entries resolve from the config's directory; the adventure root must be a private, existing directory owned by the daemon user.
 
 Only one daemon can own a library profile or Table socket or write an adventure at a time. A leftover socket lock file does not by itself mean a daemon is still running. The daemon can reclaim a verified stale socket. If it reports a storage recovery conflict, keep the journal intact for investigation.
 
-### Legacy import
-
-The library scans the checkout's `adventures/` and a separate legacy directory. The latter is `ADVENTURES_PATH` if set, or `adventures/` under `CORVRAN_HOME` (default `~/.corvran`). The library profile must not overlap legacy data. Discovery exposes only a title, character label, and any known system. It checks the index files without reading the legacy world or expanding references. An import ID identifies the discovered source directory, not its name or position in the list.
-
-Explicit import copies the character and world indexes and supported Markdown files they reference directly. It also collects `history.md` and recognized scene/history archives under `past/`; it does not follow references inside files or import arbitrary files or role-session data. The exact linked character sheet is retained. The linked character's `journal.md`, if present, is copied as that player's private notes, not sent for migration. Supported history and archive originals remain available for GM search. The source is never modified. Collection is bounded (512 KiB per document, 4 MiB total, and 1,024 files).
-
-Only recognized local `<folder>/<file>.md` paths are opened. Absolute paths, parent traversal, URLs, and unsupported reference types may remain as text in copied indexes, but their targets are not read. If a recognized reference points to a missing, unreadable, symlinked, or otherwise unsafe file, import fails without publishing a partial save.
-
-If the exact sheet, imported world, and supported history fit the opening-turn budget, import preserves the world as-is; history is available to GM search, not added to the mandatory opening prompt. If they do not fit, import uses a bounded, multi-pass provider migration to prepare a private GM briefing. Eligible character, world, and history/archive files are sent through OpenCode to the selected subscription provider; the linked character journal is excluded. The exact character sheet and original source files are retained, with originals available to GM search. World sources remain GM-side; the linked journal is private player memory. The import is published only after migration and budget validation succeed; failed or over-limit migration publishes no save. This provider use can occur even when artwork is off. Migration is constrained by model/context and source-collection limits, not unlimited input.
-
-`create` and `import` validate opening-turn fit before publishing a save or clearing a draft. Creation does not call a model to check live limits. Every native import requires the running OpenCode service and its active OAuth subscription so the current model's limits can be checked, even when the import fits unchanged. In that direct-import case, adventure contents are not sent for migration or summarization. Only an oversized import sends eligible character, world, and history/archive contents to the provider for migration. Either path may return `413` if the sheet or resulting scenario cannot fit. Failed imports leave the library unchanged.
-
-#### Diagnosing a failed import
-
-For this deployment, inspect recent service logs with:
-
-```sh
-journalctl --user -u adventure-engine.service --since '15 min ago' -o cat | grep -F 'library.import.'
-```
-
-When running `./play` directly, inspect its stderr instead. Correlate records by `importId` (the attempt ID, not the legacy source ID); use `elapsedMs`, `stage`, and, when present, `reason`, `pass`, `providerCategory`, and `providerStatus` to locate the failure. An explicit timeout reason/event identifies the layer that hit its deadline. `request_aborted` means the caller disconnected or cancelled; by itself it does not confirm a timeout. The diagnostic records contain no private import contents, so do not attach source files or snapshots to diagnose an import. These logs are prospective; earlier imports have no historical diagnostic backfill.
-
 ### OpenCode service and privacy
 
 When you open an adventure or send a Session Zero message, the [launcher](../packages/backend/src/launcher/opencode-service.ts) discovers an already-running local OpenCode service for the current `HOME` and XDG profile. Corvran never starts, stops, or replaces it. If the service is unavailable, open OpenCode and sign in before retrying the action. Corvran accepts only a local loopback service and uses its default enabled chat model with tool support and an active OAuth subscription. Apocrypha needs at least 32,768 context tokens. No separate provider URL or API key is needed.
 
-The role plugin runs in a temporary OpenCode Location outside the checkout and save. Corvran disables inherited plugins for Table roles. This is not an import sandbox: use only an OpenCode service whose existing plugins you trust.
+The role plugin runs in a temporary OpenCode Location outside the checkout and save. Corvran disables inherited plugins for Table roles. Use only an OpenCode service whose existing plugins you trust.
 
 Native OpenCode role output is sized after accounting for input, within the selected model's limits and the remaining Table budget. If the provider reports output truncation, the Table discards that attempt's proposal and can make one fresh attempt with a reminder to be concise. Only a complete result can be applied. Usage still counts, and provider limits, the shared deadline, and cancellation still apply.
 
-The player view filters out other roles' private material, but trusted local clients with access to the same OpenCode service can see the Table's OpenCode sessions. Role inputs and Session Zero messages may go to the subscription provider; oversized import migration also sends eligible source contents, while direct-sized imports do not. Do not share checkpoints, session details, library responses, or snapshot bodies in bug reports.
+The player view filters out other roles' private material, but trusted local clients with access to the same OpenCode service can see the Table's OpenCode sessions. Role inputs and Session Zero messages may go to the subscription provider. Do not share checkpoints, session details, library responses, or snapshot bodies in bug reports.
 
 ### Optional artwork
 
@@ -95,6 +74,7 @@ Play is player-led. The GM builds on compatible player ideas (“yes, and”) wi
 - `await step()` runs at most one agent and returns its ID, or `null` at a pause, human turn, or idle boundary. No background loop runs. `pause()` stops further queued work but lets an in-flight activation finish. `resume()` replenishes the exchange budget without losing queued requests or replies.
 - Each agent receives a cloned context and a bound `call(tool)`. `inbox` contains new deliveries; `recent` holds up to 30 prior deliveries. Commands use `intent`. One successful outward intent or explicit wait closes the character's tools. A resumed character gets `resumedBy` and its own `resumedRequest`. The GM gets `request` and, for a check response, `relatedCheck` and `checkAttempt`. The runtime should honor `signal` and report incremental token usage with `reportTokens`.
 - `humanView()` includes only the bound human's sheet, observations, checks, and memory. `systemView(id)` is a trusted server lookup, not a player API.
+- The GM can use `update_world` to create or revise a private world note without replacing the world briefing. `search_world` searches notes and past play; `read_world` reads a matching record by ID or the briefing when called without an ID. These tools are not available to characters.
 
 ### Persistence
 
@@ -112,11 +92,13 @@ A version 1 package declares a stable `id`, optional `name` and `description` fo
 
 [`/api/library`](../packages/web/app/api/library/route.ts) proxies `/library` over the daemon socket. See the [library schemas](../packages/shared/src/library.ts) for the request and response shapes.
 
-- `GET /api/library` returns `{adventures, systems, legacy, draft}` without opening a game. `draft` is `null` or the saved Session Zero conversation and suggestions. The index does not expose saved adventures' world, sheets, or role history. `GET /api/library?art=ID&version=VERSION` serves only the requested adventure's current verified PNG when artwork is enabled.
-- `POST /api/library` accepts JSON commands keyed by `kind`. `begin` starts a draft for an installed system without sending a message. `chat` uses the draft ID, revision, and message key; the reply and proposals are saved together. `discard` removes a matching draft. Only `create` (reviewed fields) or `import` (legacy source and confirmed settings) make a new adventure. `art` updates its artwork settings.
+- `GET /api/library` returns `{adventures, systems, draft}` without opening a game. `draft` is `null` or the saved Session Zero conversation and suggestions. The index does not expose saved adventures' world, sheets, or role history. `GET /api/library?art=ID&version=VERSION` serves only the requested adventure's current verified PNG when artwork is enabled.
+- `POST /api/library` accepts JSON commands keyed by `kind`. `begin` starts a draft for an installed system without sending a message. `chat` uses the draft ID, revision, and message key; the reply and proposals are saved together. `discard` removes a matching draft. `create` saves the reviewed setup as a new adventure and clears the draft. `art` updates an adventure's artwork settings.
 - `open` returns `{adventure, selection}`. Use both the adventure ID and the selection UUID in `/table?adventure=ID&selection=UUID` and each player request. Opening another selection or restarting the daemon invalidates the old one. Go back to the library to reopen it.
 
-Successful library calls return HTTP `200`; errors use `{error: string}` with safe messages. Ordinary writes retain their 85-second daemon and 90-second proxy/browser deadlines. Imports have a 30-minute daemon deadline, 30 minutes 30 seconds at the web proxy, and 31 minutes in the browser. Cancellation and shutdown still apply. A timeout does not prove a write was rejected; check the library before retrying.
+`create` checks the opening-turn budget without calling a model. If the setup does not fit, it returns `413` without publishing a save or clearing the draft.
+
+Successful library calls return HTTP `200`; errors use `{error: string}` with safe messages. Writes have an 85-second daemon deadline and 90-second proxy and browser deadlines. A timeout does not prove a write was rejected; check the library before retrying.
 
 ## Player transport
 

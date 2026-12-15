@@ -1,12 +1,6 @@
 import { readMemory, searchRecords, splitsPair } from "./memory";
 import type { TableState } from "./state";
 
-export interface WorldSource {
-  readonly kind: string;
-  readonly path: string;
-  readonly text: string;
-}
-
 type WorldMemory = TableState["worldMemory"];
 
 function noteId(memory: WorldMemory, index: number) {
@@ -22,12 +16,9 @@ export function updateWorld(memory: WorldMemory, text: string, id?: string) {
 
 // Reuse only the exchanges already visible to the GM in play. Journal entries,
 // participant continuity, receipts and uncommitted requests are not evidence.
-function* records(state: TableState, sources: readonly WorldSource[]) {
+function* records(state: TableState) {
   const memory = state.worldMemory;
   for (const [index, text] of memory.notes.entries()) yield { id: noteId(memory, index), text };
-  for (const [index, { kind, path, text }] of sources.entries()) {
-    yield { id: `${memory.namespace}:source:${index}`, source: `${kind}: ${path}`, text };
-  }
   for (const { id, intent, from } of state.requests) {
     if (!("text" in intent) || !intent.text || state.pending.some((request) => request.id === id)) continue;
     yield { id: `${memory.namespace}:request:${id}`, source: `${intent.kind} from ${from}`, text: intent.text };
@@ -39,15 +30,15 @@ function* records(state: TableState, sources: readonly WorldSource[]) {
   }
 }
 
-export function searchWorld(state: TableState, sources: readonly WorldSource[], query: string, offset = 0) {
-  return searchRecords(records(state, sources), query, offset);
+export function searchWorld(state: TableState, query: string, offset = 0) {
+  return searchRecords(records(state), query, offset);
 }
 
-export function readWorld(state: TableState, sources: readonly WorldSource[], id?: string, offset?: number) {
+export function readWorld(state: TableState, id?: string, offset?: number) {
   if (id === undefined) return readMemory(state.world, offset);
   const [key, start, extra] = id.split("@");
   if (extra !== undefined || (start !== undefined && !/^(0|[1-9]\d*)$/.test(start))) return;
-  for (const record of records(state, sources)) {
+  for (const record of records(state)) {
     if (record.id !== key) continue;
     if (!("source" in record)) return start === undefined ? readMemory(record.text, offset) : undefined;
     const anchor = Number(start);

@@ -240,79 +240,76 @@ test("the GM can edit a world note without replacing the briefing, but an AI cha
   expect(table.inspect().world).toBe(briefing);
 });
 
-test("direct world read pages retain the source label from search", async () => {
-  const source = {
-    kind: "world-reference", path: "lore/sluice.md",
-    text: `Sluice register\n${"The keeper checked the café gate. ".repeat(100)}\nEnd of register.`,
-  };
+async function withWorldNotes(notes: string[], agents: Record<string, Agent>) {
+  const table = await openTable({ system: "freeform", participants });
+  const state = table.inspect();
+  state.worldMemory.notes = notes;
+  return restoreTable(state, { agents });
+}
+
+test("the GM can find a restored world note and read it across multiple pages", async () => {
+  const note = `Sluice register\n${"The keeper checked the café gate. ".repeat(100)}\nEnd of register.`;
   let search: ToolResult | undefined;
   const reads: ToolResult[] = [];
-  const table = await openTable({
-    system: "freeform", participants, worldSources: [source],
-    agents: {
-      async gm({ call }) {
-        search = await call({ name: "search_world", query: "Sluice register" });
-        const hit = search.ok ? search.matches?.[0] : undefined;
-        if (!hit) return;
-        const first = await call({ name: "read_world", id: hit.id });
-        reads.push(first);
-        if (first.ok && first.nextOffset !== undefined) {
-          // A later activation context may contain only this read, not the search.
-          reads.push(await call({ name: "read_world", id: hit.id, offset: first.nextOffset }));
+  const table = await withWorldNotes([note], {
+    async gm({ call }) {
+      search = await call({ name: "search_world", query: "Sluice register" });
+      const [hit] = matches(search);
+      if (hit) {
+        let offset = 0;
+        for (;;) {
+          const page = await call({ name: "read_world", id: hit.id, offset });
+          reads.push(page);
+          if (!page.ok || page.nextOffset === undefined || page.nextOffset <= offset) break;
+          offset = page.nextOffset;
         }
-        await call({ name: "invite", character: "miriam" });
-      },
-      async miriam() {},
+      }
+      await call({ name: "invite", character: "miriam" });
     },
+    async miriam() {},
   });
 
   await takeTurn(table, "read-world-pages");
-  const label = `${source.kind}: ${source.path}`;
   expect(matches(search)).toHaveLength(1);
-  expect(matches(search)[0]).toMatchObject({ source: label });
-  expect(reads).toHaveLength(2);
-  expect(reads[0]).toMatchObject({ ok: true, source: label, nextOffset: expect.any(Number) });
-  expect(reads[1]).toMatchObject({ ok: true, source: label });
-  const text = reads.map((reply) => reply.ok ? reply.text ?? "" : "").join("");
-  expect(text.length).toBeGreaterThan(0);
-  expect(source.text.startsWith(text)).toBe(true);
+  expect(reads.length).toBeGreaterThan(1);
+  const text = reads.map((page) => {
+    if (!page.ok || !page.text) throw new Error("Expected a page of note text");
+    return page.text;
+  }).join("");
+  expect(text).toBe(note);
+  expect(JSON.stringify(table.humanView())).not.toContain("Sluice register");
 });
 
 test("world search cursors expose later bounded results only to the GM", async () => {
   const query = "lantern tally";
   const privateText = `${query}: I secretly falsified the marks.`;
-  const sources = Array.from({ length: 15 }, (_, i) => ({
-    kind: "world-reference", path: `lore/watch-${i}.md`,
-    text: i === 4 ? "A report about the gate." : `${query} ${i}: ${'The café owes "two wicks". '.repeat(10)}`,
-  }));
+  const notes = Array.from({ length: 15 }, (_, i) =>
+    i === 4 ? "A report about the gate." : `${query} ${i}: ${'The café owes "two wicks". '.repeat(10)}`);
   const pages: ToolResult[] = [];
   let denied: ToolResult | undefined;
   let characterTurns = 0;
-  const table = await openTable({
-    system: "freeform", participants, worldSources: sources,
-    agents: {
-      async gm({ call }) {
-        if (characterTurns > 0) {
-          let offset: number | undefined;
-          for (let i = 0; i < sources.length; i++) {
-            const page = await call({ name: "search_world", query, ...(offset === undefined ? {} : { offset }) });
-            pages.push(page);
-            if (!page.ok || page.nextOffset === undefined || page.nextOffset <= (offset ?? 0)) break;
-            offset = page.nextOffset;
-          }
+  const table = await withWorldNotes(notes, {
+    async gm({ call }) {
+      if (characterTurns > 0) {
+        let offset = 0;
+        for (let pageIndex = 0; pageIndex < notes.length; pageIndex++) {
+          const page = await call({ name: "search_world", query, offset });
+          pages.push(page);
+          if (!page.ok || page.nextOffset === undefined || page.nextOffset <= offset) break;
+          offset = page.nextOffset;
         }
-        await call({ name: "invite", character: "miriam" });
-      },
-      async miriam({ call }) {
-        if (characterTurns++ === 0) {
-          await call({ name: "remember", text: privateText });
-          return;
-        }
-        const first = pages[0];
-        if (first?.ok && first.nextOffset !== undefined) {
-          denied = await call({ name: "search_world", query, offset: first.nextOffset });
-        }
-      },
+      }
+      await call({ name: "invite", character: "miriam" });
+    },
+    async miriam({ call }) {
+      if (characterTurns++ === 0) {
+        await call({ name: "remember", text: privateText });
+        return;
+      }
+      const first = pages[0];
+      if (first?.ok && first.nextOffset !== undefined) {
+        denied = await call({ name: "search_world", query, offset: first.nextOffset });
+      }
     },
   });
 
@@ -335,8 +332,8 @@ test("world search cursors expose later bounded results only to the GM", async (
       previous = page.nextOffset;
     }
   }
-  expect(pages.flatMap((page) => matches(page).map(({ source }) => source)).sort()).toEqual(
-    sources.filter(({ text }) => text.includes(query)).map(({ kind, path }) => `${kind}: ${path}`).sort(),
+  expect(pages.flatMap((page) => matches(page).map(({ excerpt }) => excerpt.split(":")[0]))).toEqual(
+    notes.filter((text) => text.startsWith(query)).map((text) => text.split(":")[0]),
   );
   expect(JSON.stringify(pages)).not.toContain("falsified");
   expect(denied).toMatchObject({ ok: false });

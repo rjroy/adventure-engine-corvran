@@ -22,7 +22,7 @@
 
 .shell ::selection { color: var(--deep); background: var(--gold); }
 
-.shell :is(a, button, select, input, textarea, [tabindex="0"]):focus-visible {
+.shell :is(a, button, input, textarea, [tabindex="0"]):focus-visible {
   outline: 2px solid var(--gold-light);
   outline-offset: 4px;
 }
@@ -69,9 +69,9 @@
   padding-block: clamp(3rem, 7vw, 6.5rem) clamp(2.75rem, 6vw, 5rem);
 }
 
-.intro, .entryContent, .legacy > div, .field { min-width: 0; }
+.intro, .entryContent, .field { min-width: 0; }
 
-.intro h1, .workspace h1, .entry h2, .entry h3, .collection h2, .legacy h3 {
+.intro h1, .workspace h1, .entry h2, .entry h3, .collection h2 {
   font-family: var(--display);
   font-weight: 400;
   overflow-wrap: anywhere;
@@ -253,19 +253,7 @@
 
 .collection { padding-block: 1.5rem clamp(2rem, 4vw, 3.5rem); border-top: 1px solid var(--rule); }
 .collection h2 { font-size: clamp(1.75rem, 3vw, 2.5rem); line-height: 1.15; }
-.collection > p { margin-top: .5rem; color: var(--minor); }
 .collection ul { list-style: none; margin-top: 1.3rem; display: grid; gap: .8rem; }
-.legacy {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .8rem 1.25rem;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--quiet-rule);
-  padding-block: 1rem;
-}
-.legacy h3 { font-size: 1.4rem; line-height: 1.2; }
-.legacy p { color: var(--minor); margin-top: .35rem; overflow-wrap: anywhere; }
 .footer { border-top: 1px solid var(--quiet-rule); padding-block: 1.15rem 2rem; color: var(--minor); font-family: var(--display); }
 
 .workspace {
@@ -326,7 +314,7 @@
 .field { display: block; font-weight: 600; color: var(--ink); }
 .hint { font-weight: 400; color: var(--minor); font-size: .9rem; }
 
-.field :is(input, textarea, select) {
+.field :is(input, textarea) {
   display: block;
   width: 100%;
   min-height: 2.85rem;

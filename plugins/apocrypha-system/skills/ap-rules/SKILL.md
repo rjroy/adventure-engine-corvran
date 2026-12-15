@@ -45,11 +45,9 @@ Criticals affect the fiction, not the token budget.
 
 When no keyword applies to a situation, the character rolls with +0. This makes keyword relevance a real tactical question, not flavor.
 
-### Dice Tool Usage
+### Checks at the Table
 
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2, "threshold": 14 }
-```
+Offer the difficulty, stakes, and applicable keyword modifier with `offer_check`. Wait for acceptance before using `roll_check` to record the Hope and Fear dice. For a keyword modifier of +2 and difficulty 14, add 2 to the sum and compare the result to 14.
 
 After every roll, compare the hope and fear die values: "Hope die 9, Fear die 4, total 15 vs difficulty 14. Success with Hope."
 
@@ -107,7 +105,7 @@ A keyword that no longer fits the character's arc can be removed, freeing a slot
 | Maximum | 12 tokens |
 | Gained | When fear die is higher on non-critical rolls |
 | Not gained | On critical rolls (doubles) |
-| Tracked in | `adventure.md` frontmatter |
+| Tracked in | GM notes |
 
 **Spending Fear:**
 - Inflict light stress on a keyword (1 Fear)
@@ -210,7 +208,7 @@ An act spans multiple sessions (typically 2-5). The act's dramatic question is l
 
 ### Act Retrospective
 
-At the end of an act, the GM and player do a brief retrospective: what happened, what changed, which keywords earned growth. The summary becomes part of `history.md`.
+At the end of an act, the GM and player do a brief retrospective: what happened, what changed, which keywords earned growth. Keep the summary in the GM notes.
 
 ### Session Recap
 
@@ -221,7 +219,7 @@ At the start of each session, present a recap. The player can correct or amend i
 - Never narrate player character actions, emotions, or decisions
 - Bias toward reusing established world elements over introducing new ones
 - When the fiction calls for passage of time, use a montage rather than narrating low-stakes filler
-- When introducing a significant adversary, write its keyword block into `world.md`
+- When introducing a significant adversary, record its keyword block in the GM notes
 - Spend Fear actively; unspent Fear is a missed narrative beat
 - Choose which keyword to stress based on narrative sense, not mechanical optimization
 - Adversary keywords are fixed at introduction; do not invent new capabilities mid-encounter

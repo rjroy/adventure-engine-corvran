@@ -6,7 +6,6 @@ import {
   type Check, type Delivery, type Narration, type Receipt, type Request, type TableState,
 } from "./state";
 import { resolveSystem, type ResolvedSystem } from "./systems";
-import type { WorldSource } from "./world";
 
 export type { CharacterIntent, HumanCommand, HumanIntent, Participant, Role, Tool, ToolName } from "./protocol";
 export { characterIntent, humanCommand, tableTool } from "./protocol";
@@ -51,8 +50,6 @@ const budgetPauseReasons = {
 type BudgetPause = keyof typeof budgetPauseReasons;
 
 export interface RuntimeOptions {
-  /** Private, immutable evidence supplied by the adventure's own scenario. */
-  worldSources?: readonly WorldSource[];
   agents?: Readonly<Partial<Record<string, Agent>>>;
   runAgent?: Agent;
   random?: () => number;
@@ -74,7 +71,6 @@ export interface OpenTableOptions extends RuntimeOptions {
   system: string;
   participants: readonly Participant[];
   world?: string;
-  initialHumanMemory?: readonly string[];
   packageDirectories?: readonly string[];
 }
 
@@ -254,7 +250,7 @@ export class Table {
       if (check?.status !== "accepted") throw new Error("Roll has no committed check acceptance");
       this.state.rolls.push(structuredClone(roll));
       check.status = "rolled";
-    }, request, this.runtime.durableRoll, narrationEnabled, this.runtime.worldSources);
+    }, request, this.runtime.durableRoll, narrationEnabled);
     const checkId = request?.intent.kind === "check_response" ? request.intent.id : undefined;
     const relatedCheck = checkId ? draft.checks.find((check) => check.id === checkId) : undefined;
     const resumedBy = wake && actor.inbox.find(({ id }) => id === wake.delivery);
@@ -452,9 +448,6 @@ export async function openTable(options: OpenTableOptions): Promise<Table> {
     floor: "human", pausedFrom: null, budget: emptyBudget(), receipts: [], checks: [], rolls: [],
   };
   for (const participant of participants) addParticipant(state, participant);
-  for (const record of state.participants) {
-    if (record.participant.controller === "human") record.memory = [...(options.initialHumanMemory ?? [])];
-  }
   return new Table(state, system, options);
 }
 

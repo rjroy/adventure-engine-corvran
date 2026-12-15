@@ -8,10 +8,9 @@ const label = z.string().trim().min(1).max(120);
 const artStyle = z.string().trim().max(240);
 export const libraryDescriptionLimit = 16_000;
 
-// Give each outer layer time to receive the inner layer's import result.
+// Give each outer layer time to receive the inner layer's write result.
 export const libraryWriteTimeoutMs = {
-  ordinary: { daemon: 85_000, proxy: 90_000, browser: 90_000 },
-  import: { daemon: 30 * 60_000, proxy: 30 * 60_000 + 30_000, browser: 31 * 60_000 },
+  daemon: 85_000, proxy: 90_000, browser: 90_000,
 } as const;
 
 export const LibraryArtSchema = z.object({
@@ -23,10 +22,6 @@ export const LibraryArtSchema = z.object({
 export const LibraryAdventureSchema = z.object({
   id: adventureId, title: label, system: id, character: z.string().min(1), artStyle,
   lastPlayed: z.string().datetime().nullable(), art: LibraryArtSchema,
-}).strict();
-
-export const LibraryLegacySchema = z.object({
-  id, title: label, system: id.nullable(), character: z.string().max(120),
 }).strict();
 
 export const LibrarySystemSchema = z.object({
@@ -45,7 +40,6 @@ export const LibraryDraftSchema = z.object({
 export const LibraryIndexSchema = z.object({
   adventures: z.array(LibraryAdventureSchema),
   systems: z.array(LibrarySystemSchema),
-  legacy: z.array(LibraryLegacySchema),
   draft: LibraryDraftSchema.nullable(),
 }).strict();
 
@@ -60,7 +54,6 @@ export const LibraryCommandSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("create"), ...editing, ...settings, sheet: description, world: description,
   }).strict(),
-  z.object({ kind: z.literal("import"), legacyId: id, system: id, ...settings }).strict(),
   z.object({ kind: z.literal("art"), id: adventureId, enabled: z.boolean(), artStyle }).strict(),
   z.object({ kind: z.literal("open"), id: adventureId }).strict(),
 ]);
@@ -71,7 +64,6 @@ export const LibraryOpenSchema = z.object({
 
 export type LibraryArt = z.infer<typeof LibraryArtSchema>;
 export type LibraryAdventure = z.infer<typeof LibraryAdventureSchema>;
-export type LibraryLegacy = z.infer<typeof LibraryLegacySchema>;
 export type LibrarySystem = z.infer<typeof LibrarySystemSchema>;
 export type LibraryDraft = z.infer<typeof LibraryDraftSchema>;
 export type LibraryIndex = z.infer<typeof LibraryIndexSchema>;

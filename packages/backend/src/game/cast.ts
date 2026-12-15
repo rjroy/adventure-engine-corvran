@@ -22,7 +22,7 @@ const operations: Record<ToolName, string> = {
   invite: "character (agent only)",
   handoff: "",
   advance_scene: "",
-  search_world: "query,offset? (substring in notes, sources, past play; page via nextOffset)",
+  search_world: "query,offset? (substring in GM notes and past play; page via nextOffset)",
   read_world: "id?,offset? (search ID; page via nextOffset)",
   update_world: "text,id? (create/replace note only)",
   write_world: "text (replace briefing)",
@@ -350,7 +350,7 @@ function previewRequest(game: GameRecord, table: Table, sender: string, intent: 
 /** Measure the initial GM turn with the actual system, roster and wire encoding.
  * No provider lookup, adapter, game storage, or activation is needed. When the
  * native model is unknown, the Table exchange ceiling is the hard upper bound. */
-export async function openingTurnRoom(options: OpenTableOptions & { adventureID: string }, limits?: Limits) {
+export async function fitsOpeningTurn(options: OpenTableOptions & { adventureID: string }, limits?: Limits) {
   const table = await openTable(options);
   const game: GameRecord = {
     version: 1, adventureID: options.adventureID, state: table.inspect(), cursor: 0, controls: [], continuity: [],
@@ -360,11 +360,7 @@ export async function openingTurnRoom(options: OpenTableOptions & { adventureID:
   const preview = previewRequest(game, table, table.humanView().participant.id, { kind: "wait" }, budget - reflectionReserveBytes);
   if (!preview) throw new Error("Cannot preview the opening turn");
   // There are no prior exchanges, GM memories or rolls on an opening wait.
-  return preview.reflectionRoom([]);
-}
-
-export async function fitsOpeningTurn(options: OpenTableOptions & { adventureID: string }, limits?: Limits) {
-  return await openingTurnRoom(options, limits) >= 0;
+  return preview.reflectionRoom([]) >= 0;
 }
 
 export function openCast(

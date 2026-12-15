@@ -235,7 +235,7 @@ Fear Features should:
 
 ## Recording Adversaries
 
-After creating a stat block, add it to the adventure's world files for reference during play. Include:
+Keep the stat block in the GM notes for reference during play. Include:
 - Full stat block
 - Location where the adversary can be found
 - Role in the story

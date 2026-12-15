@@ -84,7 +84,7 @@ A keyword like "Commander of the Thornwall Garrison" is inherently specific:
 
 ## Recording the Character
 
-Write character data to `character.md` using the Apocrypha template:
+Fill in the character sheet using the Apocrypha template:
 
 ```
 references/sheet-template.md

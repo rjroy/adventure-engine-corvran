@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { get } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { backend, checkDotenv, checkPrerequisites, localEnv, repo, run, selectedEnv, StartupError, web } from "./table-common.mjs";
@@ -98,28 +98,6 @@ async function waitForHealth({ daemonAuthority, browserAuthority, socketPath, po
   }
 }
 
-const webPrefix = "[table-web] ";
-const webImportId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const webFailureReasons = new Set(["proxy_timeout", "upstream_unavailable", "upstream_invalid_response"]);
-
-function relayWebDiagnostic(line) {
-  if (line.length > 512 || !line.startsWith(webPrefix)) return;
-  let record;
-  try {
-    record = JSON.parse(line.slice(webPrefix.length));
-  } catch {
-    return;
-  }
-  if (record === null || typeof record !== "object" || Array.isArray(record) || Object.keys(record).length !== 5) return;
-  const { event, importId, stage, reason, elapsedMs } = record;
-  if (stage !== "proxy" || typeof importId !== "string" || importId.length !== 36 || !webImportId.test(importId) ||
-    !Number.isSafeInteger(elapsedMs) || elapsedMs < 0) return;
-  const cancelled = event === "library.import.proxy_cancelled" && reason === "request_aborted";
-  const failed = event === "library.import.proxy_failed" && webFailureReasons.has(reason);
-  if (!cancelled && !failed) return;
-  console.error(`${webPrefix}${JSON.stringify({ event, importId, stage, reason, elapsedMs })}`);
-}
-
 function startChild(kind, command, args, options, stop) {
   const isDaemon = kind === "daemon";
   const child = spawn(command, args, {
@@ -134,9 +112,8 @@ function startChild(kind, command, args, options, stop) {
       if (isDaemon) {
         // The daemon entry point emits deliberately sanitized diagnostics under this prefix.
         if (line.startsWith("[table-daemon] ")) console.error(line);
-      } else {
-        if (/\bEADDRINUSE\b/.test(line)) addressInUse = true;
-        relayWebDiagnostic(line);
+      } else if (/\bEADDRINUSE\b/.test(line)) {
+        addressInUse = true;
       }
     });
   }
@@ -244,8 +221,6 @@ await run("play", async () => {
       ...tableEnv,
       TABLE_CONFIG_PATH: config,
       TABLE_LIBRARY_ROOT: dirname(config),
-      ...Object.fromEntries(Object.entries(selectedEnv("CORVRAN_HOME", "ADVENTURES_PATH"))
-        .filter(([, path]) => path).map(([name, path]) => [name, resolve(path)])),
       ...(!fixture ? selectedEnv("CODEX_HOME") : {}),
       ...(fixture ? { CORVRAN_TEST_FIXTURE: "1" } : {}),
     };

@@ -131,10 +131,7 @@ function checkTestIsolation(env: NodeJS.ProcessEnv, configPath: string, root: st
   return testRoot;
 }
 
-const checkoutAdventures = resolve(import.meta.dir, "../../../../adventures");
-
-function readLibrary(env: NodeJS.ProcessEnv, config: string, save: string | undefined, legacyHome: string,
-  test: boolean) {
+function readLibrary(env: NodeJS.ProcessEnv, config: string, save: string | undefined, test: boolean) {
   if (env.TABLE_LIBRARY_ROOT === undefined) return;
   const root = required(env, "TABLE_LIBRARY_ROOT");
   const info = lstatSync(root, { throwIfNoEntry: false });
@@ -144,18 +141,9 @@ function readLibrary(env: NodeJS.ProcessEnv, config: string, save: string | unde
     throw new LaunchError("Use a private Table library profile containing its config and a separate save directory");
   }
   const profile = realpathSync(root);
-  const legacy = resolve(env.ADVENTURES_PATH || join(legacyHome, "adventures"));
-  for (const path of [legacyHome, join(homedir(), ".corvran"), legacy, checkoutAdventures]) {
-    const source = canonicalIfExists(path);
-    if (inside(source, profile) || inside(profile, source)) {
-      throw new LaunchError("The Table library must be separate from legacy adventures");
-    }
-  }
   const testRoot = test ? checkTestIsolation(env, config, root) : undefined;
-  const sources = [checkoutAdventures];
-  if (!testRoot || inside(testRoot, canonicalIfExists(legacy))) sources.push(legacy);
   // A fixture's standalone Table config is not an installed library adventure.
-  return { root: profile, sources, testRoot, hasProfileSave: basename(config) === "library.json" };
+  return { root: profile, testRoot, hasProfileSave: basename(config) === "library.json" };
 }
 
 export function allowsArtwork(testRoot: string | undefined): boolean {
@@ -176,8 +164,6 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
   if (!isAbsolute(socketPath) || socketPath === "/" || socketPath !== resolve(socketPath) || socketPath.includes("\0")) {
     throw new LaunchError("TABLE_SOCKET_PATH must be an absolute socket file path");
   }
-  const legacyHome = resolve(env.CORVRAN_HOME || resolve(homedir(), ".corvran"));
-  const legacySocket = resolve(env.DAEMON_SOCKET || resolve(legacyHome, "corvran.sock"));
   const browserOrigin = required(env, "TABLE_BROWSER_ORIGIN");
   const browser = parseURL(browserOrigin, "TABLE_BROWSER_ORIGIN");
   if (browser.origin !== browserOrigin || !localHost.has(browser.hostname)
@@ -212,17 +198,11 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
     if (!info?.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
       throw new LaunchError("adventureRoot must be an existing private directory (0700) owned by the daemon user");
     }
-    const canonicalRoot = canonicalIfExists(root);
-    const legacyRoots = [legacyHome, resolve(env.ADVENTURES_PATH || resolve(legacyHome, "adventures"))];
-    if (legacyRoots.some((location) => {
-      const canonicalLegacy = canonicalIfExists(location);
-      return inside(canonicalLegacy, canonicalRoot) || inside(canonicalRoot, canonicalLegacy);
-    })) throw new LaunchError("The Table adventure root must be separate from legacy data");
     if (fixture || testProvider) checkTestIsolation(env, path, root);
   }
   return {
-    socketPath, legacySocket, browserOrigin, authority, root,
-    library: readLibrary(env, path, root, legacyHome, fixture || testProvider),
+    socketPath, browserOrigin, authority, root,
+    library: readLibrary(env, path, root, fixture || testProvider),
     ...(mode === "test-provider" ? { mode, provider: readTestProvider(env, table.system) } as const : { mode } as const),
     game: {
       ...table,

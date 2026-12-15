@@ -19,7 +19,7 @@ Use this template to set up and track Apocrypha combat encounters. Copy this str
 
 ## Fear Pool
 
-<!-- Track Fear tokens. Update after every Fear gain or spend. Must match adventure.md frontmatter. -->
+<!-- Update after each Fear gain or spend. Keep this total in sync with the GM notes. -->
 
 Fear: ○○○○○○○○○○○○ (0/12)
 
@@ -61,7 +61,7 @@ Hope: ○○○○○○ (0/6)
 ### [Adversary Name] ([Tier])
 
 <!--
-  Copy the adversary's keyword block from world.md.
+  Copy the adversary's keyword block from the GM notes.
   Track stress per-keyword for standard/major, aggregate for minor.
 -->
 
@@ -106,7 +106,7 @@ Hope: ○○○○○○ (0/6)
 - [Keyword]: [stress level to carry forward]
 
 ### Fear Remaining
-- Fear: [N] (update adventure.md frontmatter)
+- Fear: [N] (record in the GM notes)
 
 ### Hope Remaining
 - Hope: [N] (update character sheet)

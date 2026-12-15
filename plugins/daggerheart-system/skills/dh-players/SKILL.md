@@ -10,18 +10,9 @@ Guide players through creating and advancing Daggerheart characters following SR
 
 **Authoritative Source**: For exact rule wording, use the `dh-rules` skill to reference `srd/contents/Character Creation.md`.
 
-## File Structure
+## Character Records
 
-Character files follow the corvran directory structure with Daggerheart-specific content:
-
-```
-players/
-  {character-slug}/
-    sheet.md   # Use sheet-template.md format (traits, HP, Stress, Hope, domain cards, current status)
-    story.md   # Use story-template.md format (objectives, story arcs, recent events)
-```
-
-The `sheet.md` contains character data including current game state (HP, Stress, Hope, conditions). The `story.md` tracks narrative elements like objectives and story arcs.
+Keep traits, HP, Stress, Hope, conditions, and domain cards on the character sheet. Use the story template for objectives, story arcs, and recent events.
 
 ## Character Creation Overview
 
@@ -231,7 +222,7 @@ Domain cards include:
 
 ## Recording the Character
 
-Write character data to `players/{character-slug}/sheet.md` using the Daggerheart template:
+Fill in the character sheet using the Daggerheart template:
 
 ```
 references/sheet-template.md
@@ -244,7 +235,7 @@ references/sheet-example.md
 
 ### Daggerheart Sheet Sections
 
-The sheet.md file must include:
+The character sheet must include:
 
 1. **Character Identity** - Name, class, subclass, level, ancestry, community
 2. **Traits** - All six traits with modifiers
@@ -319,7 +310,7 @@ Proficiency determines the number of damage dice rolled with weapons. It increas
 
 ### Recording Level Up Changes
 
-Update the character sheet (`players/{slug}/sheet.md`) with:
+Update the character sheet with:
 1. New level number
 2. Updated damage thresholds
 3. New Experiences (if tier achievement)
@@ -353,19 +344,10 @@ Daggerheart supports multiclassing, allowing characters to gain features from a 
 
 ## Rolling During Character Creation
 
-Use the mcp__corvran__roll_dice tool for any randomization:
+If a character-creation option calls for a roll in Session Zero, ask for the player's result rather than treating it as an in-play check.
 
-**Duality Dice for trait-related rolls**:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2 }
-```
-
-**Standard dice for other purposes**:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 6 }] }
-```
+- **Duality Dice example:** For a trait-related roll with a +2 modifier, roll Hope and Fear and add 2 to their sum.
+- **Standard dice example:** Roll 1d6 for an option that calls for a six-sided die.
 
 ## References
 

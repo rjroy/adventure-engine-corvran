@@ -61,7 +61,7 @@ Hope: ○○○○○○ (0/6)
 ### [Adversary Name] ([Tier])
 
 <!--
-  Copy the adversary's keyword block from world.md.
+  Copy the adversary's keyword block from the GM's current world record (`read_world` without an ID).
   Track stress per-keyword for standard/major, aggregate for minor.
 -->
 

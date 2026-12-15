@@ -53,10 +53,6 @@ export const roleTools = {
     description: "Save the replacement private continuity for this role.",
     fields: ["text"],
   },
-  save_migration: {
-    description: "Save the replacement private GM briefing for this migration pass.",
-    fields: ["briefing"],
-  },
   session_zero: {
     description: `Propose Session Zero edits and keep the player-facing reply brief (at most ${sessionZeroReplyLimit} characters). Put only the chosen name in character. Put biography, aliases and traits in sheet. For sheet and world, prefix new prose with += to append it; other nonempty text replaces the field. Use an empty string for unchanged or undecided fields.`,
     fields: sessionZeroProposal.keyof().options,
@@ -136,8 +132,8 @@ export const rolePrompt = z.strictObject({
   instructions: z.string().min(1),
   context: z.string().min(1),
   grants: z.array(roleTool).max(Object.keys(roleTools).length).readonly().refine(
-    (grants) => grants.length === 1 || (!grants.includes("session_zero") && !grants.includes("save_migration")),
-    "Session Zero and migration cannot be combined with other tools",
+    (grants) => grants.length === 1 || !grants.includes("session_zero"),
+    "Session Zero cannot be combined with other tools",
   ),
   model: z.string().min(1),
   contextTokens: z.number().int().positive().safe(),

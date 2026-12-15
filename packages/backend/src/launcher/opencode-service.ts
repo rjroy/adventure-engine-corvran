@@ -14,16 +14,6 @@ const serviceHelp = "Start OpenCode, sign in if needed, and leave it running bef
 const modelHelp = "Sign in to your subscription in OpenCode and select an enabled chat model that supports tools, then retry ./play.";
 const serviceConnectionHelp = `The local OpenCode service is not responding or is incompatible. ${serviceHelp}`;
 
-type SetupCategory =
-  | "registration_missing" | "registration_unreadable" | "invalid_registration" | "invalid_service_endpoint"
-  | "service_unreachable" | "service_identity_mismatch" | "incompatible_plugin" | "setup_timeout"
-  | "role_location_conflict" | "unsuitable_model" | "invalid_model_limits" | "insufficient_model_context"
-  | "subscription_integration_unavailable" | "missing_oauth" | "model_resolution_failed";
-
-export class ProviderSetupError extends LaunchError {
-  constructor(message: string, readonly providerCategory: SetupCategory) { super(message); }
-}
-
 const registrationSchema = z.object({
   id: z.string().optional(),
   version: z.string().min(1).optional(),
@@ -35,7 +25,7 @@ const registrationSchema = z.object({
 async function readRegistration(): Promise<Info> {
   const path = registrationPath();
   if (!isAbsolute(path)) {
-    throw new ProviderSetupError(`Use an absolute XDG_STATE_HOME for OpenCode. ${serviceHelp}`, "invalid_registration");
+    throw new LaunchError(`Use an absolute XDG_STATE_HOME for OpenCode. ${serviceHelp}`);
   }
   // Client 2.5.1 exports the registration path and format, but does not
   // expose its file reader; Service.discover would probe before validation.
@@ -44,7 +34,7 @@ async function readRegistration(): Promise<Info> {
     const stat = await file.stat();
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
       || stat.size === 0 || stat.size > 64 * 1024) {
-      throw new ProviderSetupError(`Invalid OpenCode service registration. ${serviceHelp}`, "invalid_registration");
+      throw new LaunchError(`Invalid OpenCode service registration. ${serviceHelp}`);
     }
     return registrationSchema.parse(JSON.parse(await file.readFile("utf8")));
   } finally {
@@ -59,18 +49,13 @@ async function connect(signal: AbortSignal): Promise<OpenCodeClient> {
   } catch (error) {
     if (error instanceof LaunchError) throw error;
     // Do not surface paths, malformed registration contents or passwords.
-    const category = error instanceof SyntaxError || error instanceof z.ZodError ? "invalid_registration"
-      : error instanceof Error && "code" in error && error.code === "ENOENT" ? "registration_missing"
-      : "registration_unreadable";
-    throw new ProviderSetupError(`Could not discover the local OpenCode service. ${serviceHelp}`, category);
+    throw new LaunchError(`Could not discover the local OpenCode service. ${serviceHelp}`);
   }
   const { url, password, pid, version } = registration;
   // Require the literal address and an explicit port before URL normalization
   // can turn aliases or alternate IP spellings into a loopback hostname.
   if (url !== url.trim() || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}\/?$/.test(url) || !URL.canParse(url)) {
-    throw new ProviderSetupError(
-      `OpenCode must advertise a literal loopback HTTP address with a port. ${serviceHelp}`, "invalid_service_endpoint",
-    );
+    throw new LaunchError(`OpenCode must advertise a literal loopback HTTP address with a port. ${serviceHelp}`);
   }
   const origin = new URL(url).origin;
   const endpoint: Endpoint = {
@@ -108,10 +93,9 @@ async function connect(signal: AbortSignal): Promise<OpenCodeClient> {
       && (version === undefined || info.version === version)) return client;
   } catch {
     signal.throwIfAborted();
-    // Transport errors can include the URL or response body.
-    throw new ProviderSetupError(serviceConnectionHelp, "service_unreachable");
+    // Discard transport errors: they can include the URL or response body.
   }
-  throw new ProviderSetupError(serviceConnectionHelp, "service_identity_mismatch");
+  throw new LaunchError(serviceConnectionHelp);
 }
 
 export type ProviderPurpose = "gameplay" | "session-zero";
@@ -119,7 +103,7 @@ export type ProviderPurpose = "gameplay" | "session-zero";
 function modelBudget({ limit }: ModelInfo, system: string, purpose: ProviderPurpose) {
   const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
   if (!limit || !positive(limit.context) || !positive(limit.output) || (limit.input !== undefined && !positive(limit.input))) {
-    throw new ProviderSetupError(`The OpenCode default model has invalid token limits. ${modelHelp}`, "invalid_model_limits");
+    throw new LaunchError(`The OpenCode default model has invalid token limits. ${modelHelp}`);
   }
   const contextTokens = limit.context;
   const inputTokens = limit.input ?? contextTokens;
@@ -129,9 +113,8 @@ function modelBudget({ limit }: ModelInfo, system: string, purpose: ProviderPurp
   const minimumOutput = Math.min(defaultRoleOutputTokens, outputTokens);
   if (Math.min(inputTokens, contextTokens - minimumOutput) <= 768
     || (system === "apocrypha" && Math.min(contextTokens, inputTokens + outputTokens) < 32_768)) {
-    throw new ProviderSetupError(
+    throw new LaunchError(
       "The OpenCode default model has too little context for this Table. Select a larger default model in OpenCode.",
-      "insufficient_model_context",
     );
   }
   return { outputTokens, contextTokens, inputTokens };
@@ -147,14 +130,12 @@ async function defaultModel(
   if (selected.location.directory !== location.directory || !model?.enabled || !id || !nativeModel.test(id)
     || !/^[\w.:-]+$/.test(model.providerID)
     || (model.type !== undefined && model.type !== "chat") || !model.capabilities?.tools) {
-    throw new ProviderSetupError(`No suitable OpenCode default model is enabled. ${modelHelp}`, "unsuitable_model");
+    throw new LaunchError(`No suitable OpenCode default model is enabled. ${modelHelp}`);
   }
   const provider = await client.provider.get({ location, providerID: model.providerID }, request);
   if (provider.location.directory !== location.directory || provider.data.id !== model.providerID
     || provider.data.activation === "disabled" || !provider.data.integrationID) {
-    throw new ProviderSetupError(
-      `The OpenCode default model has no enabled subscription integration. ${modelHelp}`, "subscription_integration_unavailable",
-    );
+    throw new LaunchError(`The OpenCode default model has no enabled subscription integration. ${modelHelp}`);
   }
   const integrations = await client.integration.list({ location }, request);
   // OpenCode 2.5.1 orders connections the same way it selects the active
@@ -162,9 +143,7 @@ async function defaultModel(
   const active = integrations.data.find(({ id }) => id === provider.data.integrationID)?.connections[0];
   if (integrations.location.directory !== location.directory || active?.type !== "credential"
     || active.method !== "oauth" || active.status !== undefined) {
-    throw new ProviderSetupError(
-      `The default model is not connected to a signed-in OpenCode subscription. ${modelHelp}`, "missing_oauth",
-    );
+    throw new LaunchError(`The default model is not connected to a signed-in OpenCode subscription. ${modelHelp}`);
   }
   return { model: id, ...modelBudget(model, system, purpose) };
 }
@@ -189,36 +168,28 @@ export async function openNativeProvider(
       await rm(directory, { recursive: true, force: true });
     }
   }
-  let setupDeadline: AbortSignal | undefined;
   try {
     if (inside(checkout, directory) || inside(adventure, directory)) {
-      throw new ProviderSetupError(
-        "The OpenCode role Location must be separate from this checkout and adventure data", "role_location_conflict",
-      );
+      throw new LaunchError("The OpenCode role Location must be separate from this checkout and adventure data");
     }
-    const deadline = setupDeadline = AbortSignal.timeout(25_000);
+    const deadline = AbortSignal.timeout(25_000);
     const request = AbortSignal.any([signal, deadline]);
     const service = { client, location };
     contacted = true;
     await prepareRoleService(service, request).catch((error: unknown) => {
       if (error instanceof RoleInventoryTimeout || (deadline.aborted && request.reason === deadline.reason)) {
-        throw new ProviderSetupError("Timed out waiting for the isolated Table role plugin in OpenCode.", "setup_timeout");
+        throw new LaunchError("Timed out waiting for the isolated Table role plugin in OpenCode.");
       }
-      throw new ProviderSetupError(
+      throw new LaunchError(
         "Could not load the isolated Table role plugin in OpenCode. Use a compatible OpenCode 2.5.1 service and rerun ./setup.",
-        "incompatible_plugin",
       );
     });
     const model = await defaultModel(client, location, system, request, purpose);
     console.log("[table-daemon] OpenCode role plugin and subscription model ready");
     return { provider: { ...model, service }, close };
   } catch (error) {
-    const timedOut = setupDeadline?.aborted && !signal.aborted;
     await close().catch(() => console.error("[table-daemon] Could not close the OpenCode role Location"));
     if (error instanceof LaunchError) throw error;
-    throw new ProviderSetupError(
-      `Could not resolve the default model from the local OpenCode service. ${modelHelp}`,
-      timedOut ? "setup_timeout" : "model_resolution_failed",
-    );
+    throw new LaunchError(`Could not resolve the default model from the local OpenCode service. ${modelHelp}`);
   }
 }

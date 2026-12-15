@@ -63,10 +63,7 @@ Many domain cards require a Spellcast Roll. This is a standard Duality Dice acti
 
 ### Making a Spellcast Roll
 
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": [trait] }
-```
+Add the Hope and Fear dice and the appropriate Spellcast Trait modifier. At the Table, state the trait in the check offer and use the recorded Duality Dice once the player accepts.
 
 **Spellcast Trait**: Determined by your **subclass**, not class. Each subclass specifies which trait is used for all Spellcast Rolls. Guardian and Warrior subclasses have no Spellcast Trait (martial classes).
 

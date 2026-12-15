@@ -34,14 +34,7 @@ Spell Attack Modifier = Proficiency Bonus + Spellcasting Ability Modifier
 **Example**: Same level 5 Wizard with Intelligence 18.
 - Spell Attack Modifier = 3 + 4 = **+7**
 
-To make a spell attack, Use the mcp__corvran__roll_dice tool:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 20 }], "modifier": 7 }
-```
-
-Compare the result against the target's Armor Class (AC).
+For this Wizard's spell attack, roll 1d20 + 7 and compare the total to the target's Armor Class (AC).
 
 ## Spell Slots
 
@@ -112,14 +105,7 @@ Maximum DC is 30 (from 60+ damage).
 **Example**: A Wizard concentrating on Haste takes 18 damage.
 - DC = max(10, 18/2) = max(10, 9) = **DC 10**
 
-Roll the concentration save:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 20 }], "modifier": 2 }
-```
-
-(Assuming Constitution save modifier of +2)
+With a Constitution save modifier of +2, roll 1d20 + 2 against DC 10.
 
 If the save fails, the spell ends immediately.
 
@@ -128,20 +114,11 @@ If the save fails, the spell ends immediately.
 When a spell requires an attack roll:
 
 1. **Calculate modifier**: Proficiency Bonus + Spellcasting Ability Modifier
-2. **Roll attack**: Use the mcp__corvran__roll_dice tool with `1d20+[modifier]`
+2. **Roll attack**: Roll 1d20 and add the modifier. At the Table, record the d20 through the accepted check.
 3. **Compare to AC**: Meet or exceed target's AC to hit
 4. **Roll damage**: If hit, roll damage dice specified by the spell
 
-**Example**: Casting Chromatic Orb (ranged spell attack, 3d8 damage)
-
-```
-# Attack roll with +7 modifier
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 20 }], "modifier": 7 }
-# If result >= target AC, roll damage
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 3, "d": 8 }] }
-```
+**Example:** For Chromatic Orb, roll 1d20 + 7 for the ranged spell attack. If the total meets or exceeds the target's AC, roll 3d8 damage.
 
 ## Saving Throw Spells
 

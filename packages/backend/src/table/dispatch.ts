@@ -5,7 +5,7 @@ import {
   type Check, type Delivery, type Request, type Roll, type TableState,
 } from "./state";
 import type { ResolvedSystem } from "./systems";
-import { readWorld, searchWorld, updateWorld, type WorldSource } from "./world";
+import { readWorld, searchWorld, updateWorld } from "./world";
 
 export type DurableRoll = (requestId: string, checkId: string, produce: () => number[]) => Promise<number[]>;
 
@@ -65,7 +65,6 @@ export class RoleDispatch {
     private readonly request?: Request,
     private readonly durableRoll?: DurableRoll,
     private readonly narrationEnabled = false,
-    private readonly worldSources: readonly WorldSource[] = [],
   ) {
     this.tools = new Set(availableTools(actor, system, isClarification(state, request)));
   }
@@ -171,9 +170,9 @@ export class RoleDispatch {
         this.fictionChanged = true;
         return { ok: true };
       case "search_world":
-        return searchWorld(this.state, this.worldSources, tool.query, tool.offset);
+        return searchWorld(this.state, tool.query, tool.offset);
       case "read_world":
-        return readWorld(this.state, this.worldSources, tool.id, tool.offset) ?? rejected("Invalid world record or offset");
+        return readWorld(this.state, tool.id, tool.offset) ?? rejected("Invalid world record or offset");
       case "update_world": {
         const id = updateWorld(this.state.worldMemory, tool.text, tool.id);
         return id ? { ok: true, id } : rejected("No such editable world note");

@@ -254,18 +254,6 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   assertPrivateFree(dom, "rendered DOM");
   assert.ok(!dom.includes(journal), "a closed journal is not rendered");
 
-  for (const path of [
-    "/adventure/council-library",
-    "/api/daemon/adventures",
-    "/api/daemon/adventures/council-library/history",
-    "/api/daemon/player/snapshot",
-  ]) {
-    const response = await page.request.get(`${origin}${path}`, { maxRedirects: 0 });
-    assert.equal(response.status(), 404, `GET ${path} must be unavailable without redirecting`);
-    const body = await response.text();
-    assertPrivateFree(body, path);
-    assert.ok(!body.includes(journal), `${path} leaked the human journal`);
-  }
   for (const { body, url } of responses) assertPrivateFree(await body, url);
   provider.check();
 }

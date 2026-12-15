@@ -32,7 +32,7 @@ export async function runTableDaemon(): Promise<void> {
     const config = await readConfig(process.env);
     if (stopping()) return;
     stage = "claim the Unix socket";
-    lease = await claimSocket(config.socketPath, config.legacySocket);
+    lease = await claimSocket(config.socketPath);
     if (stopping()) return;
 
     if (config.mode === "ephemeral") temporaryRoot = await mkdtemp(join(tmpdir(), "corvran-table-offline-"));

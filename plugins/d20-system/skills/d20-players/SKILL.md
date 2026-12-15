@@ -8,18 +8,9 @@ version: 1.0.0
 
 Guide players through creating and advancing d20 system characters following SRD 5.2 rules.
 
-## File Structure
+## Character Records
 
-Character files follow the corvran directory structure with D20-specific content:
-
-```
-players/
-  {character-slug}/
-    sheet.md   # Use sheet-template.md format (stats, abilities, equipment, current HP, conditions)
-    story.md   # Use story-template.md format (objectives, story arcs, recent events)
-```
-
-The `sheet.md` contains character data including current game state (HP, conditions, spell slots). The `story.md` tracks narrative elements like objectives and story arcs.
+Keep stats, abilities, equipment, HP, conditions, and spell slots on the character sheet. Use the story template for objectives, story arcs, and recent events.
 
 ## Character Creation Overview
 
@@ -39,14 +30,7 @@ Offer three methods to generate the six ability scores.
 Use these six scores, assigning each to one ability: **15, 14, 13, 12, 10, 8**
 
 ### Random Generation
-For each of the six abilities, roll 4d6 and sum the highest three dice:
-
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 4, "d": 6 }] }
-```
-
-Discard the lowest roll from the result and sum the remaining three. Repeat six times.
+For each of the six abilities, roll 4d6, discard the lowest die, and sum the remaining three.
 
 ### Point Buy
 Start with 27 points. Each ability starts at 8 (free). Costs to increase:
@@ -118,7 +102,7 @@ Passive Perception = 10 + Wisdom (Perception) modifier
 
 ## Recording the Character
 
-Write character data to `players/{character-slug}/sheet.md` using the D20 template:
+Fill in the character sheet using the D20 template:
 
 ```
 references/sheet-template.md
@@ -131,7 +115,7 @@ references/sheet-example.md
 
 ### D20 Sheet Sections
 
-The sheet.md file must include:
+The character sheet must include:
 
 1. **Character Identity** - Name, class, level, species, background, alignment
 2. **Ability Scores** - All six scores with modifiers
@@ -164,11 +148,7 @@ When a character gains enough XP to level up:
 
 1. **Increase Hit Points** - Roll Hit Die + CON modifier (or use fixed value):
 
-Roll HP:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 10 }] }
-```
+For example, roll 1d10 and add the Constitution modifier for a class with a d10 Hit Die.
 
 Fixed HP values per level:
 | Class                                        | HP per Level         |
@@ -194,25 +174,11 @@ To take a level in a new class:
 
 ## Rolling During Character Creation
 
-Use the mcp__corvran__roll_dice tool for all randomization:
+These are character-creation rolls, not Table checks. If a player chooses a randomized option in Session Zero, ask for their roll results rather than inventing them.
 
-**Ability Score (4d6 drop lowest)**:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 4, "d": 6 }] }
-```
-
-**Starting Gold (if not using equipment packs)**:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 5, "d": 4 }] }
-```
-
-**Trinket Roll**:
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 100 }] }
-```
+- **Ability score:** Roll 4d6 and discard the lowest die.
+- **Starting gold (if not using equipment packs):** Roll 5d4 for this example.
+- **Trinket:** Roll 1d100.
 
 ## References
 

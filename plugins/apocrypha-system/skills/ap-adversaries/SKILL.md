@@ -97,7 +97,7 @@ Fear abilities are special capabilities the GM triggers by spending Fear tokens.
 
 ### Step 7: Record the Adversary
 
-Write the adversary's keyword block into `world.md` when introducing a significant adversary. Minor adversaries encountered once can be narrated inline.
+Record the adversary's keyword block in the GM notes when introducing a significant adversary. Minor adversaries encountered once can be narrated inline.
 
 Use `references/adversary-template.md` for the format.
 
@@ -126,14 +126,11 @@ When an adversary keyword takes stress, narrate the degradation:
 - "Impenetrable Scales (+3)" at 2 stress: cracks appear, showing vulnerable flesh
 - "Ancient Terror of the Skies (+3)" at 3 stress: one wing drags, flight is labored
 
-## Using the Dice Tool
+## Example Attack Check
 
 Adversaries don't roll in Apocrypha (player-rolls-everything), but the GM uses difficulty numbers derived from the adversary's tier. The player rolls against these difficulties.
 
-**Player attacking a standard adversary (difficulty 14, keyword +2)**:
-```json
-{ "groups": [{ "n": 1, "d": 12, "label": "hope" }, { "n": 1, "d": 12, "label": "fear" }], "modifier": 2, "threshold": 14 }
-```
+For a player attacking a standard adversary at difficulty 14 with a +2 keyword, offer those terms. After the player accepts, use the Table's recorded Hope and Fear dice. Add both dice and 2, then compare the total to 14.
 
 ## References
 

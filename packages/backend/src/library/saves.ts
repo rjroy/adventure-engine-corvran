@@ -5,8 +5,6 @@ import { LibraryAdventureSchema, LibraryDraftSchema } from "@corvran/shared";
 import { z } from "zod";
 import { LaunchError, type LaunchConfig } from "../launcher/config";
 import { lockAdventure } from "../storage/files";
-import type { OpenTableOptions } from "../table";
-import { legacyCollection } from "./legacy";
 
 const summary = LibraryAdventureSchema.omit({ art: true });
 export type Summary = z.infer<typeof summary>;
@@ -20,11 +18,8 @@ const catalog = z.object({
   (draft?.revision ?? 0) === chatKeys.length && (draft?.messages.length ?? 0) === chatKeys.length * 2
   && new Set(chatKeys).size === chatKeys.length);
 export type CatalogData = z.infer<typeof catalog>;
-const scenario = z.strictObject({
-  sheet: z.string().min(1), world: z.string().min(1), legacy: legacyCollection.optional(),
-});
-export type Scenario = z.infer<typeof scenario>;
-type SavedGame = LaunchConfig["game"] & Pick<OpenTableOptions, "initialHumanMemory" | "worldSources">;
+const scenario = z.strictObject({ sheet: z.string().min(1), world: z.string().min(1) });
+type Scenario = z.infer<typeof scenario>;
 const privateDirectory = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
 function checkPrivate(path: string, directory: boolean) {
@@ -69,13 +64,10 @@ function profileSummary(config: LaunchConfig) {
 }
 
 // Admission and the eventual first open must use exactly the same roster and rules.
-export function newGame(entry: Summary, { sheet, world, legacy }: Scenario,
-  packageDirectories: LaunchConfig["game"]["packageDirectories"]): SavedGame {
+export function newGame(entry: Summary, { sheet, world }: Scenario,
+  packageDirectories: LaunchConfig["game"]["packageDirectories"]): LaunchConfig["game"] {
   return {
     adventureID: entry.id, system: entry.system, world, packageDirectories,
-    // Keep source positions stable once published: checkpointed reads use them.
-    worldSources: legacy?.sources,
-    initialHumanMemory: legacy?.journals.map(({ text }) => text),
     participants: [
       { id: "gm", name: "Game Master", role: "gm", controller: "agent" },
       { id: "player", name: entry.character, role: "character", controller: "human", sheet },
@@ -187,7 +179,7 @@ export async function openSaves(config: LaunchConfig) {
       }
     }
 
-    async function load(entry: Summary): Promise<{ root: string; game: SavedGame }> {
+    async function load(entry: Summary): Promise<{ root: string; game: LaunchConfig["game"] }> {
       if (entry.id === seed?.id && config.root) {
         const path = join(root, basename(config.root));
         if (!checkPrivate(path, true)) throw new LaunchError("Missing library profile save");

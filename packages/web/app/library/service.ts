@@ -25,8 +25,7 @@ export async function readLibrary(signal: AbortSignal) {
 }
 
 export async function changeLibrary<T>(command: LibraryCommand, schema: Schema<T>, signal: AbortSignal) {
-  const deadlines = command.kind === "import" ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
-  const timeout = AbortSignal.timeout(deadlines.browser);
+  const timeout = AbortSignal.timeout(libraryWriteTimeoutMs.browser);
   // Parse before sending so a malformed form never starts a mutation.
   const body = JSON.stringify(LibraryCommandSchema.parse(command));
   try {

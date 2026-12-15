@@ -50,9 +50,9 @@ function cut(text: string, start: number, limit: number) {
   return splitsPair(text, end) ? end - 1 : end;
 }
 
-export function fitPrefix(text: string, fits: (part: string) => boolean, limit = text.length): string | undefined {
+function fitPrefix(text: string, fits: (part: string) => boolean): string | undefined {
   let low = 1;
-  let high = Math.min(text.length, limit);
+  let high = text.length;
   let best: string | undefined;
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
@@ -136,8 +136,7 @@ export function searchRecords(
       break;
     }
     const excerpt = text.slice(found, cut(text, found, excerptLimit));
-    // A source can span hundreds of pages. Its read handle starts just before
-    // the hit; editable notes always retain their original stable ID.
+    // An exchange read starts just before the hit. Editable notes keep their stable ID.
     const start = cut(text, 0, Math.max(0, found - 100));
     matches.push(source ? { id: `${id}@${start}`, source, excerpt } : { id, excerpt });
     if (offset === undefined && matches.length === searchLimit) break;

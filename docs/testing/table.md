@@ -17,7 +17,7 @@ bunx tsc --build packages/shared
 bun test packages/backend/tests/library
 ```
 
-The [catalog tests](../../packages/backend/tests/library/catalog.test.ts) exercise the real daemon socket with disposable profiles. They check that the original Table save is listed, imports include directly referenced Markdown without copying unsafe or unrelated files, and an oversized setup leaves the draft and list of saves unchanged. The [handoff test](../../packages/backend/tests/library/handoff.test.ts) uses a loopback model fixture to draft an adventure, resume after restart, save reviewed edits, and play a turn in the selected save.
+The [handoff test](../../packages/backend/tests/library/handoff.test.ts) uses a disposable profile, the real daemon socket, and a loopback model fixture. It drafts an adventure, resumes the draft after a restart, saves reviewed edits, and plays a turn in the selected save.
 
 The [artwork tests](../../packages/backend/tests/library/art.test.ts) use a test-owned `codex` executable. They check opt-in, rejection of API-key and missing logins, no automatic retries or fallback, and rejection of unsafe staging and invalid output. They also check that the filtered scene description reaches Codex through standard input without incidental actions. They do not use a real Codex login or generate live images.
 
@@ -72,7 +72,7 @@ bunx tsc --build packages/shared
 node packages/web/tests/library/smoke.mjs
 ```
 
-The [library smoke](../../packages/web/tests/library/smoke.mjs) runs Chromium against Next and a scripted library socket. It checks Continue and reload, explicit import, mobile Session Zero and draft review in a fresh browser context, gameplay while artwork is pending, and fetching the ready image. It checks browser and proxy behavior, not daemon persistence or image generation.
+The [library smoke](../../packages/web/tests/library/smoke.mjs) runs Chromium against Next and a scripted library socket. It checks Continue and reload, mobile Session Zero and draft review in a fresh browser context, gameplay while artwork is pending, and fetching the ready image. It checks browser and proxy behavior, not daemon persistence or image generation.
 
 ### Browser against a scripted socket
 
@@ -80,7 +80,7 @@ The [library smoke](../../packages/web/tests/library/smoke.mjs) runs Chromium ag
 node packages/web/tests/table/smoke.mjs
 ```
 
-The [browser smoke](../../packages/web/tests/table/smoke.mjs) starts a loopback Next dev server and a scripted Unix-socket fixture. It sets `TABLE_SOCKET_PATH` and `TABLE_BROWSER_ORIGIN` for Next. It checks refresh during a pending Ask, replay after disconnect, Say and Act, journal privacy, pause and resume, and the **Use GM response** narration fallback. It tests a later pause after Resume both over a live feed and when the browser has to refresh its snapshot, and checks that reconnect does not resubmit the earlier command. It also opens the player rules by keyboard, checks the browser JSON, SSE, and DOM for GM-only reference canaries, and verifies the removed routes return 404.
+The [browser smoke](../../packages/web/tests/table/smoke.mjs) starts a loopback Next dev server and a scripted Unix-socket fixture. It sets `TABLE_SOCKET_PATH` and `TABLE_BROWSER_ORIGIN` for Next. It checks refresh during a pending Ask, replay after disconnect, Say and Act, journal privacy, pause and resume, and the **Use GM response** narration fallback. It tests a later pause after Resume both over a live feed and when the browser has to refresh its snapshot, and checks that reconnect does not resubmit the earlier command. It also opens the player rules by keyboard and checks the browser JSON, SSE, and DOM for GM-only reference canaries.
 
 The fixture goes directly to `/table` in single-config mode and provides already-scoped rules and player state. This verifies browser and proxy behavior, not daemon persistence or actual participant projection.
 

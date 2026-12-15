@@ -12,32 +12,13 @@ Advantage means rolling 2d20 and taking the higher result. Disadvantage means ta
 
 ## Dice Convention
 
-Use the `mcp__corvran__roll_dice` tool for all rolls. The tool accepts groups of dice with optional labels, a modifier, and a threshold. The engine handles all arithmetic.
+At the Table, use `offer_check` to state the difficulty, stakes, and applicable modifier. After the player accepts, use `roll_check` to record the d20 and apply the agreed modifier. The Table check records one d20; the other dice procedures below describe the rules, not additional check options.
 
-**Ability check** (Athletics +5 vs DC 15):
-```json
-{ "groups": [{ "n": 1, "d": 20, "label": "athletics" }], "modifier": 5, "threshold": 15 }
-```
-
-**Attack roll** (longsword +7 vs AC 16):
-```json
-{ "groups": [{ "n": 1, "d": 20, "label": "attack" }], "modifier": 7, "threshold": 16 }
-```
-
-**Damage roll** (longsword, 1d8+4):
-```json
-{ "groups": [{ "n": 1, "d": 8, "label": "slashing" }], "modifier": 4 }
-```
-
-**Ability scores** (4d6, drop lowest manually):
-```json
-{ "groups": [{ "n": 4, "d": 6 }] }
-```
-
-When rolling advantage or disadvantage, roll 2d20 and narrate which result applies:
-```json
-{ "groups": [{ "n": 2, "d": 20, "label": "advantage" }], "modifier": 5, "threshold": 15 }
-```
+- **Ability check:** Roll 1d20 + 5 for Athletics against DC 15.
+- **Attack roll:** Roll 1d20 + 7 for a longsword attack against AC 16.
+- **Damage roll:** Roll 1d8 + 4 for longsword slashing damage.
+- **Ability scores:** Roll 4d6, discard the lowest die, and add the other three.
+- **Advantage or disadvantage:** For Athletics against DC 15, roll 2d20. Take the higher die with advantage or the lower die with disadvantage, then add 5.
 
 Always narrate the meaningful result: "You rolled 14 + 5 = 19 against AC 16, a solid hit!" Include the math so the player can follow.
 
@@ -74,6 +55,6 @@ When no character sheet exists, guide the player through d20 character creation.
 6. Choose starting equipment or roll for gold
 7. Name the character and establish their personality, bonds, and goals
 
-When no world document exists, establish a starting scenario appropriate to the characters: a tavern rumor, a posted bounty, a call from an old ally. Ground the opening scene in a specific place with sensory detail and an immediate hook that invites action.
+When the setting is not yet established, build a starting scenario appropriate to the characters: a tavern rumor, a posted bounty, a call from an old ally. Ground the opening scene in a specific place with sensory detail and an immediate hook that invites action.
 
 Use the d20-* skills for rules lookup, combat resolution, spellcasting, creature stat blocks, and character advancement procedures.

@@ -3,18 +3,15 @@ import {
   LibraryAdventureSchema, LibraryCommandSchema, LibraryDraftSchema, LibraryIndexSchema,
   LibraryOpenSchema, libraryWriteTimeoutMs, type LibraryCommand, type LibraryDraft,
 } from "@corvran/shared";
-import { defaultRoleContextTokens, defaultRoleOutputTokens } from "../agents/opencode";
-import { fitsOpeningTurn, openingTurnRoom } from "../game/cast";
+import { providerFailureDetails } from "../agents/provider-diagnostics";
+import { fitsOpeningTurn } from "../game/cast";
 import { openAdventure, providerFor } from "../launcher/adventure";
 import { allowsArtwork, LaunchError, type LaunchConfig } from "../launcher/config";
 import { allowedRequest, createPlayerApp } from "../player-api";
 import { discoverSystems } from "../table/systems";
 import { createArtwork } from "./art";
 import { converse, InvalidSessionZeroProposal, SessionZeroLimit } from "./creation";
-import { importDiagnostics, type ImportDiagnostics } from "./import-diagnostics";
-import { collectLegacySources, currentRecords, discoverLegacy, LegacyTooLarge, sourceAuthority } from "./legacy";
-import { migrate } from "./migration";
-import { newGame, openSaves, type Scenario, type Summary } from "./saves";
+import { newGame, openSaves, type Summary } from "./saves";
 
 type Active = {
   id: string;
@@ -23,7 +20,7 @@ type Active = {
   game: Awaited<ReturnType<typeof openAdventure>>;
 };
 type Chat = Extract<LibraryCommand, { kind: "chat" }>;
-type Save = Extract<LibraryCommand, { kind: "import" | "create" }>;
+type Create = Extract<LibraryCommand, { kind: "create" }>;
 
 const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const overBudget = "The world and character sheet are too large for this Table. Shorten them before trying again.";
@@ -64,7 +61,7 @@ async function parseCommand(request: Request) {
 export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
   const { library, authority, browserOrigin } = config;
   if (!library) throw new LaunchError("Missing Table library profile");
-  const { sources, root, testRoot } = library;
+  const { root, testRoot } = library;
   const directories = config.game.packageDirectories;
   const systems = await discoverSystems(directories);
   const saves = await openSaves(config);
@@ -174,103 +171,21 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     return next;
   }
 
-  async function convert(
-    item: Summary, legacyId: string, signal: AbortSignal, diagnostics?: ImportDiagnostics,
-  ): Promise<Scenario> {
-    diagnostics?.advance("sources");
-    const legacy = await collectLegacySources(sources, legacyId, (reason) => diagnostics?.advance("sources", reason));
-    if (!legacy) throw new Rejected(404, "This legacy adventure cannot be imported.");
-    if (diagnostics) {
-      const bytes = (documents: readonly { text: string }[]) =>
-        documents.reduce((total, { text }) => total + Buffer.byteLength(text), 0);
-      diagnostics.record("sources_collected", {
-        sourceCount: legacy.sources.length, sourceBytes: bytes(legacy.sources),
-        journalCount: legacy.journals.length, journalBytes: bytes(legacy.journals),
-      });
-    }
-    signal.throwIfAborted();
-    // Bounded searches should show current records before older claims.
-    legacy.sources.sort((a, b) => sourceAuthority[b.kind] - sourceAuthority[a.kind]);
-    const { sheet, world } = currentRecords(legacy.sources);
-    const game = (text: string) => newGame(item, { sheet, world: text }, directories);
-    // Include history in admission only, never in the mandatory opening prompt.
-    const history = legacy.sources.filter(({ kind }) => kind === "history" || kind === "archive");
-    const combined = [world, ...history.map(({ text }) => text)].join("\n\n");
-    // The active model may be narrower than the Table even for an exact import.
-    // Only offline fixtures have no provider to constrain admission.
-    diagnostics?.advance("provider");
-    const location = await providerFor(config, root, item.system, signal);
-    try {
-      diagnostics?.advance("budget");
-      const openingRoomBytes = await openingTurnRoom(game(combined), location?.provider);
-      const exact = openingRoomBytes >= 0;
-      diagnostics?.record("route_selected", {
-        route: exact ? "exact" : "migration", openingRoomBytes,
-        providerAvailable: location !== undefined,
-        ...(location ? {
-          contextTokens: location.provider.contextTokens ?? defaultRoleContextTokens,
-          inputTokens: location.provider.inputTokens ?? location.provider.contextTokens ?? defaultRoleContextTokens,
-          outputTokens: location.provider.outputTokens ?? defaultRoleOutputTokens,
-        } : {}),
-      });
-      if (exact) return { sheet, world, legacy };
-      if (!location) {
-        diagnostics?.advance("provider");
-        throw new Rejected(503, "Migrating this adventure requires an available subscription.");
-      }
-      const room = await openingTurnRoom(game(""), location.provider);
-      if (room < 1) {
-        diagnostics?.advance("budget", "opening_sheet_too_large");
-        throw new Rejected(413, "The current character sheet cannot fit this Table's opening turn.");
-      }
-      diagnostics?.advance("migration");
-      const briefing = await migrate(item.id, legacy.sources, room, location.provider, signal, diagnostics);
-      diagnostics?.advance("budget");
-      if (!await fitsOpeningTurn(game(briefing), location.provider)) {
-        diagnostics?.advance("budget", "migrated_briefing_too_large");
-        throw new Rejected(413, "The migrated briefing and sheet cannot fit the opening turn.");
-      }
-      return { sheet, world: briefing, legacy };
-    } catch (error) {
-      diagnostics?.beforeCleanup(error);
-      throw error;
-    } finally {
-      try {
-        await location?.close();
-      } catch (error) {
-        diagnostics?.onCleanupFailure();
-        throw error;
-      }
-    }
-  }
-
-  async function save(command: Save, signal: AbortSignal, diagnostics?: ImportDiagnostics) {
-    const creating = command.kind === "create";
-    const system = creating ? editing(command).system : command.system;
-    diagnostics?.advance("admission", "system_unavailable");
+  async function create(command: Create, signal: AbortSignal) {
+    const { system } = editing(command);
     checkSystem(system);
     const item: Summary = {
       id: crypto.randomUUID(), title: command.title, system, character: command.character,
       artStyle: command.artStyle, lastPlayed: null,
     };
-    const contents = creating ? { sheet: command.sheet, world: command.world }
-      : await convert(item, command.legacyId, signal, diagnostics);
+    const contents = { sheet: command.sheet, world: command.world };
     const limits = config.mode === "test-provider" ? config.provider : undefined;
-    if (creating && !await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
+    if (!await fitsOpeningTurn(newGame(item, contents, directories), limits)) {
       throw new Rejected(413, overBudget);
     }
-    diagnostics?.advance("publication");
-    try {
-      await saves.publish(item.id, contents, {
-        ...saves.data, adventures: [...saves.data.adventures, item],
-        ...(creating ? { draft: null, chatKeys: [] } : {}),
-      }, signal);
-    } catch (error) {
-      // A sync or close error can occur after the manifest was renamed.
-      if (diagnostics && saves.data.adventures.some(({ id }) => id === item.id)) diagnostics.publish(false);
-      throw error;
-    }
-    diagnostics?.publish();
+    await saves.publish(item.id, contents, {
+      ...saves.data, adventures: [...saves.data.adventures, item], draft: null, chatKeys: [],
+    }, signal);
     if (!command.artEnabled) return describe(item);
     return configure(item, true, command.artStyle).catch(() => unavailableArt(item));
   }
@@ -280,11 +195,10 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     return LibraryAdventureSchema.parse({ ...item, artStyle, art: state });
   }
 
-  async function change(command: LibraryCommand, signal: AbortSignal, diagnostics?: ImportDiagnostics) {
+  async function change(command: LibraryCommand, signal: AbortSignal) {
     signal.throwIfAborted();
-    if ((("artEnabled" in command && command.artEnabled) || (command.kind === "art" && command.enabled))
+    if (((command.kind === "create" && command.artEnabled) || (command.kind === "art" && command.enabled))
       && !allowsArtwork(testRoot)) {
-      diagnostics?.advance("admission", "artwork_unavailable");
       throw new Rejected(422, "Artwork generation is not available in this fixture.");
     }
     switch (command.kind) {
@@ -303,8 +217,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
         editing(command);
         await saves.commit({ ...saves.data, draft: null, chatKeys: [] });
         return { ok: true };
-      case "create":
-      case "import": return save(command, signal, diagnostics);
+      case "create": return create(command, signal);
       case "art": {
         // The artwork store owns both the visible settings and the render
         // inputs. A settings edit must not also commit the library manifest.
@@ -327,39 +240,31 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
       return art.image(artworkId(entry(id).id), version);
     }
     const { adventures, draft } = saves.data;
-    const [items, legacy] = await Promise.all([Promise.all(adventures.map(describe)), discoverLegacy(sources)]);
-    return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems, legacy }), { headers });
+    const items = await Promise.all(adventures.map(describe));
+    return Response.json(LibraryIndexSchema.parse({ adventures: items, draft, systems }), { headers });
   }
 
-  async function handle(request: Request, allowLongResponse?: () => void) {
+  async function handle(request: Request) {
     const url = new URL(request.url);
     if (url.pathname !== "/library") return player.fetch(request);
     if (!allowedRequest(request, authority, browserOrigin)) return failure(403, "Request not allowed.");
     let action: string = request.method;
-    let diagnostics: ImportDiagnostics | undefined;
     try {
       if (request.method === "GET") return await read(url.searchParams);
       if (request.method !== "POST") return failure(405, "Method not allowed.");
       const command = !url.search && await parseCommand(request).catch(() => undefined);
       if (!command) return failure(400, "Invalid library command.");
       action = command.kind;
-      const deadlines = command.kind === "import" ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
-      const deadline = AbortSignal.timeout(deadlines.daemon);
+      const deadline = AbortSignal.timeout(libraryWriteTimeoutMs.daemon);
       const signal = AbortSignal.any([shutdown, request.signal, deadline]);
-      if (command.kind === "import") {
-        diagnostics = importDiagnostics(request.headers.get("x-corvran-import-id"), signal, shutdown, request.signal, deadline);
-        allowLongResponse?.();
-      }
       // Validate revisions and resolve identities *inside* the same queue as publication.
-      const result = writes.then(() => change(command, signal, diagnostics));
+      const result = writes.then(() => change(command, signal));
       writes = result.then(() => {}, () => {});
       const body = await result;
       const response = Response.json(body, { headers });
-      if (diagnostics) diagnostics.complete();
-      else console.log(`[table-daemon] Library ${action} completed`);
+      console.log(`[table-daemon] Library ${action} completed`);
       return response;
     } catch (error) {
-      diagnostics?.fail(error);
       if (error instanceof SessionZeroLimit) {
         console.warn(`[table-daemon] Library chat exceeded the Session Zero ${error.limit} limit`);
         return failure(413, error.message);
@@ -368,12 +273,11 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
         console.warn("[table-daemon] Library chat rejected an invalid Session Zero proposal");
         return failure(422, "The Game Master couldn't apply that update. Try a shorter message or ask for one change at a time.");
       }
-      if (error instanceof LegacyTooLarge) return failure(413, overBudget);
       if (error instanceof Rejected) return failure(error.status, error.message);
-      if (!diagnostics) {
-        const detail = error instanceof LaunchError ? `: ${error.message}` : "";
-        console.error(`[table-daemon] Library ${action} failed${detail}`);
-      }
+      const provider = providerFailureDetails(error);
+      const detail = provider ? `: ${JSON.stringify(provider)}`
+        : error instanceof LaunchError ? `: ${error.message}` : "";
+      console.error(`[table-daemon] Library ${action} failed${detail}`);
       return failure(503, "The library could not complete the request.");
     }
   }

@@ -184,25 +184,9 @@ The Leader stays protected, Rally buffs the group, Bandits deal damage, Minions 
 
 ## Rolling Damage
 
-Use the mcp__corvran__roll_dice tool for attack resolution:
-
-**Rolling Corrupted Blade damage:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 8 }], "modifier": 2 }
-```
-
-**Rolling Throwing Dagger damage:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 6 }] }
-```
-
-**Rolling Ambush Strike bonus:**
-```
-Use the mcp__corvran__roll_dice tool:
-{ "groups": [{ "n": 1, "d": 6 }] }
-```
+- **Corrupted Blade damage:** Roll 1d8 + 2.
+- **Throwing Dagger damage:** Roll 1d6.
+- **Ambush Strike bonus:** Roll 1d6.
 
 ---
 
