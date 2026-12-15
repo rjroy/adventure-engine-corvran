@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,7 +11,7 @@ let trace: Awaited<ReturnType<typeof traceRoleService>>["roles"];
 let cancellation: Awaited<ReturnType<typeof traceRoleService>>["cancellation"];
 
 async function runRoleFixture(timeoutMs: number, ...args: string[]) {
-  const root = await mkdtemp("/tmp/opencode/corvran-role-fixture-");
+  const root = await mkdtemp(join(tmpdir(), "aec-role-"));
   try {
     const cwd = join(root, "caller");
     const sibling = join(root, "sibling");

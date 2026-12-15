@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spyOn, test } from "bun:test";
 import type { LibraryAdventure, LibraryCommand } from "@corvran/shared";
@@ -109,7 +110,7 @@ async function localIO<T>(work: Promise<T>): Promise<T> {
 }
 
 test.skipIf(process.platform !== "linux")("the proxy bounds library writes and keeps upstream errors private", async () => {
-  const root = await mkdtemp("/tmp/opencode/corvran-web-library-");
+  const root = await mkdtemp(join(tmpdir(), "aec-web-"));
   const socket = join(root, "table.sock");
   const keys = ["TABLE_SOCKET_PATH", "TABLE_BROWSER_ORIGIN", "TABLE_PUBLIC_ORIGIN"] as const;
   const previous = keys.map((key) => process.env[key]);

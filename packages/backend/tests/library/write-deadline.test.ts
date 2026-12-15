@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spyOn, test } from "bun:test";
 import { openCatalog } from "../../src/library/catalog";
@@ -7,7 +8,7 @@ import { openCatalog } from "../../src/library/catalog";
 const origin = "http://127.0.0.1:3000";
 
 test.skipIf(process.platform !== "linux")("catalog writes observe the deadline, request cancellation, and daemon shutdown", async () => {
-  const root = await mkdtemp("/tmp/opencode/corvran-write-deadline-");
+  const root = await mkdtemp(join(tmpdir(), "aec-write-"));
   const shutdown = new AbortController();
   try {
     const catalog = await openCatalog({
