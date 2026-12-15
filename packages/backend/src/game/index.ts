@@ -4,7 +4,7 @@ import type { OpenCodeProvider } from "../agents/opencode";
 import type { Store } from "../storage";
 import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
 import { openCast } from "./cast";
-import { loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
+import { continuityAfterTurn, loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
 import { humanView, playerFeed } from "./player";
 
 export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll"> & {
@@ -182,8 +182,7 @@ export async function openGame(options: OpenGameOptions) {
       const next = { ...committed, state };
       if (activation?.outcome === "committed") {
         delete next.progress;
-        const note = staged?.note;
-        if (note) next.continuity = [...committed.continuity.filter((other) => other.owner !== note.owner), note];
+        next.continuity = continuityAfterTurn(committed, state, activation.actor, staged?.note);
       } else if (activation?.budgetPause && staged && (staged.note || staged.fragment || staged.reads.length)) {
         // Only a budget boundary checkpoints validated intermediate work.
         // Provider errors and ordinary interruptions keep the previous

@@ -54,6 +54,8 @@ export const sceneArtTool = z.strictObject({
   scene: sceneArtExcerpt,
 });
 
+export const privateMemoryTools = ["remember", "recall", "search_memory", "read_memory", "update_memory"] as const;
+
 export const tableTool = z.discriminatedUnion("name", [
   targetedText.extend({ name: z.literal("observe") }),
   sceneArtTool,
@@ -68,6 +70,9 @@ export const tableTool = z.discriminatedUnion("name", [
   z.strictObject({ name: z.literal("handoff") }),
   z.strictObject({ name: z.literal("remember"), text }),
   z.strictObject({ name: z.literal("recall"), character: participantId.optional() }),
+  z.strictObject({ name: z.literal("search_memory"), query: text.max(200) }),
+  z.strictObject({ name: z.literal("read_memory"), id, offset: z.number().int().nonnegative().safe().optional() }),
+  z.strictObject({ name: z.literal("update_memory"), id, text }),
   z.strictObject({ name: z.literal("intent"), intent: characterIntent }),
   z.strictObject({ name: z.literal("read_world") }),
   z.strictObject({ name: z.literal("write_world"), text: z.string() }),
@@ -84,3 +89,14 @@ export const tableTool = z.discriminatedUnion("name", [
 
 export type Tool = z.infer<typeof tableTool>;
 export type ToolName = Tool["name"];
+
+export const replayableReadTools = [
+  "read_world", "read_roster", "read_character", "system_reference", "recall", "search_memory", "read_memory",
+] as const satisfies readonly ToolName[];
+export type ReplayableRead = Extract<Tool, { name: (typeof replayableReadTools)[number] }>;
+export const checkpointReadLimit = 64;
+const replayableReads: ReadonlySet<ToolName> = new Set(replayableReadTools);
+
+export function isReplayableRead(tool: Tool): tool is ReplayableRead {
+  return replayableReads.has(tool.name);
+}

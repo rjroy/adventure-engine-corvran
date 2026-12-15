@@ -30,6 +30,21 @@ test("every Table tool rejects unexpected fields instead of silently stripping t
     .map(({ name }) => name)).toEqual([]);
 });
 
+test("private memory tool inputs cannot select an owner or a file", () => {
+  const calls = [
+    { name: "search_memory", query: "key" },
+    { name: "read_memory", id: "record-1" },
+    { name: "update_memory", id: "record-1", text: "The key is brass." },
+  ];
+  for (const call of calls) {
+    expect(tableTool.safeParse(call).success).toBe(true);
+    for (const field of ["actor", "owner", "character", "path"]) {
+      expect(tableTool.safeParse({ ...call, [field]: "miriam" }).success).toBe(false);
+    }
+  }
+  expect(tableTool.safeParse({ name: "search_memory", query: "  " }).success).toBe(false);
+});
+
 test("a tool rejects unexpected fields on every nested character intent", () => {
   const intents: readonly CharacterIntent[] = [
     { kind: "ask_gm", text: "Is it locked?" },

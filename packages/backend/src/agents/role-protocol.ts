@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sceneArtTool, tableTool, type Tool } from "../table/protocol";
+import { privateMemoryTools, sceneArtTool, tableTool, type Tool } from "../table/protocol";
 
 const characterNameLimit = 120;
 export const sessionZeroReplyLimit = 1000;
@@ -93,7 +93,11 @@ export function gmTurn(input: unknown) {
   // Malformed or multiple art selections don't invalidate otherwise valid gameplay.
   // Count every selection before parsing so a malformed second one can't be ignored.
   const choice = selections.length === 1 ? sceneArtTool.safeParse(selections[0]) : undefined;
-  return { calls: gameplayCalls(operations), scene: choice?.success ? choice.data.scene : undefined };
+  const calls = gameplayCalls(operations);
+  if (calls.some(({ name }) => privateMemoryTools.some((tool) => tool === name))) {
+    throw new Error("Private memory operations are only available in character batches");
+  }
+  return { calls, scene: choice?.success ? choice.data.scene : undefined };
 }
 
 export function validInput(name: RoleTool, input: unknown): boolean {

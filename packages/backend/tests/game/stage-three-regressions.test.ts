@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PlayerEvent, PlayerSnapshot } from "@corvran/shared";
+import { z } from "zod";
 import type { OpenCodeProvider } from "../../src/agents/opencode";
 import { openGame, type GameTable, type OpenGameOptions } from "../../src/game";
 import { openStore, type Store } from "../../src/storage";
@@ -14,7 +15,8 @@ const linuxTest = test.skipIf(process.platform !== "linux");
 const timeout = 90_000;
 type Cast = ReturnType<typeof scriptedProvider>;
 type Game = Awaited<ReturnType<typeof openGame>> & { store: Store };
-type FixtureOptions = Partial<Pick<OpenGameOptions, "system" | "packageDirectories" | "random" | "world">>;
+type FixtureOptions = Partial<Pick<OpenGameOptions,
+  "system" | "packageDirectories" | "random" | "world" | "elapsedBudgetMs" | "tokenBudget" | "toolCallBudget">>;
 
 async function adventure<T>(run: (root: string) => Promise<T>) {
   const root = await mkdtemp(join(tmpdir(), "corvran-stage-three-"));
@@ -106,6 +108,7 @@ const refusal = "The owner withdraws permission before the roll.";
 
 linuxTest("CROSS-01: large model context cannot strand a turn on metered private history", () => adventure(async (root) => {
   const exchangeLimit = 32_000;
+  const limits = { tokenBudget: exchangeLimit };
   const cast = scriptedProvider({ contextTokens: 500_512, outputTokens: 512 });
   const facts = [
     ["🧭", "The archivist kept a basil seal."],
@@ -123,7 +126,7 @@ linuxTest("CROSS-01: large model context cannot strand a turn on metered private
     await cast.batch(table, "gm_turn", [{
       name: "adjudicate", request: id, observations: [{ to: "kael", text: earlierObservation }],
     }]);
-  });
+  }, limits);
   // Seed optional GM context without dozens of setup turns or an unrealistically
   // long SDK completion. An owner can edit this continuity between sessions.
   await writeFile(join(root, "gm", "notes.md"), privateHistory);
@@ -145,7 +148,7 @@ linuxTest("CROSS-01: large model context cannot strand a turn on metered private
     }
     assert.ok(receipt.id);
     return { id: receipt.id, snapshot };
-  });
+  }, limits);
   if (!setup) return;
 
   const measured: { tool: string; tokens: number }[] = [];
@@ -179,7 +182,7 @@ linuxTest("CROSS-01: large model context cannot strand a turn on metered private
       assert.deepEqual(await store.pending(), []);
       assert.ok(!facts.some(([, fact]) => JSON.stringify(snapshot).includes(fact)), "private GM history must stay private");
       return true;
-    });
+    }, limits);
     if (completed) {
       assert.ok(measured.filter(({ tool }) => tool === "save_continuity").every(({ tokens }) => tokens <= exchangeLimit),
         "reflection requests must also fit the Table exchange budget");
@@ -192,6 +195,7 @@ linuxTest("CROSS-01: large model context cannot strand a turn on metered private
 linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawing dice", () => adventure(async (root) => {
   let draws = 0;
   const system = await diceSystem(root, () => { draws++; return 0.5; }, [{ label: "amber", sides: 8 }]);
+  const limits = { ...system, tokenBudget: 32_000 };
   const cast = scriptedProvider({ contextTokens: 32_768, outputTokens: 512 });
   const unmetered = { usage: false };
   // Either leg fits this provider individually. Repeating both mandatory CJK
@@ -280,7 +284,7 @@ linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawin
     const id = acceptance.id;
     assert.ok(id);
     return { check, id, completed: await advanceCheck(game, check, id) };
-  }, system);
+  }, limits);
 
   if (started && !started.completed) {
     await play(root, cast.provider, async (game) => {
@@ -289,7 +293,7 @@ linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawin
       // A resumed exchange may yield at its first durable roll boundary.
       if (!completed && before === 0 && draws === 1) completed = await advanceCheck(game, started.check, started.id);
       assert.ok(completed, `reopening and resuming must not repeat the same budget stall: ${game.table.humanView().pauseReason}`);
-    }, system);
+    }, limits);
   }
 }), timeout);
 
@@ -1000,3 +1004,323 @@ linuxTest("editing a character journal and continuity together does not skip the
     assert.equal(table.humanView().floor, "human");
   });
 }), timeout);
+
+const memoryContext = 8_192;
+const memoryOutput = 512;
+const memoryLimits = { contextTokens: memoryContext, outputTokens: memoryOutput };
+// These cases stress the 6,912-byte cast context per call, not the total exchange
+// token/elapsed limits. The scripted provider independently meters each response.
+const memoryExchange = { tokenBudget: 65_536, elapsedBudgetMs: 2 * timeout };
+const memoryJournal = { kind: "character-journal", owner: "caldris" } as const;
+const memoryOwner = { role: "character", character: "caldris" } as const;
+const memoryQueryContext = z.object({
+  results: z.array(z.object({
+    call: z.object({ name: z.string(), id: z.string().optional(), offset: z.number().optional() }),
+    result: z.object({
+      ok: z.literal(true),
+      matches: z.array(z.object({ id: z.string(), excerpt: z.string() })).optional(),
+      text: z.string().optional(),
+      nextOffset: z.number().optional(),
+      memory: z.array(z.string()).optional(),
+    }),
+  })),
+});
+
+function memoryResults(input: string, wireBytes: number) {
+  assert.ok(wireBytes + memoryOutput <= memoryContext, "memory queries must fit the actual provider wire budget");
+  // The fixture joins the system instructions and the JSON user message with a newline.
+  return memoryQueryContext.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1))).results;
+}
+
+linuxTest("MEM-01: repeated private reads reach the last page and commit under the provider context cap", () =>
+  adventure(async (root) => {
+    const cast = scriptedProvider(memoryLimits);
+    const lateFact = "The ivory key is in the western lantern.";
+    const journal = `Lampkeeper ledger.\n${"Filed and checked. ".repeat(480)}\n${lateFact}`;
+    const proof = `Recovered from the last page: ${lateFact}`;
+    await play(root, cast.provider, async () => {});
+    await writeFile(join(root, "characters", "caldris", "journal.md"), journal);
+
+    await play(root, cast.provider, async ({ table, store }) => {
+      await invite(table, cast, "read-oversized-journal");
+      let id: string | undefined;
+      let cursor = 0;
+      let pages = 0;
+      let tail = "";
+      await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+        if (tool === "save_continuity") {
+          assert.ok(wireBytes + memoryOutput <= memoryContext);
+          return completion(tool, "I keep a lampkeeper ledger.");
+        }
+        assert.equal(tool, "character_turn");
+        const latest = memoryResults(input, wireBytes).at(-1);
+        if (!latest) {
+          assert.equal(id, undefined, "a continued query must carry its result");
+          return completion(tool, [{ name: "search_memory", query: "Lampkeeper ledger" }]);
+        }
+        if (latest.call.name === "search_memory") {
+          assert.equal(id, undefined);
+          id = latest.result.matches?.[0]?.id;
+          assert.ok(id);
+          return completion(tool, [{ name: "read_memory", id }]);
+        }
+
+        assert.equal(latest.call.name, "read_memory");
+        assert.ok(id);
+        assert.equal(latest.call.offset ?? 0, cursor, "the most recently requested page must be available");
+        const { text, nextOffset } = latest.result;
+        assert.ok(text, "each page must advance through the journal");
+        assert.equal(text, journal.slice(cursor, cursor + text.length));
+        cursor += text.length;
+        pages++;
+        tail = (tail + text).slice(-lateFact.length);
+        if (nextOffset !== undefined) {
+          assert.equal(nextOffset, cursor, "page offsets must advance without gaps");
+          return completion(tool, [{ name: "read_memory", id, offset: nextOffset }]);
+        }
+        assert.equal(cursor, journal.length);
+        assert.equal(tail, lateFact);
+        return completion(tool, [{ name: "remember", text: `Recovered from the last page: ${tail}` }]);
+      });
+      assert.equal(table.humanView().floor, "human",
+        `expected to finish the journal; stopped after ${pages} pages: ${table.humanView().pauseReason}`);
+      assert.ok(pages > 1, "the check must exercise repeated query rounds");
+      assert.ok((await store.readMarkdown(memoryJournal, memoryOwner))?.endsWith(proof));
+    }, memoryExchange);
+  }), timeout);
+
+for (const query of ["search_memory", "recall"] as const) {
+  linuxTest(`MEM-01: ${query} returns useful bounded data for a broad multibyte journal`, () => adventure(async (root) => {
+    const cast = scriptedProvider(memoryLimits);
+    const seed = scriptedProvider({ ...memoryLimits, contextTokens: 16_384 });
+    const entries = Array.from({ length: 12 }, (_, index) => `Archive ${index}: ${"密".repeat(220)}`);
+    const proof = `I reviewed the ${query} result.`;
+    // Keep distinct entries so a broad search exercises many maximum-size excerpts.
+    await play(root, seed.provider, async ({ table }) => {
+      await invite(table, seed, "seed-multibyte-journal");
+      await seed.batch(table, "character_turn", entries.map((text) => ({ name: "remember", text })));
+    });
+
+    await play(root, cast.provider, async ({ table, store }) => {
+      await invite(table, cast, `try-${query}`);
+      let sawResult = false;
+      await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+        if (tool === "save_continuity") {
+          assert.ok(wireBytes + memoryOutput <= memoryContext);
+          return completion(tool, "I keep several archive notes.");
+        }
+        assert.equal(tool, "character_turn");
+        const result = memoryResults(input, wireBytes).at(-1);
+        if (!result) {
+          return completion(tool, [query === "search_memory" ? { name: query, query: "密" } : { name: query }]);
+        }
+        assert.equal(result.call.name, query);
+        const texts = query === "search_memory" ? result.result.matches?.map(({ excerpt }) => excerpt) : result.result.memory;
+        assert.ok(texts?.some((text) => text.includes("密")), "the model must receive at least one matching excerpt or note");
+        assert.ok(Buffer.byteLength(JSON.stringify(texts)) < Buffer.byteLength(JSON.stringify(entries)),
+          "the model must not receive the whole multibyte journal as a query result");
+        sawResult = true;
+        return completion(tool, [{ name: "remember", text: proof }]);
+      });
+      assert.equal(table.humanView().floor, "human", `query must not strand the turn: ${table.humanView().pauseReason}`);
+      assert.ok(sawResult);
+      assert.ok((await store.readMarkdown(memoryJournal, memoryOwner))?.endsWith(proof));
+    }, memoryExchange);
+  }), timeout);
+}
+
+linuxTest("MEM-02: tool-budget pauses preserve the latest private page across reopen without replaying writes", () =>
+  adventure(async (root) => {
+    const cast = scriptedProvider(memoryLimits);
+    const limits = { ...memoryExchange, toolCallBudget: 3 };
+    const fact = "The spare lantern is in the eastern staircase.";
+    const journal = `Caretaker ledger.\n${"Filed and checked. ".repeat(325)}\n${fact}`;
+    const proof = `I recovered this from the last page: ${fact}`;
+    const discarded = "This over-budget draft must never be published.";
+    await play(root, cast.provider, async () => {}, limits);
+    await writeFile(join(root, "characters", "caldris", "journal.md"), journal);
+
+    const pages = new Map<number, number>();
+    let frontier = 0;
+    let finalProposals = 0;
+    let pauses = 0;
+    let finished = false;
+    for (let attempt = 0; attempt < 8 && !finished; attempt++) {
+      // Close the store and provider between attempts. The next agent must
+      // get its cursor from durable reads, not from the previous SDK session.
+      finished = await play(root, cast.provider, async ({ table, store }) => {
+        if (attempt === 0) {
+          await invite(table, cast, "read-ledger-across-reopens");
+        } else {
+          assert.equal(table.humanView().floor, "paused");
+          await table.resume();
+          assert.equal(table.humanView().floor, "table");
+        }
+        await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+          if (tool === "save_continuity") {
+            assert.ok(wireBytes + memoryOutput <= memoryContext);
+            return completion(tool, "I keep a caretaker ledger.");
+          }
+          assert.equal(tool, "character_turn");
+          const latest = memoryResults(input, wireBytes).at(-1);
+          if (!latest || latest.call.name === "search_memory") {
+            assert.equal(attempt, 0, "reopening must not restart the search or first page");
+            if (!latest) return completion(tool, [{ name: "search_memory", query: "Caretaker ledger" }]);
+            const id = latest.result.matches?.[0]?.id;
+            assert.ok(id);
+            return completion(tool, [{ name: "read_memory", id }]);
+          }
+
+          assert.equal(latest.call.name, "read_memory");
+          const { id, offset = 0 } = latest.call;
+          const { text, nextOffset } = latest.result;
+          assert.ok(id && text);
+          const end = offset + text.length;
+          assert.equal(text, journal.slice(offset, end));
+          if (pages.has(offset)) {
+            assert.equal(end, frontier, "only the latest completed page may be replayed");
+          } else {
+            assert.equal(offset, frontier, "paging must advance without gaps");
+            pages.set(offset, end);
+            frontier = end;
+          }
+          if (nextOffset !== undefined) {
+            assert.equal(nextOffset, end);
+            return completion(tool, [{ name: "read_memory", id, offset: nextOffset }]);
+          }
+          assert.equal(end, journal.length);
+          if (finalProposals++ === 0) {
+            // A final batch deliberately larger than the fresh tool budget
+            // must roll back any writes it executes before hitting the cap.
+            return completion(tool, [
+              { name: "remember", text: discarded },
+              { name: "remember", text: proof },
+              { name: "remember", text: discarded },
+              { name: "intent", intent: { kind: "wait" } },
+            ]);
+          }
+          return completion(tool, [{ name: "remember", text: proof }]);
+        });
+
+        const saved = await store.readMarkdown(memoryJournal, memoryOwner);
+        if (table.humanView().floor === "paused") {
+          assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
+          assert.equal(saved, journal, "paused drafts cannot publish a journal write");
+          pauses++;
+          return false;
+        }
+        assert.equal(table.humanView().floor, "human");
+        assert.equal(saved, `${journal}\n\n${proof}`);
+        return true;
+      }, limits);
+    }
+
+    assert.ok(finished, `paging stalled at ${frontier} after ${pauses} tool-budget pauses`);
+    assert.ok(pauses >= 2 && pages.size >= 4, "exercise multiple resumptions and more than one exchange of page reads");
+    assert.equal(finalProposals, 2, "the rejected draft must be proposed again before any write commits");
+    await play(root, cast.provider, async ({ table, store }) => {
+      assert.equal(await table.step(), null, "the committed activation must not run again");
+      assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), `${journal}\n\n${proof}`);
+    }, limits);
+  }), timeout);
+
+linuxTest("MEM-02: mixed sheet and journal reads leave budget to advance after reopening", () =>
+  adventure(async (root) => {
+    const cast = scriptedProvider(memoryLimits);
+    const limits = { ...memoryExchange, toolCallBudget: 2 };
+    const sheet = "Caldris is the annex watchkeeper.";
+    const fact = "The annex key is inside the empty tripwire spool.";
+    const journal = `Annex patrol ledger.\n${"Rechecked. ".repeat(345)}\n${fact}`;
+    const proof = `I finished reading the annex ledger: ${fact}`;
+    await play(root, cast.provider, async () => {});
+    const directory = join(root, "characters", "caldris");
+    await Promise.all([
+      writeFile(join(directory, "journal.md"), journal),
+      writeFile(join(directory, "character.md"), sheet),
+    ]);
+
+    // Find the record in an earlier turn so the mixed query starts with two
+    // available calls, without having to guess an opaque ID.
+    const recordId = await play(root, cast.provider, async ({ table }) => {
+      await invite(table, cast, "locate-annex-ledger");
+      let id: string | undefined;
+      await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+        if (tool === "save_continuity") return completion(tool, "I keep an annex patrol ledger.");
+        assert.equal(tool, "character_turn");
+        const [result] = memoryResults(input, wireBytes);
+        if (!result) return completion(tool, [{ name: "search_memory", query: "Annex patrol ledger" }]);
+        id = result.result.matches?.[0]?.id;
+        return completion(tool, [{ name: "intent", intent: { kind: "wait" } }]);
+      });
+      assert.ok(id);
+      assert.equal(table.humanView().floor, "human");
+      return id;
+    }, memoryExchange);
+
+    let frontier = 0;
+    let mixedResultsSeen = false;
+    let stalledResumes = 0;
+    let finished = false;
+    for (let attempt = 0; attempt < 8 && !finished; attempt++) {
+      const previousFrontier = frontier;
+      finished = await play(root, cast.provider, async ({ table, store }) => {
+        if (attempt === 0) {
+          await request(table, "invite-annex-watchkeeper", { kind: "wait" });
+          await cast.batch(table, "gm_turn", [{ name: "invite", character: "caldris" }, { name: "handoff" }]);
+          assert.equal(table.humanView().floor, "human");
+          assert.ok((await submit(table, "begin-fresh-annex-turn", { kind: "continue" })).ok);
+        } else {
+          assert.equal(table.humanView().floor, "paused");
+          await table.resume();
+        }
+        await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+          if (tool === "save_continuity") return completion(tool, "I keep an annex patrol ledger.");
+          assert.equal(tool, "character_turn");
+          const results = memoryResults(input, wireBytes);
+          if (!results.length) {
+            assert.equal(attempt, 0, "resume must not restart the mixed query from scratch");
+            return completion(tool, [
+              { name: "read_character", character: "caldris" }, { name: "read_memory", id: recordId },
+            ]);
+          }
+          const page = results.find(({ call }) => call.name === "read_memory");
+          assert.ok(page, "the journal page must survive replay");
+          if (!mixedResultsSeen) {
+            const character = results.find(({ call }) => call.name === "read_character");
+            assert.equal(character?.result.text, sheet, "the first mixed batch must return the authorized sheet and journal page");
+            mixedResultsSeen = true;
+          }
+          const offset = page.call.offset ?? 0;
+          const { text, nextOffset } = page.result;
+          assert.ok(text);
+          assert.equal(text, journal.slice(offset, offset + text.length));
+          assert.ok(offset <= frontier, "paging must not skip over unread text");
+          frontier = Math.max(frontier, offset + text.length);
+          if (nextOffset !== undefined) {
+            assert.equal(nextOffset, offset + text.length);
+            return completion(tool, [{ name: "read_memory", id: recordId, offset: nextOffset }]);
+          }
+          assert.equal(frontier, journal.length);
+          return completion(tool, [{ name: "remember", text: proof }]);
+        });
+
+        const saved = await store.readMarkdown(memoryJournal, memoryOwner);
+        if (table.humanView().floor === "paused") {
+          assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
+          assert.equal(saved, journal, "a suspended activation cannot commit a write");
+          return false;
+        }
+        assert.equal(table.humanView().floor, "human");
+        assert.equal(saved, `${journal}\n\n${proof}`);
+        return true;
+      }, limits);
+
+      stalledResumes = !finished && attempt > 0 && frontier === previousFrontier ? stalledResumes + 1 : 0;
+      assert.ok(stalledResumes < 3, `replayed mixed reads exhausted three fresh tool budgets at offset ${frontier}`);
+    }
+    assert.ok(finished && mixedResultsSeen, "the mixed read must reach a committed final write across reopens");
+    await play(root, cast.provider, async ({ table, store }) => {
+      assert.equal(await table.step(), null);
+      assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), `${journal}\n\n${proof}`);
+    }, limits);
+  }), timeout);

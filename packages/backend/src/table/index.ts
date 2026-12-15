@@ -1,8 +1,8 @@
 import { temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
 import { availableTools, isClarification, rejected, RoleDispatch, type DurableRoll, type ToolResult } from "./dispatch";
-import { humanCommand, participantInput, type Participant, type ToolName } from "./protocol";
+import { checkpointReadLimit, humanCommand, participantInput, type Participant, type ReplayableRead, type ToolName } from "./protocol";
 import {
-  addParticipant, emptyBudget, enqueueIntent, findParticipant, settleFloor, skippableNarrationId,
+  addParticipant, bindPrivateMemory, emptyBudget, enqueueIntent, findParticipant, settleFloor, skippableNarrationId,
   type Check, type Delivery, type Narration, type Receipt, type Request, type TableState,
 } from "./state";
 import { resolveSystem, type ResolvedSystem } from "./systems";
@@ -31,6 +31,8 @@ export interface Activation {
   readonly tools: readonly ToolName[];
   readonly signal: AbortSignal;
   call(tool: unknown): Promise<ToolResult>;
+  /** Restore a validated daemon checkpoint read before issuing any fresh calls. */
+  replayRead(tool: ReplayableRead): Promise<ToolResult>;
   readonly remainingTokens: number;
   /** Pause if a generation cannot fit. Only reportTokens charges usage. */
   preflightTokens(estimate: number): boolean;
@@ -39,6 +41,13 @@ export interface Activation {
 }
 
 export type Agent = (activation: Activation) => void | Promise<void>;
+
+const budgetPauseReasons = {
+  calls: "Exchange tool call budget reached",
+  tokens: "Exchange token budget reached",
+  time: "Exchange time budget reached",
+} as const;
+type BudgetPause = keyof typeof budgetPauseReasons;
 
 export interface RuntimeOptions {
   agents?: Readonly<Partial<Record<string, Agent>>>;
@@ -53,7 +62,7 @@ export interface RuntimeOptions {
   onActivation?: (event: Readonly<{
     actor: string; trigger: "request" | "invitation" | "reply" | "narration";
     requestId?: string;
-    budgetPause?: "tokens" | "time";
+    budgetPause?: BudgetPause;
     outcome: "committed" | "paused"; elapsedMs: number; calls: number; tokens: number;
   }>) => void;
 }
@@ -82,7 +91,7 @@ export class Table {
     this.limits = {
       activations: positiveLimit(runtime.activationBudget ?? 12),
       calls: positiveLimit(runtime.toolCallBudget ?? 64),
-      tokens: positiveLimit(runtime.tokenBudget ?? 32000),
+      tokens: positiveLimit(runtime.tokenBudget ?? 65_536),
       elapsedMs: positiveLimit(runtime.elapsedBudgetMs ?? 60000),
     };
   }
@@ -298,14 +307,14 @@ export class Table {
 
   private limitReached(budget: TableState["budget"]): string | undefined {
     if (budget.activations >= this.limits.activations) return "Exchange activation budget reached";
-    if (budget.calls >= this.limits.calls) return "Exchange tool call budget reached";
-    if (budget.tokens >= this.limits.tokens) return "Exchange token budget reached";
-    if (budget.elapsedMs >= this.limits.elapsedMs) return "Exchange time budget reached";
+    if (budget.calls >= this.limits.calls) return budgetPauseReasons.calls;
+    if (budget.tokens >= this.limits.tokens) return budgetPauseReasons.tokens;
+    if (budget.elapsedMs >= this.limits.elapsedMs) return budgetPauseReasons.time;
   }
 
   private async runActivation(
     draft: TableState, agent: Agent, dispatch: RoleDispatch,
-    data: Omit<Activation, "call" | "reportTokens" | "signal" | "remainingTokens" | "preflightTokens">,
+    data: Omit<Activation, "call" | "replayRead" | "reportTokens" | "signal" | "remainingTokens" | "preflightTokens">,
   ) {
     const started = performance.now();
     const controller = new AbortController();
@@ -315,9 +324,11 @@ export class Table {
     const tokenLimit = this.limits.tokens;
     const remainingMs = this.limits.elapsedMs - budget.elapsedMs;
     let reason: string | undefined;
-    let budgetPause: "tokens" | "time" | undefined;
+    let budgetPause: BudgetPause | undefined;
     let active = true;
     let acceptingCalls = true;
+    let freshCallsStarted = false;
+    let replayedReads = 0;
     let stop: (() => void) | undefined;
     let toolQueue = Promise.resolve();
     const stopped = new Promise<void>((resolve) => { stop = resolve; });
@@ -328,20 +339,26 @@ export class Table {
       controller.abort();
       stop?.();
     };
-    const pauseForBudget = (limit: "tokens" | "time") => {
+    const pauseForBudget = (limit: BudgetPause) => {
       if (!reason) budgetPause = limit;
-      halt(limit === "tokens" ? "Exchange token budget reached" : "Exchange time budget reached");
+      halt(budgetPauseReasons[limit]);
     };
-    const callTool = async (tool: unknown): Promise<ToolResult> => {
+    const callTool = async (tool: unknown, mode: "fresh" | "replay"): Promise<ToolResult> => {
       if (!active || reason || dispatch.ended) return rejected("Activation is no longer accepting tools");
       if (performance.now() - started >= remainingMs) pauseForBudget("time");
       if (reason) return rejected(reason);
       try {
-        return await dispatch.call(tool, () => active && !reason && performance.now() - started < remainingMs);
+        return await dispatch.call(tool, () => active && !reason && performance.now() - started < remainingMs, mode);
       } catch {
         if (active && !reason) halt("A Table tool failed");
         return rejected("A Table tool failed");
       }
+    };
+    const queueTool = (tool: unknown, mode: "fresh" | "replay") => {
+      // Later calls must see the result of an earlier durable roll before they can act.
+      const result = toolQueue.then(() => callTool(tool, mode));
+      toolQueue = result.then(() => undefined);
+      return Promise.race([result, cancelledTool]);
     };
     const activation: Activation = {
       ...data,
@@ -350,15 +367,21 @@ export class Table {
         if (!active || !acceptingCalls || reason || dispatch.ended) {
           return Promise.resolve(rejected("Activation is no longer accepting tools"));
         }
+        freshCallsStarted = true;
         if (budget.calls >= this.limits.calls) {
-          halt("Exchange tool call budget reached");
+          pauseForBudget("calls");
           return cancelledTool;
         }
         budget.calls++;
-        // Later calls must see the result of an earlier durable roll before they can act.
-        const result = toolQueue.then(() => callTool(tool));
-        toolQueue = result.then(() => undefined);
-        return Promise.race([result, cancelledTool]);
+        return queueTool(tool, "fresh");
+      },
+      replayRead: (tool) => {
+        if (!active || !acceptingCalls || reason || dispatch.ended || freshCallsStarted) {
+          return Promise.resolve(rejected("Activation is no longer accepting checkpoint reads"));
+        }
+        if (replayedReads >= checkpointReadLimit) return Promise.resolve(rejected("Checkpoint read limit reached"));
+        replayedReads++;
+        return queueTool(tool, "replay");
       },
       get remainingTokens() { return tokenLimit - budget.tokens; },
       preflightTokens: (estimate) => {
@@ -432,5 +455,7 @@ export async function restoreTable(
   if (state.version !== 1) throw new Error("Unsupported Table state version");
   const system = await resolveSystem(state.system.id, options.packageDirectories);
   if (state.system.version !== system.version) throw new Error("Saved Table system version is incompatible");
-  return new Table(structuredClone(state), system, options);
+  const restored = structuredClone(state);
+  for (const record of restored.participants) bindPrivateMemory(record);
+  return new Table(restored, system, options);
 }

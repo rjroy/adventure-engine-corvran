@@ -43,11 +43,13 @@ export type Receipt =
   | { ok: true; id?: string; memory?: readonly string[] }
   | { ok: false; reason: string };
 
-interface ParticipantRecord {
+export interface ParticipantRecord {
   participant: Participant;
   inbox: Delivery[];
   read: number;
   memory: string[];
+  /** Identifies this owner's journal, not its contents. Legacy snapshots have no namespace. */
+  memoryNamespace?: string;
 }
 
 export interface TableState {
@@ -82,7 +84,15 @@ export function skippableNarrationId(state: TableState): string | undefined {
 }
 
 export function addParticipant(state: TableState, participant: Participant): void {
-  state.participants.push({ participant, inbox: [], read: 0, memory: [] });
+  const record: ParticipantRecord = { participant, inbox: [], read: 0, memory: [] };
+  bindPrivateMemory(record);
+  state.participants.push(record);
+}
+
+export function bindPrivateMemory(record: ParticipantRecord): void {
+  if (record.participant.role === "character" && record.participant.controller === "agent") {
+    record.memoryNamespace ??= crypto.randomUUID();
+  }
 }
 
 export function findParticipant(state: TableState, id: string): ParticipantRecord | undefined {
