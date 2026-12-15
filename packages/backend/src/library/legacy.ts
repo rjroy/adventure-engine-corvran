@@ -72,13 +72,16 @@ async function referencedDocument(folder: FileHandle, type: string, name: string
   }
 }
 
-async function* stories(sources: readonly string[]) {
+async function* stories(sources: readonly string[], onUnreadableRoot?: () => void) {
   for (const source of new Set(sources)) {
     let root: FileHandle;
     try {
       root = await open(source, directory);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[table-daemon] Skipped a legacy source");
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        if (onUnreadableRoot) onUnreadableRoot();
+        else console.warn("[table-daemon] Skipped a legacy source");
+      }
       continue;
     }
     try {
@@ -252,14 +255,20 @@ async function collect(folder: FileHandle): Promise<LegacySourceCollection> {
 }
 
 // Server-side migration input. Never expose this collection through discovery.
-export async function collectLegacySources(sources: readonly string[], selected: string) {
-  for await (const { folder, id } of stories(sources)) {
+export async function collectLegacySources(
+  sources: readonly string[], selected: string,
+  onUnavailable?: (reason: "source_not_found" | "source_unreadable") => void,
+) {
+  let unreadableRoot = false;
+  for await (const { folder, id } of stories(sources, onUnavailable && (() => { unreadableRoot = true; }))) {
     if (id !== selected) continue;
     try {
       return await collect(folder);
     } catch (error) {
       if (error instanceof LegacyTooLarge) throw error;
+      onUnavailable?.("source_unreadable");
       return;
     }
   }
+  onUnavailable?.(unreadableRoot ? "source_unreadable" : "source_not_found");
 }

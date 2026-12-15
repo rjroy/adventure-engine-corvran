@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   LibraryAdventureSchema,
   LibraryCommandSchema,
@@ -16,6 +17,18 @@ export const dynamic = "force-dynamic";
 
 const commandLimit = 1024 * 1024;
 const imageType = "image/png";
+type ImportProxyReason = "request_aborted" | "proxy_timeout" | "upstream_unavailable" | "upstream_invalid_response";
+
+function logImportProxy(importId: string, started: number, reason: ImportProxyReason) {
+  console.error(`[table-web] ${JSON.stringify({
+    event: reason === "request_aborted" ? "library.import.proxy_cancelled" : "library.import.proxy_failed",
+    importId,
+    stage: "proxy",
+    reason,
+    elapsedMs: Math.round(performance.now() - started),
+  })}`);
+}
+
 const errorMessages = {
   400: "The library request is invalid.",
   403: "This library request is not allowed.",
@@ -55,7 +68,7 @@ function upstreamError(status: number | undefined, kind?: LibraryCommand["kind"]
     case 504:
       return error(status);
     default:
-      console.error(`[table-web] library failed (${status ?? "no status"})`);
+      if (kind !== "import") console.error(`[table-web] library failed (${status ?? "no status"})`);
       return error(502);
   }
 }
@@ -109,15 +122,22 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
     connection.headers.Accept = imageType;
   }
 
-  const deadlines = kind === "import" ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
+  // The socket gets a new server-generated ID; no incoming header is trusted.
+  const importId = kind === "import" ? randomUUID() : undefined;
+  if (importId) connection.headers["x-corvran-import-id"] = importId;
+  const started = performance.now();
+  const deadlines = importId ? libraryWriteTimeoutMs.import : libraryWriteTimeoutMs.ordinary;
   const deadline = method === "POST" ? AbortSignal.timeout(deadlines.proxy) : undefined;
   const signal = deadline ? AbortSignal.any([req.signal, deadline]) : req.signal;
+  let receivedReply = false;
   try {
     const response = await requestTable(connection, method, path, signal, {
       body,
       idleTimeoutMs: method === "GET" ? 10_000 : undefined,
     });
+    receivedReply = true;
     if (response.statusCode !== 200) {
+      // A daemon rejection is its outcome, not a proxy timeout or disconnect.
       response.destroy();
       return upstreamError(response.statusCode, kind);
     }
@@ -132,6 +152,13 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
     }
     return Response.json(projectReply(await readJsonResponse(response), kind), { headers: noStore });
   } catch {
+    if (importId) {
+      const reason = req.signal.aborted && signal.reason === req.signal.reason ? "request_aborted"
+        : deadline?.aborted ? "proxy_timeout"
+        : receivedReply ? "upstream_invalid_response" : "upstream_unavailable";
+      logImportProxy(importId, started, reason);
+      return error(reason === "proxy_timeout" ? 504 : 502);
+    }
     if (!req.signal.aborted) console.error("[table-web] library unavailable");
     return error(deadline?.aborted ? 504 : 502);
   }

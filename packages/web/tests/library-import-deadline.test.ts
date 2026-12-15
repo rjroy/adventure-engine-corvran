@@ -11,6 +11,9 @@ import { changeLibrary } from "../app/library/service";
 const origin = "http://127.0.0.1:3030";
 const ordinaryDeadline = 90_000;
 const slowImportElapsed = 91_000;
+const importIdHeader = "x-corvran-import-id";
+const spoofedImportId = "82cf5628-0be8-4be6-9024-8870086e9538";
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const importCommand: LibraryCommand = {
   kind: "import", legacyId: "legacy-fixture", system: "freeform",
   title: "Ruins", character: "Scout", artEnabled: false, artStyle: "",
@@ -105,27 +108,66 @@ async function localIO<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-test.skipIf(process.platform !== "linux")("web proxy lets a slow import finish but retains the ordinary POST deadline and disconnects on cancellation", async () => {
+test.skipIf(process.platform !== "linux")("web proxy retains library deadlines and correlates safe import diagnostics", async () => {
   const root = await mkdtemp("/tmp/opencode/corvran-web-import-");
   const socket = join(root, "table.sock");
   const keys = ["TABLE_SOCKET_PATH", "TABLE_BROWSER_ORIGIN", "TABLE_PUBLIC_ORIGIN"] as const;
   const previous = keys.map((key) => process.env[key]);
-  let incoming = Promise.withResolvers<ServerResponse>();
+  type Forwarded = { upstream: ServerResponse; importId: string | string[] | undefined };
+  let incoming = Promise.withResolvers<Forwarded>();
   const server = createServer((request, response) => {
     request.resume();
-    incoming.resolve(response);
+    incoming.resolve({ upstream: response, importId: request.headers[importIdHeader] });
   });
   const clock = deadlineClock();
-  async function start(command: LibraryCommand, signal?: AbortSignal) {
-    incoming = Promise.withResolvers<ServerResponse>();
-    const result = POST(new Request(`${origin}/api/library`, {
-      method: "POST", headers: { Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json" },
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  const rawLogs = () => [...errors.mock.calls, ...warnings.mock.calls].map((args) => args.join(" "));
+  const importIds = new Set<string>();
+  function request(command: LibraryCommand, signal?: AbortSignal) {
+    return new Request(`${origin}/api/library`, {
+      method: "POST", headers: {
+        Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json",
+        [importIdHeader]: spoofedImportId,
+      },
       body: JSON.stringify(command), signal,
-    }));
-    const upstream = await localIO(Promise.race([incoming.promise, result.then((response) => {
+    });
+  }
+  function freshId(value: unknown): string {
+    assert.ok(typeof value === "string");
+    assert.match(value, uuidV4);
+    assert.notEqual(value, spoofedImportId, "Never trust an incoming correlation header");
+    assert.ok(!importIds.has(value), "Each import attempt needs a fresh correlation ID");
+    importIds.add(value);
+    return value;
+  }
+  async function start(command: LibraryCommand, signal?: AbortSignal) {
+    incoming = Promise.withResolvers<Forwarded>();
+    const result = POST(request(command, signal));
+    const { upstream, importId } = await localIO(Promise.race([incoming.promise, result.then((response) => {
       throw new Error(`Proxy replied ${response.status} before forwarding`);
     })]));
-    return { upstream, result };
+    if (command.kind !== "import") assert.equal(importId, undefined);
+    return { upstream, result, id: command.kind === "import" ? freshId(importId) : undefined };
+  }
+  function diagnostics() {
+    return rawLogs().filter((line) => line.includes("library.import.proxy_")).map((line) => {
+      assert.ok(line.startsWith("[table-web] "), "Relayable diagnostics must have the table-web prefix");
+      const record: unknown = JSON.parse(line.slice("[table-web] ".length));
+      assert.ok(record && typeof record === "object" && "stage" in record && record.stage === "proxy");
+      assert.ok("elapsedMs" in record && typeof record.elapsedMs === "number" &&
+        Number.isFinite(record.elapsedMs) && record.elapsedMs >= 0);
+      assert.ok("event" in record && typeof record.event === "string");
+      assert.ok("importId" in record && typeof record.importId === "string");
+      assert.ok("reason" in record && typeof record.reason === "string");
+      return { importId: record.importId, event: record.event, reason: record.reason };
+    });
+  }
+  function terminal(id: string | undefined, event: string, reason: string) {
+    const matches = diagnostics().filter((record) => record.importId === id);
+    assert.equal(matches.length, 1, `Expected one ${event} diagnostic for the forwarded ID`);
+    assert.equal(matches[0].event, `library.import.${event}`);
+    assert.equal(matches[0].reason, reason);
   }
 
   try {
@@ -141,6 +183,7 @@ test.skipIf(process.platform !== "linux")("web proxy lets a slow import finish b
     const imported = await localIO(slow.result);
     assert.equal(imported.status, 200);
     assert.deepEqual(await imported.json(), adventure);
+    assert.equal(imported.headers.get(importIdHeader), null, "Correlation stays on the internal hop");
 
     const priorDeadlines = clock.durations().length;
     const ordinary = await start(ordinaryCommand);
@@ -151,11 +194,49 @@ test.skipIf(process.platform !== "linux")("web proxy lets a slow import finish b
     const caller = new AbortController();
     const cancelled = await start(importCommand, caller.signal);
     const disconnected = once(cancelled.upstream, "close");
-    caller.abort();
+    const privateAbort = "PRIVATE_BROWSER_ABORT_REASON";
+    caller.abort(new Error(privateAbort));
     assert.equal((await localIO(cancelled.result)).status, 502);
     await localIO(disconnected);
     assert.equal(cancelled.upstream.writableEnded, false);
+    terminal(cancelled.id, "proxy_cancelled", "request_aborted");
+
+    const beforeImportDeadline = clock.durations().length;
+    const expired = await start(importCommand);
+    const importDeadline = clock.durations()[beforeImportDeadline];
+    assert.ok(importDeadline > slowImportElapsed);
+    clock.advance(importDeadline);
+    assert.equal((await localIO(expired.result)).status, 504);
+    terminal(expired.id, "proxy_failed", "proxy_timeout");
+
+    // A daemon replying after queueing may itself return 504. Unlike the local
+    // timer case, this must not be diagnosed as the web proxy timing out.
+    const remote = await start(importCommand);
+    clock.advance(slowImportElapsed);
+    const privateUpstream = "PRIVATE_DAEMON_ERROR_BODY";
+    remote.upstream.writeHead(504, { "Content-Type": "application/json" });
+    remote.upstream.end(JSON.stringify({ error: privateUpstream }));
+    const remoteReply = await localIO(remote.result);
+    assert.equal(remoteReply.status, 504);
+    assert.ok(!(await remoteReply.text()).includes(privateUpstream));
+    assert.ok(!diagnostics().some(({ importId, reason }) => importId === remote.id &&
+      ["proxy_timeout", "request_aborted", "upstream_unavailable"].includes(reason)),
+    "The remote status is not a local timeout, abort, or connection failure");
+
+    process.env.TABLE_SOCKET_PATH = join(root, "missing.sock");
+    const unavailable = await localIO(POST(request(importCommand)));
+    assert.equal(unavailable.status, 502);
+    const connectionFailures = diagnostics().filter(({ reason }) => reason === "upstream_unavailable");
+    assert.equal(connectionFailures.length, 1);
+    const failureId = freshId(connectionFailures[0].importId);
+    terminal(failureId, "proxy_failed", "upstream_unavailable");
+    assert.deepEqual(diagnostics().filter(({ importId }) => importId === slow.id), [], "Success is not a proxy failure");
+    for (const value of [spoofedImportId, root, importCommand.title, importCommand.legacyId, privateAbort, privateUpstream]) {
+      assert.ok(!rawLogs().some((line) => line.includes(value)), "Proxy logs must not expose private input");
+    }
   } finally {
+    errors.mockRestore();
+    warnings.mockRestore();
     clock.restore();
     keys.forEach((key, i) => {
       const value = previous[i];

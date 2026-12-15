@@ -25,7 +25,7 @@ function parseProcStat(stat) {
   return { state: fields[0], session: Number(fields[3]), startTime: fields[19] };
 }
 
-async function prepareSandbox(tmp) {
+async function prepareSandbox(tmp, webStderr = []) {
   const checkout = join(tmp, "checkout");
   const copy = async (path) => {
     const target = join(checkout, path);
@@ -107,7 +107,10 @@ async function prepareSandbox(tmp) {
   ].join("\n"), { mode: 0o700 });
   const browser = join(bin, "browser");
   await writeFile(browser, '#!/bin/sh\nprintf "%s\\n" "$1" > "$(dirname -- "$0")/../browser-url"\n', { mode: 0o700 });
-  await writeFile(next, `require(${JSON.stringify(capture)})("web");\n`);
+  await writeFile(next, `
+    for (const line of ${JSON.stringify(webStderr)}) console.error(line);
+    require(${JSON.stringify(capture)})("web");
+  `);
   await writeFile(join(web, ".next/BUILD_ID"), "test-stub\n");
 
   return {
@@ -180,10 +183,10 @@ async function removeOwnedSocketDirectory({ socketPath, socketDirectory }) {
   await rm(dir, { recursive: true, force: true });
 }
 
-async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn } = {}) {
+async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn, webStderr } = {}) {
   const tmp = await mkdtemp(join(tmpdir(), "table-env-"));
   try {
-    const { checkout, env } = await prepareSandbox(tmp);
+    const { checkout, env } = await prepareSandbox(tmp, webStderr);
     Object.assign(env, overrides);
     await beforeSpawn?.();
     const child = spawn("./play", [], { cwd: checkout, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -214,7 +217,7 @@ async function withPlay(run, { overrides, expectedFailure = false, beforeSpawn }
         if (data.every(Boolean)) return data;
       });
       assert.ok(records, `./play did not become ready and record all three children:\n${output}`);
-      await run({ child, closed, env, output, records, tmp });
+      await run({ child, closed, env, output, readOutput: () => output, records, tmp });
     } finally {
       try {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -250,6 +253,37 @@ test("./play strips ambient secrets from the Bun probe, daemon, and web environm
     assert.ok(daemon.TABLE_CONFIG_PATH, "Daemon must receive the selected config");
     assert.equal(daemon.TABLE_LIBRARY_ROOT, dirname(daemon.TABLE_CONFIG_PATH));
   });
+});
+
+test("./play relays only allowlisted import diagnostics from Next stderr", async () => {
+  const event = {
+    event: "library.import.proxy_failed", importId: "1e3fa83b-50c7-4a09-8add-7f155359629c",
+    stage: "proxy", reason: "proxy_timeout", elapsedMs: 1_830_000,
+  };
+  const cancelled = {
+    ...event, event: "library.import.proxy_cancelled", reason: "request_aborted",
+    importId: "413d19ae-75c6-433b-8d70-c426b0594530", elapsedMs: 173,
+  };
+  const prefixed = (value) => `[table-web] ${JSON.stringify(value)}`;
+  const webStderr = [
+    "PRIVATE_NEXT_STDERR",
+    "[table-web] PRIVATE_PREFIX_ONLY",
+    prefixed({ ...event, event: "library.import.PRIVATE_UNLISTED_EVENT" }),
+    prefixed({ ...event, reason: "PRIVATE_UNLISTED_REASON" }),
+    prefixed({ ...event, importId: "PRIVATE_MALFORMED_IMPORT_ID" }),
+    prefixed({ ...event, message: "PRIVATE_UNEXPECTED_FIELD" }),
+    prefixed(event),
+    prefixed(cancelled),
+  ];
+  await withPlay(async ({ child, closed, readOutput }) => {
+    assert.ok(child.kill("SIGTERM"));
+    assert.ok(await closesWithin(closed, 7_000), "./play did not exit on SIGTERM");
+    const output = readOutput();
+    assert.doesNotMatch(output, /PRIVATE_/);
+    const relayed = output.split("\n").filter((line) => line.startsWith("[table-web] "))
+      .map((line) => JSON.parse(line.slice("[table-web] ".length)));
+    assert.deepEqual(relayed, [event, cancelled]);
+  }, { webStderr });
 });
 
 test("./play without service settings opens the default loopback URL in the browser", async () => {

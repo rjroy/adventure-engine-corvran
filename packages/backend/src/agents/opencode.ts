@@ -2,6 +2,7 @@ import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { ProviderFailure, providerHttpFailure } from "./provider-diagnostics";
 import { nativeModel } from "./role-rpc";
 import { nativeTurn, type RoleService } from "./role-service";
 import {
@@ -106,16 +107,28 @@ async function complete(
 ): Promise<string> {
   signal.throwIfAborted();
   const payload = providerBody(body, prompt);
+  const message = "Table provider completion failed";
+  let res: Response;
   try {
-    const res = await provider.fetch(`${provider.baseURL}/chat/completions`, {
+    res = await provider.fetch(`${provider.baseURL}/chat/completions`, {
       method: "POST", redirect: "error", signal,
       headers: { authorization: `Bearer ${provider.apiKey}`, "content-type": "application/json" },
       body: payload,
     });
-    if (!res.ok || !res.body) {
-      await res.body?.cancel();
-      throw new Error();
-    }
+  } catch (error) {
+    throw new ProviderFailure(message, {
+      providerCategory: error instanceof DOMException && error.name === "TimeoutError" ? "timeout" : "transport",
+    });
+  }
+  if (!res.ok) {
+    const diagnostic = providerHttpFailure(res.status) ?? { providerCategory: "http_error" as const };
+    // The failure status is sufficient. Do not read the upstream error body,
+    // and do not let failure to cancel that body replace the known HTTP failure.
+    await res.body?.cancel().catch(() => {});
+    throw new ProviderFailure(message, diagnostic);
+  }
+  if (!res.body) throw new ProviderFailure(message, { providerCategory: "stream_error" });
+  try {
     // Only one small completion is allowed. Bound the transport independently
     // of the requested token limit, which an endpoint need not honor.
     const chunks: Uint8Array[] = [];
@@ -129,7 +142,7 @@ async function complete(
     }), { signal });
     return Buffer.concat(chunks).toString();
   } catch {
-    throw new Error("Table provider completion failed");
+    throw new ProviderFailure(message, { providerCategory: "stream_error" });
   }
 }
 
@@ -322,12 +335,14 @@ export function openOpenCode<Participant extends string = string>(
         if (proposal) {
           if (outcome !== "proposed" || proposal.sessionID !== sessionID
             || !grants.includes(proposal.name) || !validInput(proposal.name, proposal.input)) {
-            throw new Error("Denied Table dispatch");
+            throw new ProviderFailure("Denied Table dispatch", { providerCategory: "invalid_tool_output" });
           }
           dispatch({ ...proposal, activationID, adventureID, participantID });
           return { sessionID, parentID, outcome: "dispatched" as const };
         }
-        if (outcome === "proposed") throw new Error("Missing Table proposal");
+        if (outcome === "proposed") {
+          throw new ProviderFailure("Missing Table proposal", { providerCategory: "missing_tool_output" });
+        }
         return { sessionID, parentID, outcome };
       } catch (error) {
         signal.throwIfAborted();

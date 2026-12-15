@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import type { SessionRetry } from "@opencode/plugin/promise/session";
+import { providerHttpFailure, providerSessionFailure } from "../provider-diagnostics";
 import { roleTools, validInput, type RolePrompt, type RoleResult, type RoleTool } from "../role-protocol";
 import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "../role-rpc";
 
@@ -23,6 +24,7 @@ class Turn {
   private transport?: "http" | "ws";
   private httpStatus?: number;
   private wsResponse?: 503 | "other";
+  private sessionFailure?: ReturnType<typeof providerSessionFailure>;
   providerUnavailable = false;
   sessionID?: string;
   shaped = false;
@@ -68,11 +70,20 @@ class Turn {
     this.wsResponse = !this.wsResponse && unavailableFrame(frame) ? 503 : "other";
   }
 
+  recordFailure({ type, status }: Pick<SessionRetry["error"], "type" | "status">) {
+    const providerStatus = providerHttpFailure(this.httpStatus)?.providerStatus ?? status;
+    this.sessionFailure = providerSessionFailure(type, providerStatus) ?? this.sessionFailure;
+  }
+
+  get diagnostic() {
+    return this.sessionFailure ?? providerHttpFailure(this.httpStatus);
+  }
+
   retry({ error, model }: SessionRetry): SessionRetry["decision"] {
     const stop = { retry: false } as const;
-    if (!this.requested || this.attempted || this.proposal
-      || model.providerID !== this.model.providerID || model.id !== this.model.id
-      || error.type !== "provider.internal") return stop;
+    if (model.providerID !== this.model.providerID || model.id !== this.model.id) return stop;
+    this.recordFailure(error);
+    if (!this.requested || this.attempted || this.proposal || error.type !== "provider.internal") return stop;
     const unavailable = this.transport === "http"
       ? error.status === 503 && this.httpStatus === 503
       : this.wsResponse === 503 && (error.status === undefined || error.status === 503);
@@ -94,6 +105,7 @@ class Turn {
     this.transport = undefined;
     this.httpStatus = undefined;
     this.wsResponse = undefined;
+    this.sessionFailure = undefined;
     return { retry: true, delay };
   }
 
@@ -272,8 +284,12 @@ async function run(ctx: Plugin.Context, turn: Turn) {
   // A tool can run before the provider has even finished streaming. Wait
   // for a committed step (including usage), not just a tool callback.
   const step = async () => {
-    for await (const event of ctx.event.subscribe({ types: ["session.step.ended"], signal })) {
-      if (event.data.sessionID === session.id) return event.data;
+    for await (const event of ctx.event.subscribe({ types: ["session.step.ended", "session.step.failed"], signal })) {
+      if (event.data.sessionID !== session.id) continue;
+      if (event.type === "session.step.ended") return event.data;
+      // An in-stream failure may bypass the retry hook. Capture only safe metadata;
+      // a failed step is not a completion and must not stop the session early.
+      turn.recordFailure(event.data.error);
     }
     throw new Error("Table event stream closed");
   };
@@ -310,6 +326,11 @@ async function run(ctx: Plugin.Context, turn: Turn) {
       outcome: turn.proposal ? "proposed" : turn.attempted ? "denied" : "no-call",
     };
     return { result, tokens, output };
+  } catch (error) {
+    signal.throwIfAborted();
+    const diagnostic = turn.diagnostic;
+    if (diagnostic) return { failure: "provider" as const, diagnostic };
+    throw error;
   } finally {
     turn.releaseBody?.();
     if (!stopped) await ctx.session.interrupt({ ...target, resume: false });

@@ -57,7 +57,7 @@ const budgetCases = new Map<string, BudgetCase>([
     answerParagraphs: 0,
   }],
   ["legacy-import", {
-    title: "native login imports a 43 KB legacy adventure into a playable 32 KiB opening",
+    title: "native 43 KB legacy import distinguishes setup and generation failures before a playable retry",
     limit: { context: 32_768, output: 900 },
     answerTokens: 32,
     answerParagraphs: 0,
@@ -84,6 +84,17 @@ const legacySheetDetails = `# Courier ledger\n\n${"The café ledger lists each c
 const legacySheet = `${legacySheetIndex}\n\n## characters/courier.md\n\n${legacySheetDetails}`;
 const legacyWorldDetails = `# Canal records\n\n${"The canal bends past a shuttered café.\n".repeat(780)}The courier used the blue door.\n`;
 const legacyBriefing = "Resume at the canal gate. The courier used the blue door.";
+const privateProviderMessage = "synthetic-private-provider-message";
+const privateProviderRequestID = "synthetic-private-provider-request-id";
+type SetupFailure = "incompatible_plugin" | "missing_oauth" | "insufficient_model_context" | "setup_timeout";
+type ImportFailure = {
+  importId: string;
+  stage: "provider" | "migration";
+  providerCategory: string;
+  providerStatus?: number;
+  reason?: string;
+  pass?: number;
+};
 
 async function writeLegacyCanal(root: string) {
   const directory = join(root, "canal-crossing");
@@ -118,13 +129,47 @@ function containsCredential(output: string): boolean {
     .some((value) => value !== undefined && output.includes(value));
 }
 
+function containsPrivateProviderDetail(output: string): boolean {
+  return output.includes(privateProviderMessage) || output.includes(privateProviderRequestID);
+}
+
 function safeOutput(output: string): string {
-  return containsCredential(output) ? "[output withheld: contains a synthetic credential]" : output;
+  return containsCredential(output) || containsPrivateProviderDetail(output)
+    ? "[output withheld: contains a synthetic secret]" : output;
+}
+
+function assertImportDiagnostics(logs: string, expected: ImportFailure[]) {
+  const prefix = "[table-daemon] ";
+  const diagnostics = logs.split("\n").flatMap((line) => {
+    try {
+      const value: unknown = JSON.parse(line.startsWith(prefix) ? line.slice(prefix.length) : line);
+      return value && typeof value === "object" && "event" in value && value.event === "library.import.failed"
+        ? [value] : [];
+    } catch {
+      return [];
+    }
+  });
+  assert.equal(diagnostics.length, expected.length, `Expected one failure event per failed import:\n${safeOutput(logs)}`);
+  const actual = expected.map(({ importId, stage }) => {
+    const matches = diagnostics.filter((event) => "importId" in event && event.importId === importId);
+    assert.equal(matches.length, 1, `Expected one failure diagnostic for import ${importId}`);
+    const fields = new Map<string, unknown>(Object.entries(matches[0]));
+    return {
+      importId,
+      stage: fields.get("stage"),
+      providerCategory: fields.get("providerCategory"),
+      ...(fields.has("providerStatus") && { providerStatus: fields.get("providerStatus") }),
+      ...(fields.has("pass") && { pass: fields.get("pass") }),
+      ...(stage === "migration" && { reason: fields.get("reason") }),
+    };
+  });
+  assert.deepEqual(actual, expected, "Import failures must be distinguishable without raw provider details");
 }
 
 function completion(
   call: { name: "gm_turn" | "session_zero" | "save_migration"; input: object } | undefined,
   outputTokens: number,
+  finishReason = call ? "tool_calls" : "length",
 ) {
   const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model: defaultModel };
   const delta = call ? {
@@ -135,10 +180,10 @@ function completion(
       type: "function",
       function: { name: call.name, arguments: JSON.stringify(call.input) },
     }],
-  } : { role: "assistant", content: "The tool call did not fit." };
+  } : { role: "assistant", content: finishReason === "content_filter" ? privateProviderMessage : "The tool call did not fit." };
   const frames = [
     { ...envelope, choices: [{ index: 0, finish_reason: null, delta }] },
-    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "length" }],
+    { ...envelope, choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
       usage: { prompt_tokens: 20, completion_tokens: outputTokens, total_tokens: 20 + outputTokens } },
   ];
   return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`, {
@@ -183,7 +228,7 @@ async function startHost(limit: BudgetCase["limit"], fetch: NonNullable<OpenCode
   });
 }
 
-function serveSdk(host: OpenCode.Interface) {
+function serveSdk(host: OpenCode.Interface, setupFailure: () => SetupFailure | undefined) {
   // The Promise SDK embeds its transport. Expose only the routes under test,
   // and let the real SDK handle metadata and the plugin RPC rather than mock them.
   return Bun.serve({
@@ -202,11 +247,29 @@ function serveSdk(host: OpenCode.Interface) {
         if (request.method === "GET") {
           switch (url.pathname) {
             case "/api/info": return Response.json(await host.server.info(options));
-            case "/api/model/default": return Response.json(await host.model.default({ location }, options));
+            case "/api/model/default": {
+              const selected = await host.model.default({ location }, options);
+              return Response.json(setupFailure() === "insufficient_model_context" && selected.data
+                ? { ...selected, data: { ...selected.data, limit: { context: 768, output: 256 } } }
+                : selected);
+            }
             case "/api/model": return Response.json(await host.model.list({ location }, options));
             case "/api/provider": return Response.json(await host.provider.list({ location }, options));
-            case "/api/integration": return Response.json(await host.integration.list({ location }, options));
-            case "/api/plugin": return Response.json(await host.plugin.list({ location }, options));
+            case "/api/integration": {
+              const integrations = await host.integration.list({ location }, options);
+              return Response.json(setupFailure() === "missing_oauth" ? {
+                ...integrations, data: integrations.data.map((item) => ({ ...item, connections: [] })),
+              } : integrations);
+            }
+            case "/api/plugin": {
+              // A cold inventory that stays empty must time out, unlike a
+              // populated inventory that's missing the required role plugin.
+              if (setupFailure() === "setup_timeout") return Response.json({ location, data: [] });
+              const listing = await host.plugin.list({ location }, options);
+              return Response.json(setupFailure() === "incompatible_plugin"
+                ? { ...listing, data: listing.data.filter(({ id }) => id !== "corvran-role") }
+                : listing);
+            }
           }
           const [, api, resource, id, method] = url.pathname.split("/");
           if (api === "api" && resource === "provider" && id && !method) {
@@ -236,11 +299,16 @@ function serveSdk(host: OpenCode.Interface) {
   });
 }
 
-async function tableRequest(path: string, command?: LibraryCommand | PlayerCommand, timeout = 1_500): Promise<Response> {
+async function tableRequest(
+  path: string, command?: LibraryCommand | PlayerCommand, timeout = 1_500, importId?: string,
+): Promise<Response> {
   return fetch(`${browserOrigin}${path}`, {
     unix: join(process.cwd(), "table.sock"),
     method: command === undefined ? "GET" : "POST",
-    headers: { Origin: browserOrigin, ...(command && { "Content-Type": "application/json" }) },
+    headers: {
+      Origin: browserOrigin, ...(command && { "Content-Type": "application/json" }),
+      ...(importId && { "x-corvran-import-id": importId }),
+    },
     body: command === undefined ? undefined : JSON.stringify(command),
     signal: AbortSignal.timeout(timeout),
   });
@@ -248,7 +316,9 @@ async function tableRequest(path: string, command?: LibraryCommand | PlayerComma
 
 async function readTable(response: Response, status: number, detail = "Unexpected Table response"): Promise<unknown> {
   const body = await response.text();
-  assert.ok(!containsCredential(body + JSON.stringify([...response.headers])), "Table response leaked a credential");
+  const output = body + JSON.stringify([...response.headers]);
+  assert.ok(!containsCredential(output), "Table response leaked a credential");
+  assert.ok(!containsPrivateProviderDetail(output), "Table response leaked private provider details");
   assert.equal(response.status, status, `${detail}: ${body}`);
   return JSON.parse(body);
 }
@@ -290,6 +360,9 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
   let gameplayOutputBudget: number | undefined;
   let setupOutputBudget: number | undefined;
   let migrationCalls = 0;
+  let setupFailure: SetupFailure | undefined;
+  let migrationFailure: "rate_limit" | "quota" | "content_filter" | undefined;
+  const expectedFailures: ImportFailure[] = [];
   let unexpectedTransport = false;
   await using host = await startHost(limit, async (input, init) => {
     const request = new Request(input, init);
@@ -333,6 +406,16 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       assert.ok(importLegacy, "Unexpected migration call");
       assert.deepEqual(grants, ["save_migration"]);
       migrationCalls++;
+      if (migrationFailure === "content_filter") return completion(undefined, 32, "content_filter");
+      if (migrationFailure) {
+        const code = migrationFailure === "quota" ? "insufficient_quota" : "rate_limit_exceeded";
+        return Response.json({
+          error: {
+            type: migrationFailure === "quota" ? "insufficient_quota" : "rate_limit_error",
+            code, message: privateProviderMessage,
+          },
+        }, { status: 429, headers: { "x-request-id": privateProviderRequestID } });
+      }
       return completion({ name: "save_migration", input: { briefing: legacyBriefing } }, 32);
     }
     if (grants.includes("session_zero")) {
@@ -355,14 +438,16 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
   });
   await signInFixture(host);
 
-  const server = serveSdk(host);
+  const server = serveSdk(host, () => setupFailure);
   try {
     const { version, pid } = await host.server.info();
     const registration = fallback();
     await mkdir(dirname(registration), { mode: 0o700, recursive: true });
-    await writeFile(registration, JSON.stringify({
-      id: crypto.randomUUID(), pid, version, url: server.url.href, password: servicePassword,
+    const registrationId = crypto.randomUUID();
+    const register = (url: string) => writeFile(registration, JSON.stringify({
+      id: registrationId, pid, version, url, password: servicePassword,
     }), { mode: 0o600 });
+    await register(server.url.href);
 
     const daemon = Bun.spawn([process.execPath, "--no-install", "--no-env-file", tableEntry], {
       env: fixtureEnvironment(process.cwd()), stdin: "ignore", stdout: "pipe", stderr: "pipe",
@@ -384,10 +469,38 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
         const library = LibraryIndexSchema.parse(await readTable(await tableRequest("/library"), 200));
         const source = library.legacy.find(({ character }) => character === legacyCharacter);
         assert.ok(source, "The native Library did not discover the Canal fixture");
-        const imported = LibraryAdventureSchema.parse(await readTable(await tableRequest("/library", {
+        const command = {
           kind: "import", legacyId: source.id, title: source.title, character: source.character,
           system, artStyle: "", artEnabled: false,
-        }, 35_000), 200));
+        } satisfies LibraryCommand;
+        const failImport = async (expected: Omit<ImportFailure, "importId">) => {
+          const importId = crypto.randomUUID();
+          await readTable(await tableRequest("/library", command, 35_000, importId), 503,
+            `Expected import failure for ${expected.providerCategory}`);
+          expectedFailures.push({ importId, ...expected });
+        };
+        // This isolated network namespace has no other listeners. Port 1
+        // produces an actual connection failure, not an SDK response.
+        await register("http://127.0.0.1:1");
+        await failImport({ stage: "provider", providerCategory: "service_unreachable" });
+        await register(server.url.href);
+        for (const category of ["incompatible_plugin", "setup_timeout", "missing_oauth", "insufficient_model_context"] as const) {
+          setupFailure = category;
+          await failImport({ stage: "provider", providerCategory: category });
+        }
+        setupFailure = undefined;
+        assert.equal(migrationCalls, 0, "Provider setup failures must not reach native generation");
+        for (const category of ["rate_limit", "quota", "content_filter"] as const) {
+          migrationFailure = category;
+          const before = migrationCalls;
+          await failImport({
+            stage: "migration", reason: "provider_failure", providerCategory: category, pass: 1,
+            ...(category !== "content_filter" && { providerStatus: 429 }),
+          });
+          assert.ok(migrationCalls > before, "The failed import must reach the native migration provider");
+        }
+        migrationFailure = undefined;
+        const imported = LibraryAdventureSchema.parse(await readTable(await tableRequest("/library", command, 35_000), 200));
         selectedID = imported.id;
       }
       const opened = LibraryOpenSchema.parse(await readTable(await tableRequest("/library", {
@@ -427,7 +540,6 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
         await Bun.sleep(25);
       }
       assert.ok(gameplayOutputBudget !== undefined && gameplayOutputBudget >= answerTokens);
-      if (importLegacy) assert.ok(migrationCalls > 0, "The narrow native model needs a migration briefing");
       if (ample) {
         assert.ok(gameplayOutputBudget >= ampleGameplayBudget, "Gameplay should have ample output when the model has room");
       } else {
@@ -459,8 +571,10 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGTERM");
       await daemon.exited;
       assert.ok(!containsCredential(await logs), "Daemon output leaked a credential");
+      assert.ok(!containsPrivateProviderDetail(await logs), "Daemon output leaked private provider details");
     }
     assert.equal(daemon.exitCode, 0, safeOutput(await logs));
+    if (importLegacy) assertImportDiagnostics(await logs, expectedFailures);
   } finally {
     await server.stop(true);
   }
@@ -543,6 +657,7 @@ if (import.meta.main && process.argv[2] === "--fixture-host") {
         ]);
         const output = `${stdout}\n${stderr}`;
         assert.ok(!containsCredential(output), "SDK fixture output leaked a credential");
+        assert.ok(!containsPrivateProviderDetail(output), "SDK fixture output leaked private provider details");
         assert.equal(code, 0, output);
       } finally {
         await rm(cwd, { recursive: true, force: true });

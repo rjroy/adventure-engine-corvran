@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { OpenCodeClient } from "@opencode/client";
 import { ExchangeTokenBudgetExhausted, TemporaryProviderUnavailable } from "../activation-pause";
+import { ProviderFailure } from "./provider-diagnostics";
 import type { RolePrompt, RoleResult } from "./role-protocol";
 import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "./role-rpc";
 
@@ -74,19 +75,38 @@ async function provision(directory: string) {
   }
 }
 
-export async function prepareRoleService({ client, location }: RoleService, signal: AbortSignal) {
-  signal.throwIfAborted();
-  await provision(location.directory);
-  signal.throwIfAborted();
+export class RoleInventoryTimeout extends DOMException {
+  constructor() { super("Timed out waiting for the Table plugin inventory", "TimeoutError"); }
+}
+
+async function waitForRoleInventory({ client, location }: RoleService, signal: AbortSignal) {
   // 2.5.1 publishes the inventory atomically, but plugin.list on a cold
   // Location returns [] before that first activation finishes. Even the
   // two guarded builtins are absent then. Never retry a populated inventory.
-  const ready = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  let listing = await client.plugin.list({ location }, { signal: ready });
-  for (let ms = 10; !listing.data.length; ms = Math.min(ms * 2, 250)) {
-    await delay(ms, undefined, { signal: ready });
-    listing = await client.plugin.list({ location }, { signal: ready });
+  const deadline = AbortSignal.timeout(10_000);
+  const ready = AbortSignal.any([signal, deadline]);
+  try {
+    const list = () => client.plugin.list({ location }, { signal: ready });
+    let listing = await list();
+    for (let ms = 10; !listing.data.length; ms = Math.min(ms * 2, 250)) {
+      await delay(ms, undefined, { signal: ready });
+      listing = await list();
+    }
+    ready.throwIfAborted();
+    return listing;
+  } catch (error) {
+    // The SDK and delay may wrap the abort. Check which signal actually won.
+    if (deadline.aborted && ready.reason === deadline.reason) throw new RoleInventoryTimeout();
+    throw error;
   }
+}
+
+export async function prepareRoleService(service: RoleService, signal: AbortSignal) {
+  const { location } = service;
+  signal.throwIfAborted();
+  await provision(location.directory);
+  signal.throwIfAborted();
+  const listing = await waitForRoleInventory(service, signal);
   if (listing.location.directory !== location.directory) throw new Error("Unexpected Table plugin Location");
   const expected = new Set(builtins);
   let local = false;
@@ -137,7 +157,10 @@ export async function nativeTurn(
     const response = roleRpc.methods.activate.output.safeParse(raw);
     if (!response.success) throw new Error("Invalid Table activation receipt");
     const data = response.data;
-    if ("failure" in data && data.failure === "provider-unavailable") throw new TemporaryProviderUnavailable();
+    if ("failure" in data) {
+      if (data.failure === "provider-unavailable") throw new TemporaryProviderUnavailable();
+      if (data.failure === "provider") throw new ProviderFailure("Table OpenCode generation failed", data.diagnostic);
+    }
     // Charge the exchange for each generation, but check the context and
     // output limits against this request rather than against cumulative usage.
     const { tokens, output } = data;
@@ -172,5 +195,5 @@ export async function nativeTurn(
     outputTokens,
   });
   if ("result" in retry) return retry.result;
-  throw new Error("Table OpenCode generation was truncated twice");
+  throw new ProviderFailure("Table OpenCode generation was truncated twice", { providerCategory: "output_limit" });
 }

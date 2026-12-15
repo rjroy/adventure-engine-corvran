@@ -34,6 +34,16 @@ If the exact sheet, imported world, and supported history fit the opening-turn b
 
 `create` and `import` validate opening-turn fit before publishing a save or clearing a draft. Creation does not call a model to check live limits. Every native import requires the running OpenCode service and its active OAuth subscription so the current model's limits can be checked, even when the import fits unchanged. In that direct-import case, adventure contents are not sent for migration or summarization. Only an oversized import sends eligible character, world, and history/archive contents to the provider for migration. Either path may return `413` if the sheet or resulting scenario cannot fit. Failed imports leave the library unchanged.
 
+#### Diagnosing a failed import
+
+For this deployment, inspect recent service logs with:
+
+```sh
+journalctl --user -u adventure-engine.service --since '15 min ago' -o cat | grep -F 'library.import.'
+```
+
+When running `./play` directly, inspect its stderr instead. Correlate records by `importId` (the attempt ID, not the legacy source ID); use `elapsedMs`, `stage`, and, when present, `reason`, `pass`, `providerCategory`, and `providerStatus` to locate the failure. An explicit timeout reason/event identifies the layer that hit its deadline. `request_aborted` means the caller disconnected or cancelled; by itself it does not confirm a timeout. The diagnostic records contain no private import contents, so do not attach source files or snapshots to diagnose an import. These logs are prospective; earlier imports have no historical diagnostic backfill.
+
 ### OpenCode service and privacy
 
 When you open an adventure or send a Session Zero message, the [launcher](../packages/backend/src/launcher/opencode-service.ts) discovers an already-running local OpenCode service for the current `HOME` and XDG profile. Corvran never starts, stops, or replaces it. If the service is unavailable, open OpenCode and sign in before retrying the action. Corvran accepts only a local loopback service and uses its default enabled chat model with tool support and an active OAuth subscription. Apocrypha needs at least 32,768 context tokens. No separate provider URL or API key is needed.
