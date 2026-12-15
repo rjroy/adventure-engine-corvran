@@ -77,6 +77,8 @@ export interface Store {
    * Results are durable before returning and remain readable after completion.
    */
   once(workId: string, operationId: string, produce: () => Json): Promise<Json>;
+  /** Private operation receipts for one work item, including completed work. */
+  operations(workId: string): Promise<readonly { id: string; result: Json }[]>;
   /** The wrapper distinguishes no checkpoint from a committed JSON null. */
   restoreCheckpoint(): Promise<{ state: Json } | null>;
   /** Close only after any in-flight writes have settled. */

@@ -1,4 +1,5 @@
 import { ExchangeTokenBudgetExhausted, temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
+import type { DurableDiceRoll } from "./dice";
 import { availableTools, isClarification, rejected, RoleDispatch, type DurableRoll, type ToolResult } from "./dispatch";
 import { checkpointReadLimit, humanCommand, participantInput, type Participant, type ReplayableRead, type ToolName } from "./protocol";
 import {
@@ -11,6 +12,7 @@ export type { CharacterIntent, HumanCommand, HumanIntent, Participant, Role, Too
 export { characterIntent, humanCommand, tableTool } from "./protocol";
 export type { Check, Delivery, Receipt, Request, Roll, TableState } from "./state";
 export type { DurableRoll, ToolResult } from "./dispatch";
+export type { DiceRoll, DiceRollRecord, DurableDiceRoll } from "./dice";
 export { resolveSystem, SYSTEM_MANIFEST } from "./systems";
 
 export interface Activation {
@@ -55,6 +57,8 @@ export interface RuntimeOptions {
   random?: () => number;
   /** Load or persist ordered die values for this adventure before returning them. */
   durableRoll?: DurableRoll;
+  /** Load or persist a request-scoped auxiliary roll before returning it. */
+  durableDiceRoll?: DurableDiceRoll;
   activationBudget?: number;
   toolCallBudget?: number;
   tokenBudget?: number;
@@ -250,7 +254,15 @@ export class Table {
       if (check?.status !== "accepted") throw new Error("Roll has no committed check acceptance");
       this.state.rolls.push(structuredClone(roll));
       check.status = "rolled";
-    }, request, this.runtime.durableRoll, narrationEnabled);
+    }, this.runtime.durableDiceRoll ?? ((requestId, id, produce) => Promise.try(() => {
+      // Bind the draw to live state, not to consequences that may roll back.
+      const rolls = this.state.pendingDiceRolls ??= [];
+      const existing = rolls.find((entry) => entry.requestId === requestId && entry.roll.id === id);
+      if (existing) return existing.roll;
+      const roll = produce();
+      rolls.push({ requestId, roll });
+      return roll;
+    })), request, this.runtime.durableRoll, narrationEnabled);
     const checkId = request?.intent.kind === "check_response" ? request.intent.id : undefined;
     const relatedCheck = checkId ? draft.checks.find((check) => check.id === checkId) : undefined;
     const resumedBy = wake && actor.inbox.find(({ id }) => id === wake.delivery);
@@ -283,7 +295,10 @@ export class Table {
       this.state.budget = { ...draft.budget };
       if (!this.state.pausedFrom) this.pause(result.reason);
     } else {
-      if (request) draft.pending.shift();
+      if (request) {
+        draft.pending.shift();
+        delete draft.pendingDiceRolls;
+      }
       settleFloor(draft);
       if (this.state.pausedFrom) {
         draft.pausedFrom = draft.floor === "paused" ? this.state.pausedFrom : draft.floor;

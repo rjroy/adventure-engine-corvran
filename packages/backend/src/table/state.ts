@@ -1,3 +1,4 @@
+import type { DiceRollRecord } from "./dice";
 import type { CharacterIntent, HumanIntent, Participant } from "./protocol";
 
 export interface Request {
@@ -75,6 +76,8 @@ export interface TableState {
   receipts: { key: string; intent: HumanIntent; receipt: Extract<Receipt, { ok: true }> }[];
   checks: Check[];
   rolls: Roll[];
+  /** In-memory runtime only. The daemon stores auxiliary rolls in its operation journal. */
+  pendingDiceRolls?: { requestId: string; roll: DiceRollRecord }[];
 }
 
 export const emptyBudget = () => ({ activations: 0, calls: 0, tokens: 0, elapsedMs: 0 });

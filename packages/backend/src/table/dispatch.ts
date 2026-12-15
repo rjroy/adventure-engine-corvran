@@ -1,3 +1,7 @@
+import {
+  diceResult, diceRollRecord, diceSpec, drawFace, sameDiceSpec,
+  type DiceCall, type DiceRoll, type DiceRollRecord, type DurableDiceRoll,
+} from "./dice";
 import { memorySlot, readMemory, recallMemory, searchMemory, type MemoryMatch } from "./memory";
 import { isReplayableRead, privateMemoryTools, tableTool, worldMemoryTools, type Participant, type ToolName } from "./protocol";
 import {
@@ -21,12 +25,13 @@ export type ToolResult =
     nextOffset?: number;
     roster?: readonly Participant[];
     roll?: Roll;
+    diceRoll?: DiceRoll;
   };
 
 const gmTools: readonly ToolName[] = [
   "observe", "answer", "refuse", "adjudicate", "invite", "advance_scene", "handoff",
   ...worldMemoryTools, "write_world", "read_roster", "read_character", "change_character", "create_character",
-  "system_reference",
+  "system_reference", "roll_dice",
 ];
 const characterTools: readonly ToolName[] = [...privateMemoryTools, "intent", "read_character", "system_reference"];
 const narratorTools: readonly ToolName[] = ["ask_gm", "narrate"];
@@ -62,6 +67,7 @@ export class RoleDispatch {
     private readonly system: ResolvedSystem,
     private readonly random: () => number,
     private readonly recordRoll: (roll: Roll) => void,
+    private readonly durableDiceRoll: DurableDiceRoll,
     private readonly request?: Request,
     private readonly durableRoll?: DurableRoll,
     private readonly narrationEnabled = false,
@@ -215,6 +221,8 @@ export class RoleDispatch {
         return this.offerCheck(tool.request, tool.difficulty, tool.stakes);
       case "roll_check":
         return this.rollCheck(tool.id, canRecordRoll);
+      case "roll_dice":
+        return this.rollDice(tool, canRecordRoll);
     }
   }
 
@@ -385,11 +393,7 @@ export class RoleDispatch {
       let produced: number[] | undefined;
       const produce = () => {
         if (!canRecordRoll()) throw new Error("Roll activation ended");
-        produced ??= dice.map(({ sides }) => {
-          const draw = this.random();
-          if (!Number.isFinite(draw) || draw < 0 || draw >= 1) throw new Error("Random draw must be in [0, 1)");
-          return Math.floor(draw * sides) + 1;
-        });
+        produced ??= dice.map(({ sides }) => drawFace(this.random, sides));
         return [...produced];
       };
       const values = this.durableRoll ? await this.durableRoll(request.id, id, produce) : produce();
@@ -398,6 +402,24 @@ export class RoleDispatch {
     }
     check.status = "rolled";
     return { ok: true, roll: structuredClone(roll) };
+  }
+
+  private async rollDice(call: DiceCall, canRecordRoll: () => boolean): Promise<ToolResult> {
+    if (!this.request) return rejected("Dice rolls require a current request");
+    const { id } = call;
+    const groups = diceSpec(call);
+    let produced: DiceRollRecord | undefined;
+    const saved = diceRollRecord.parse(await this.durableDiceRoll(this.request.id, id, () => {
+      if (!canRecordRoll()) throw new Error("Roll activation ended");
+      produced ??= {
+        id, groups, faces: groups.map(({ count, sides }) => Array.from({ length: count }, () => drawFace(this.random, sides))),
+      };
+      return structuredClone(produced);
+    }));
+    if (!canRecordRoll()) return rejected("Roll activation ended");
+    if (saved.id !== id) throw new Error("Incorrect durable dice roll ID");
+    if (!sameDiceSpec(saved.groups, groups)) return rejected("Dice roll ID already used for another specification");
+    return { ok: true, diceRoll: diceResult(saved) };
   }
 
   private applyRoll(check: Check, values: number[]): Roll {

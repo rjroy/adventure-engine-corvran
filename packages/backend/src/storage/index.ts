@@ -168,6 +168,13 @@ class AdventureStore implements Store {
     });
   }
 
+  operations(workId: string) {
+    return Promise.try(() => {
+      this.assertOpen();
+      return this.journal.operations(workId);
+    });
+  }
+
   restoreCheckpoint() {
     return Promise.try(() => {
       this.assertOpen();

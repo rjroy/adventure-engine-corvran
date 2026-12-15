@@ -76,11 +76,25 @@ Play is player-led. The GM builds on compatible player ideas (“yes, and”) wi
 - `humanView()` includes only the bound human's sheet, observations, checks, and memory. `systemView(id)` is a trusted server lookup, not a player API.
 - The GM can use `update_world` to create or revise a private world note without replacing the world briefing. `search_world` searches notes and past play; `read_world` reads a matching record by ID or the briefing when called without an ID. These tools are not available to characters.
 
+### Dice
+
+`roll_check` records an accepted check using the system's declared dice. It requires an accepted offer and returns the same receipt on repeat calls. The GM cannot reject the recorded check outcome or redraw those dice.
+
+Use `roll_dice` for a separate roll, such as damage after a hit or healing. It is GM-only and does not accept, resolve, or reroll a check. For example:
+
+```json
+{"name":"roll_dice","id":"sword-damage","groups":[{"count":2,"sides":6,"label":"Damage","modifier":3}]}
+```
+
+Give each distinct roll in the current request a different stable ID. Repeat the ID and specification to recover its receipt; a different specification with the same ID is rejected. Each call accepts 1–8 groups, 1–20 dice per group and at most 64 dice in all. Dice have 2–1,000 sides; group modifiers are integers from −1,000 to +1,000 and default to zero. IDs and optional labels are nonblank and up to 64 characters. The private receipt includes each group's faces, modifier and total, plus the combined total. Apply the system's rules to those results rather than inventing numbers.
+
 ### Persistence
 
 `inspect()` returns a private JSON-serializable snapshot. `restoreTable(snapshot, runtimeOptions)` restores trusted daemon state, not client JSON. Neither function implements durable storage, locks, or transactions. An action or accepted check with no outcome remains pending and pauses the Table. A recorded roll binds later retries: `roll_check` returns the same receipt, and the GM must resolve the outcome rather than refuse or redraw.
 
 Both `openTable` and `restoreTable` accept `durableRoll(requestId, checkId, produce)`. Bind it to one adventure. Return the saved die values for the operation or call `produce()` and persist the face values in system die order before resolving. The GM sees the dice only after the promise resolves. A restored snapshot can predate the journal entry, so use the same request and check IDs to retrieve the saved values. Without this callback, rolls are recorded only in memory.
+
+For auxiliary dice, supply `durableDiceRoll(requestId, rollId, produce)`. Return the existing record or synchronously call `produce()` and persist its specification and faces before resolving. Without the callback, pending auxiliary rolls live in the Table snapshot until their request completes. In the daemon, they are stored in SQLite under a separate operation namespace from checks. A retry or restart puts those saved receipts into the GM's first prompt for the pending request, even if the last scheduler checkpoint predates the draw. The receipts do not go directly to the player.
 
 ### System packages
 

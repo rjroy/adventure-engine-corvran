@@ -154,6 +154,12 @@ export class Journal {
     return decode(payload);
   }
 
+  operations(workId: string) {
+    return this.db.query<{ operation_id: string; payload: string }, [string]>(
+      "SELECT operation_id, payload FROM operations WHERE work_id = ? ORDER BY operation_id",
+    ).all(workId).map(({ operation_id, payload }) => ({ id: operation_id, result: decode(payload) }));
+  }
+
   restoreCheckpoint(): { state: Json } | null {
     const row = this.db.query<PayloadRow, []>("SELECT payload FROM checkpoint WHERE slot = 1").get();
     return row ? { state: decode(row.payload) } : null;

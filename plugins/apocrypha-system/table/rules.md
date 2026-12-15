@@ -49,7 +49,7 @@ When no keyword applies to a situation, the character rolls with +0. This makes 
 
 Use `offer_check` with the action request ID, difficulty, and stakes. State the applicable keyword modifier in the offer. If the character negotiates, offer revised terms and wait for acceptance. If they decline, don't roll. When they accept, use `roll_check` with the accepted offer ID; add the agreed modifier to the result. Repeating `roll_check` returns the same receipt. The current Table does not implement Hope rerolls.
 
-After every roll, compare the hope and fear die values: "Hope die 9, Fear die 4, total 15 vs difficulty 14. Success with Hope."
+After each check, compare the hope and fear die values: "Hope die 9, Fear die 4, total 15 vs difficulty 14. Success with Hope." Use `roll_dice` only for a separate effect that calls for dice, not for Hope rerolls.
 
 ## Keywords
 

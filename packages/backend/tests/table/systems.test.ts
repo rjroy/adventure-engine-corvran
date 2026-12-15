@@ -59,7 +59,10 @@ describe("Table system selection", () => {
     expect(gm.introduction).not.toContain("mcp__corvran__roll_dice");
     expect(unruled.introduction).not.toMatch(/Apocrypha|Hope die|Fear die/i);
     expect(await unruled.reference("player-rules")).toBeNull();
-    expect(unruled.tools).not.toContain("roll_dice");
+    expect(unruled.tools).toContain("roll_dice");
+    expect(unruled.tools).not.toContain("roll_check");
+    expect(gm.tools).toContain("roll_dice");
+    expect(gm.tools).toContain("roll_check");
     expect(human.introduction).toMatch(/Apocrypha/i);
     const playerRules = await human.reference("player-rules");
     expect(playerRules).toMatch(/hope/i);
@@ -68,6 +71,7 @@ describe("Table system selection", () => {
     for (const view of [human, ai, narrator]) {
       expect(await view.reference("adversaries")).toBeNull();
       expect(view.tools).not.toContain("roll_dice");
+      expect(view.tools).not.toContain("roll_check");
     }
   });
 
