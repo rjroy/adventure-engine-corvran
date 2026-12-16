@@ -1,6 +1,6 @@
 export const temporaryProviderPause = "The provider is temporarily unavailable (503). Try Resume later.";
 
-/** Only raised after a native role reports a confirmed, terminal provider 503. */
+/** A confirmed terminal provider HTTP 503, not the Table's own time limit. */
 export class TemporaryProviderUnavailable extends Error {
   constructor() {
     super(temporaryProviderPause);

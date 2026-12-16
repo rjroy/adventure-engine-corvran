@@ -6,12 +6,13 @@ import { temporaryProviderPause } from "../activation-pause";
 import type { PlayerGame } from "../player-api";
 import type { Delivery, Store } from "../storage";
 import type { Receipt, TableState } from "../table";
+import { resolutionPause } from "../table/resolution";
 import { skippableNarrationId } from "../table/state";
 
 // The scheduler can describe an unresolved *private* request. Only expose
 // operational reasons to the player, including when replaying older events.
 function publicPause(reason: string | undefined) {
-  if (!reason || reason === "Paused by the human" || reason === temporaryProviderPause
+  if (!reason || reason === "Paused by the human" || reason === temporaryProviderPause || reason === resolutionPause
     || /^Exchange (activation|tool call|token|time) budget reached$/.test(reason)) {
     return reason;
   }

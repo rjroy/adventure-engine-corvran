@@ -48,7 +48,7 @@ export function toolCompletion(name: string, input: object, options: CompletionO
   });
 }
 
-type Respond = (tool: string, input: string, wireBytes: number, maxOutput: number | undefined) => Response;
+type Respond = (tool: string, input: string, wireBytes: number, maxOutput: number | undefined) => Response | Promise<Response>;
 
 export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" | "inputTokens" | "outputTokens"> = {}) {
   let respond: Respond | undefined;
@@ -61,13 +61,13 @@ export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" 
     ...limits,
     async fetch(input, init) {
       try {
-        assert.ok(respond, "unexpected SDK request outside a manually stepped turn");
+        assert.ok(respond, "unexpected SDK request outside a scripted exchange");
         const request = new Request(input, init);
         assert.equal(request.url, "https://fixture.invalid/v1/chat/completions");
         const body = await request.text();
         const wire = wireRequest.parse(JSON.parse(body));
         assert.equal(wire.tools.length, 1);
-        return respond(
+        return await respond(
           wire.tools[0].function.name, wire.messages.map(({ content }) => content).join("\n"), Buffer.byteLength(body),
           wire.max_tokens ?? wire.max_completion_tokens,
         );
@@ -78,17 +78,21 @@ export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" 
     },
   };
 
-  async function turn(table: GameTable, actor: "gm" | "caldris", script: Respond) {
+  async function drive<T>(script: Respond, run: () => Promise<T>) {
     failure = undefined;
     respond = script;
     try {
-      const activated = await table.step();
+      const result = await run();
       const error = providerFailure();
       if (error instanceof Error) throw error;
-      assert.equal(activated, actor);
+      return result;
     } finally {
       respond = undefined;
     }
+  }
+
+  async function turn(table: GameTable, actor: "gm" | "caldris", script: Respond) {
+    assert.equal(await drive(script, () => table.step()), actor);
   }
 
   async function batch(table: GameTable, grant: TurnTool, calls: readonly Tool[], check?: (input: string) => void) {
@@ -102,5 +106,5 @@ export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" 
     assert.equal(requests, 1, `the SDK must call the controlled provider once with ${grant}`);
   }
 
-  return { provider, turn, batch };
+  return { provider, drive, turn, batch };
 }

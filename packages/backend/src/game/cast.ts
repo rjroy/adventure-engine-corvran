@@ -77,13 +77,17 @@ function describesHumanScene(calls: readonly Tool[], human: string, scene: strin
     || (call.name === "adjudicate" && call.observations?.some(containsScene)));
 }
 
-function instructions(turn: Pick<Activation, "actor" | "introduction" | "tools">, hasNarrator: boolean) {
+function instructions(turn: Pick<Activation, "actor" | "introduction" | "tools" | "resolution">, hasNarrator: boolean) {
   const gm = turn.actor.role === "gm";
   const checks = turn.tools.includes("roll_check") ? " Refuse or roll accepted checks; never reroll." : "";
   const dice = turn.tools.includes("roll_dice")
     ? " Use roll_dice for non-check dice (damage, healing, bonus dice). Reuse stable roll IDs and receipts."
     : "";
-  const role = gm
+  const role = turn.resolution
+    ? `Forced resolution. Resolve pending work using recorded rolls; never reroll or repeat settled outcomes.
+Answer private questions privately. Give the player a perceptible outcome or decision and hand off control.
+Skip optional searches, notes, art and NPC invitations. Handoff publishes any buffered observations as-is; don't repeat them. Never act for the player.`
+    : gm
     ? `Run the world, not characters. Use string IDs. Yes-and with stakes or offer a path.
 Answer/refuse ask_gm privately, no events. Honor tone, pace, recap and redraw.
 Give vivid feedback, even on waits/declines. Show only what each perceives.
@@ -243,7 +247,8 @@ async function reflectHistory(
 }
 
 type ContextTurn = Pick<Activation, "actor" | "sceneRevision" | "request" | "resumedBy" | "resumedRequest"
-  | "relatedCheck" | "checkAttempt" | "checks" | "tools" | "introduction" | "memory" | "inbox">;
+  | "relatedCheck" | "checkAttempt" | "checks" | "tools" | "introduction" | "memory" | "inbox"
+  | "resolution" | "narration">;
 type CheckDice = ReturnType<Table["systemView"]>["checkDice"];
 const reflectionReserveBytes = 512;
 
@@ -285,18 +290,25 @@ function privateContext(game: GameRecord, turn: ContextTurn, budget: number, dic
   const read = exchanges.length - turn.inbox.length;
   const prompt = instructions(turn, game.state.participants.some(({ participant }) => participant.role === "narrator"));
   const roll = rollReservation(turn.relatedCheck, dice);
+  const recoveryDetails = turn.resolution && {
+    completedRequest: turn.resolution.completedRequest,
+    bufferedObservations: turn.narration?.observations,
+  };
+  function compact(results: QueryResult[], details = false) {
+    return JSON.stringify({
+      ...base, ...(details && recoveryDetails), continuity: "", recent: [], unread: [], memory: [], results,
+    });
+  }
   function render(results: QueryResult[]) {
     return JSON.stringify({
-      ...base, continuity: note.text,
+      ...base, ...recoveryDetails, continuity: note.text,
       recent: exchanges.slice(note.exchanges, read),
       unread: exchanges.slice(Math.max(read, note.exchanges)),
       memory: turn.memory.slice(note.memories), results,
     });
   }
   function reflectionRoom(results: QueryResult[]) {
-    return budget - wireSize(prompt, JSON.stringify({
-      ...base, continuity: "", recent: [], unread: [], memory: [], results,
-    }));
+    return budget - wireSize(prompt, compact(results));
   }
   function canReceive() {
     const results = roll ? [roll] : [];
@@ -312,6 +324,7 @@ function privateContext(game: GameRecord, turn: ContextTurn, budget: number, dic
   function fitRead(read: QueryResult, results: QueryResult[]) {
     function fits(candidate: QueryResult) {
       const reserved = reserveCheck([...results, candidate]);
+      if (turn.resolution) return reflectionRoom(reserved) >= 0;
       return reflectionRoom(reserved) >= reflectionReserveBytes
         || (!progress.fragment && wireSize(prompt, render(reserved)) <= budget);
     }
@@ -330,6 +343,14 @@ function privateContext(game: GameRecord, turn: ContextTurn, budget: number, dic
     // never enters the provider input or the journal.
     const reserved = reserveCheck(results);
     const room = reflectionRoom(reserved);
+    if (turn.resolution) {
+      if (room < 0) throw new Error("Required resolution context exceeds the role budget");
+      // Spend the recovery window on the actual ruling, not a continuity
+      // rewrite. Preserve saved summaries and fit optional context only if it fits.
+      if (wireSize(prompt, render(reserved)) <= budget) return render(results);
+      if (wireSize(prompt, compact(reserved, true)) <= budget) return compact(results, true);
+      return compact(results);
+    }
     const reflect = `Replace private continuity in your ${gm ? "GM" : "character"} voice, within ${room} UTF-8 bytes after JSON escaping.
 Merge old notes and records. Keep sources, doubts, promises, outcomes and open matters.
 Carry details across fragments of the same source; more means it continues.
@@ -357,7 +378,7 @@ const roleEnvelopeReserve = 768;
 // gameplay limit; a selected model's actual limits apply when the game opens.
 const unknownModelPreviewLimits: Limits = { contextTokens: 65_536 };
 
-function roleBudget(table: Table, limits: Limits) {
+function roleBudget(table: Table, limits: Limits, turn?: Activation) {
   // Leave room for the SDK tool definition and envelope. The adapter also
   // enforces the exact complete wire budget, independent of these estimates.
   const contextTokens = limits.contextTokens ?? defaultRoleContextTokens;
@@ -365,7 +386,10 @@ function roleBudget(table: Table, limits: Limits) {
   // Preserve input capacity if there is only room for the former gameplay
   // allowance. Reserve more output only after sizing each actual prompt.
   const minimumOutput = Math.min(outputLimit, defaultRoleOutputTokens);
-  const { activations, elapsedMs } = table.exchangeLimits();
+  const { activations, elapsedMs } = turn?.resolution ? {
+    activations: turn.remainingActivations,
+    elapsedMs: Math.max(0, Math.ceil(turn.exchangeDeadlineMs - (performance.timeOrigin + performance.now()))),
+  } : table.exchangeLimits();
   // Size for the longest countdown possible so a prompt also fits after Resume.
   const guidanceBytes = Buffer.byteLength(JSON.stringify(exchangeGuidance(activations, elapsedMs))) - 2;
   const overhead = roleEnvelopeReserve + guidanceBytes;
@@ -421,7 +445,7 @@ export function openCast(
     return previewRequest(current(), table, sender, intent, roleBudget(table, provider).budget)?.canReceive() ?? false;
   }
   async function runAgent(turn: Activation, table: Table): Promise<SceneArtSelection | undefined> {
-    const { budget, overhead, contextTokens, outputLimit, minimumOutput } = roleBudget(table, provider);
+    const { budget, overhead, contextTokens, outputLimit, minimumOutput } = roleBudget(table, provider, turn);
     const exchange = { activations: turn.remainingActivations, deadlineMs: turn.exchangeDeadlineMs };
     const askRole: AskRole = async (grants, instructions, context) => {
       const estimatedInput = wireSize(instructions, context) + overhead;
@@ -453,7 +477,7 @@ export function openCast(
     const ask: Ask = async (name, instructions, context) => (await askRole([name], instructions, context)).input;
     const checkDice = turn.relatedCheck ? table.systemView(turn.actor.id).checkDice : [];
     const game = current();
-    const sceneRecipient = grant === "gm_turn" && sceneArtEnabled?.()
+    const sceneRecipient = grant === "gm_turn" && !turn.resolution && sceneArtEnabled?.()
       ? game.state.participants.find(({ participant }) => participant.controller === "human")?.participant.id
       : undefined;
     const question = turn.request?.intent.kind === "ask_gm" ? turn.request : undefined;
@@ -488,6 +512,7 @@ export function openCast(
     const reads = context.progress.reads;
     if (!reads.every(isReplayableRead)) throw new Error("Invalid suspended read");
     context.progress.reads = checkpointReads(reads);
+    turn.signal.throwIfAborted();
     stage(context.progress);
     const retainedReads: ReplayableRead[] = [];
     for (const call of context.progress.reads) {
@@ -582,5 +607,5 @@ export function openCast(
       }
     }
   }
-  return { runAgent, canReceive, close: () => adapter.close() };
+  return { runAgent, canReceive, idle: adapter.idle, close: () => adapter.close() };
 }

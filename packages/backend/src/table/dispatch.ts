@@ -55,6 +55,7 @@ export function rejected(reason: string): { ok: false; reason: string } {
 
 export class RoleDispatch {
   ended = false;
+  yielded = false;
   private resolved = false;
   private offered = false;
   private refused = false;
@@ -145,6 +146,7 @@ export class RoleDispatch {
         return { ok: true };
       }
       case "handoff":
+        this.yielded = true;
         this.state.handoff = true;
         return { ok: true };
       case "observe":
@@ -238,10 +240,9 @@ export class RoleDispatch {
         if (intent.choice === "accept" && !this.fictionChanged) return "The GM did not resolve the accepted check";
       }
     }
-    this.deliverTurnFeedback();
   }
 
-  private deliverTurnFeedback(): void {
+  deliverTurnFeedback(): string | undefined {
     const request = this.request;
     if (!request) return;
     const sender = findParticipant(this.state, request.from);
@@ -264,7 +265,7 @@ export class RoleDispatch {
       return;
     }
     // Publish this directly. Only the GM's observations need a Narrator pass.
-    deliver(this.state, { kind: "observation", to: request.from, request: request.id, text });
+    return deliver(this.state, { kind: "observation", to: request.from, request: request.id, text }).id;
   }
 
   private observe(to: string, text: string, request?: string): string {
