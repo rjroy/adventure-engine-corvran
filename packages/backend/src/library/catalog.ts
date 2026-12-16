@@ -230,14 +230,14 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     }
   }
 
-  async function read(params: URLSearchParams) {
+  async function read(params: URLSearchParams, ifNoneMatch: string | null) {
     if (params.size) {
       const id = params.get("art");
       const version = params.get("version");
       if (params.size !== 2 || !id || !version || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(version)) {
         return failure(400, "Invalid image request.");
       }
-      return art.image(artworkId(entry(id).id), version);
+      return art.image(artworkId(entry(id).id), version, ifNoneMatch);
     }
     const { adventures, draft } = saves.data;
     const items = await Promise.all(adventures.map(describe));
@@ -250,7 +250,7 @@ export async function openCatalog(config: LaunchConfig, shutdown: AbortSignal) {
     if (!allowedRequest(request, authority, browserOrigin)) return failure(403, "Request not allowed.");
     let action: string = request.method;
     try {
-      if (request.method === "GET") return await read(url.searchParams);
+      if (request.method === "GET") return await read(url.searchParams, request.headers.get("if-none-match"));
       if (request.method !== "POST") return failure(405, "Method not allowed.");
       const command = !url.search && await parseCommand(request).catch(() => undefined);
       if (!command) return failure(400, "Invalid library command.");

@@ -302,7 +302,7 @@ async function assertPublished(art: Artwork, version: string, ink: number) {
   const response = await art.image(adventure, version);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("content-type"), "image/png");
-  assert.match(response.headers.get("cache-control") ?? "", /\bno-store\b/);
+  assert.match(response.headers.get("cache-control") ?? "", /\bprivate\b/);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), png(ink));
 }
 

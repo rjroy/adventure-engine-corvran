@@ -3,7 +3,9 @@ import { z } from "zod";
 import type { LibraryArt } from "@corvran/shared";
 import { sceneArtBrief, sceneArtExcerpt } from "../table/protocol";
 import { ArtFailure, renderArtwork } from "./art-codex";
-import { at, inArtworkDirectory, maxImageBytes, readOwnedFile, removeFile, writeNew, writeState } from "./art-files";
+import {
+  at, inArtworkDirectory, maxImageBytes, readOwnedFile, removeFile, withOwnedFile, writeNew, writeState,
+} from "./art-files";
 
 const idPattern = /^[a-z0-9][a-z0-9-]{0,127}$/;
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -26,6 +28,7 @@ interface IllustrationRequest {
 interface Lane {
   tail: Promise<void>;
   saved?: Saved | null;
+  verified?: { etag: string; fingerprint: string };
   pending: IllustrationRequest[];
   running?: { cancel: AbortController; done: Promise<void> };
 }
@@ -52,6 +55,20 @@ function publicSettings(saved: Saved | null, initialStyle = "") {
 
 function unavailable() {
   return Response.json({ error: "Artwork unavailable" }, { status: 404, headers: { "cache-control": "no-store" } });
+}
+
+function matchesETag(condition: string | null, etag: string): boolean {
+  if (!condition) return false;
+  if (condition.trim() === "*") return true;
+  // Compare opaque tags weakly for GET. A quoted tag can itself contain a comma.
+  const item = /[ \t]*(?:(?:W\/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*)?(?:,|$)/y;
+  let matches = false;
+  while (item.lastIndex < condition.length) {
+    const parsed = item.exec(condition);
+    if (!parsed || !parsed[0]) return false;
+    if (parsed[1] === etag) matches = true;
+  }
+  return matches;
 }
 
 export function createArtwork(root: string) {
@@ -111,6 +128,7 @@ export function createArtwork(root: string) {
       }
     });
     lane.saved = next;
+    lane.verified = undefined;
   }
 
   function start(id: string, lane: Lane) {
@@ -205,6 +223,7 @@ export function createArtwork(root: string) {
           ...(saved ?? off), enabled, style: visualStyle, status: enabled ? "pending" : "off", lastScene: null,
         };
         await persist(id, lane, changed);
+        if (!enabled) lane.verified = undefined;
         lane.pending = enabled ? [{ reason: saved?.enabled ? "style change" : "opt-in", style: changed.style }] : [];
         lane.running?.cancel.abort();
         start(id, lane);
@@ -220,23 +239,37 @@ export function createArtwork(root: string) {
       queueScene(id, scene, "requested redraw");
     },
 
-    async image(id: string, version: string): Promise<Response> {
+    async image(id: string, version: string, ifNoneMatch: string | null = null): Promise<Response> {
       if (!idPattern.test(id) || !z.string().uuid().safeParse(version).success) return unavailable();
       const lane = getLane(id);
       return serial(lane, async () => {
         try {
           const saved = await load(id, lane);
           if (!saved?.enabled || saved.illustration?.version !== version) return unavailable();
-          const bytes = await inArtworkDirectory(root, id, false, (fd) =>
-            readOwnedFile(at(fd, `${version}.png`), maxImageBytes, { privateOnly: true }));
-          if (!bytes || hash(bytes) !== saved.illustration.digest) {
-            console.error("[table-art] Published artwork is missing or changed");
-            return unavailable();
-          }
-          return new Response(Uint8Array.from(bytes), {
-            headers: { "content-type": "image/png", "cache-control": "no-store", "x-content-type-options": "nosniff" },
-          });
+          const expected = saved.illustration.digest;
+          const etag = `"${version}-${expected}"`;
+          const notModified = matchesETag(ifNoneMatch, etag);
+          const headers = { etag, "cache-control": "private, no-cache", "x-content-type-options": "nosniff" };
+          const response = await inArtworkDirectory(root, id, false, (fd) =>
+            withOwnedFile(at(fd, `${version}.png`), maxImageBytes, { privateOnly: true }, async (fingerprint, read) => {
+              // Only reuse a verification of this version and this file, after
+              // opening it with the same ownership and safety checks as a full read.
+              if (notModified && fingerprint && lane.verified?.etag === etag &&
+                lane.verified.fingerprint === fingerprint) {
+                return new Response(null, { status: 304, headers });
+              }
+              const bytes = await read();
+              if (hash(bytes) !== expected) return;
+              lane.verified = fingerprint ? { etag, fingerprint } : undefined;
+              if (notModified) return new Response(null, { status: 304, headers });
+              return new Response(Uint8Array.from(bytes), { headers: { ...headers, "content-type": "image/png" } });
+            }));
+          if (response) return response;
+          lane.verified = undefined;
+          console.error("[table-art] Published artwork is missing or changed");
+          return unavailable();
         } catch {
+          lane.verified = undefined;
           console.error("[table-art] Could not verify published artwork");
           return unavailable();
         }

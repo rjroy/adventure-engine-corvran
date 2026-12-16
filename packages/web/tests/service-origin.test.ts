@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,7 +69,10 @@ async function waitForSocket(socket: string, child: Bun.Subprocess, logs: Promis
   assert.fail("Fixture daemon did not serve its library within 8 seconds");
 }
 
-test.skipIf(process.platform !== "linux")("Serve origin reaches the library and player routes without widening daemon authority", async () => {
+async function withServeDaemon(
+  exercise: (socket: string, profile: string) => Promise<void>,
+  prepare?: (profile: string) => Promise<void>,
+) {
   const root = await mkdtemp(join(tmpdir(), "table-serve-"));
   const socket = join(root, "table.sock");
   const restoreWebEnv = setWebEnv({
@@ -90,6 +94,7 @@ test.skipIf(process.platform !== "linux")("Serve origin reaches the library and 
         { id: "rhea", name: "Rhea", role: "character", controller: "human" },
       ],
     }), { mode: 0o600 });
+    await prepare?.(profile);
     const daemon = Bun.spawn([process.execPath, "--no-install", "--no-env-file", daemonEntry], {
       cwd: root, stdin: "ignore", stdout: "ignore", stderr: "pipe",
       env: {
@@ -104,6 +109,28 @@ test.skipIf(process.platform !== "linux")("Serve origin reaches the library and 
     child = daemon;
     await waitForSocket(socket, daemon, new Response(daemon.stderr).text());
 
+    await exercise(socket, profile);
+  } finally {
+    restoreWebEnv();
+    try {
+      if (child) {
+        child.kill("SIGTERM");
+        const watchdog = setTimeout(() => child?.kill("SIGKILL"), 5_000);
+        try {
+          await child.exited;
+        } finally {
+          clearTimeout(watchdog);
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await assert.rejects(lstat(root), { code: "ENOENT" });
+    }
+  }
+}
+
+test.skipIf(process.platform !== "linux")("Serve origin reaches the library and player routes without widening daemon authority", async () => {
+  await withServeDaemon(async (socket) => {
     const libraryPath = "/api/library";
     const library = LibraryIndexSchema.parse(await responseJson(
       await getLibrary(serveRequest(libraryPath)), 200, "public library GET without Origin",
@@ -170,21 +197,86 @@ test.skipIf(process.platform !== "linux")("Serve origin reaches the library and 
       const request = new Request(`${loopback}${libraryPath}`, { headers: { Host: new URL(loopback).host } });
       await responseJson(await getLibrary(request), 503, `invalid public config must not fall back: ${invalid}`);
     }
-  } finally {
-    restoreWebEnv();
-    try {
-      if (child) {
-        child.kill("SIGTERM");
-        const watchdog = setTimeout(() => child?.kill("SIGKILL"), 5_000);
-        try {
-          await child.exited;
-        } finally {
-          clearTimeout(watchdog);
-        }
-      }
-    } finally {
-      await rm(root, { recursive: true, force: true });
-      await assert.rejects(lstat(root), { code: "ENOENT" });
-    }
-  }
+  });
+}, 30_000);
+
+function assertPrivateRevalidation(response: Response) {
+  const policy = (response.headers.get("cache-control") ?? "").toLowerCase().split(/\s*,\s*/);
+  assert.ok(policy.includes("private"), "Only a private cache may retain artwork");
+  assert.ok(!policy.includes("public") && !policy.includes("no-store"), "A private cache must be able to reuse verified bytes");
+  assert.ok(policy.includes("no-cache") || (policy.includes("max-age=0") && policy.includes("must-revalidate")),
+    "Cached artwork must be revalidated before reuse");
+}
+
+test.skipIf(process.platform !== "linux")("only the current intact artwork can revalidate without a PNG body", async () => {
+  const version = "a93e0d85-0961-4bde-8acc-a4a1e279c0d0";
+  const retired = "f0dea5eb-75f0-45c8-95fa-5ff63ee5ff52";
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64",
+  );
+  // Use a timestamp exactly representable by the filesystem and utimes.
+  const publishedAt = new Date("2025-01-01T00:00:00Z");
+  const libraryPath = "/api/library";
+  const imagePath = (version: string) => `${libraryPath}?${new URLSearchParams({ art: adventureId, version })}`;
+  const artworkDirectory = (profile: string) => join(profile, "art", adventureId);
+  const imageFile = (profile: string) => join(artworkDirectory(profile), `${version}.png`);
+  await withServeDaemon(async (_socket, profile) => {
+    const path = imagePath(version);
+    const current = await getLibrary(serveRequest(path));
+    assert.equal(current.status, 200);
+    assert.equal(current.headers.get("content-type"), "image/png");
+    assertPrivateRevalidation(current);
+    const tag = current.headers.get("etag");
+    assert.ok(tag, "Published artwork must have an HTTP entity tag");
+    assert.match(tag, /^(?:W\/)?"[^"]+"$/);
+    assert.deepEqual(Buffer.from(await current.arrayBuffer()), png);
+
+    const conditional = { "If-None-Match": tag };
+    const unchanged = await getLibrary(serveRequest(path, conditional));
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.headers.get("etag"), tag);
+    assertPrivateRevalidation(unchanged);
+    assert.equal((await unchanged.arrayBuffer()).byteLength, 0, "Revalidation must not download an unchanged PNG");
+
+    const mismatch = await getLibrary(serveRequest(path, { "If-None-Match": '"unrelated-version"' }));
+    assert.equal(mismatch.status, 200, "A different cached representation does not validate");
+    assert.equal(mismatch.headers.get("etag"), tag);
+    assert.deepEqual(Buffer.from(await mismatch.arrayBuffer()), png);
+
+    const stale = await getLibrary(serveRequest(imagePath(retired), conditional));
+    await responseJson(stale, 404, "A matching tag and leftover file cannot authorize a retired version");
+    assert.match(stale.headers.get("cache-control") ?? "", /\bno-store\b/);
+    await responseJson(await getLibrary(serveRequest(path, { ...conditional, "Sec-Fetch-Site": "cross-site" })),
+      403, "A matching tag does not bypass the origin guard");
+
+    const changed = Buffer.from(png);
+    changed[32] ^= 1;
+    await writeFile(imageFile(profile), changed);
+    await utimes(imageFile(profile), publishedAt, publishedAt);
+    const tampered = await getLibrary(serveRequest(path, conditional));
+    await responseJson(tampered, 404, "Same-size tampering with restored mtime must not return 304");
+    assert.match(tampered.headers.get("cache-control") ?? "", /\bno-store\b/);
+
+    await writeFile(imageFile(profile), png);
+    const restored = await getLibrary(serveRequest(path));
+    assert.equal(restored.status, 200, "Verify the PNG is available again before opting out");
+    assert.equal(restored.headers.get("etag"), tag);
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()), png);
+    await responseJson(await postLibrary(serveRequest(libraryPath, {}, {
+      kind: "art", id: adventureId, enabled: false, artStyle: "",
+    })), 200, "Disable artwork");
+    const revoked = await getLibrary(serveRequest(path, conditional));
+    await responseJson(revoked, 404, "Opting out revokes the last valid URL immediately");
+    assert.match(revoked.headers.get("cache-control") ?? "", /\bno-store\b/);
+  }, async (profile) => {
+    const directory = artworkDirectory(profile);
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    await writeFile(imageFile(profile), png, { mode: 0o600 });
+    await utimes(imageFile(profile), publishedAt, publishedAt);
+    await writeFile(join(directory, `${retired}.png`), png, { mode: 0o600 });
+    await writeFile(join(directory, "state.json"), JSON.stringify({
+      enabled: true, status: "ready", style: "", lastScene: null,
+      illustration: { version, digest: createHash("sha256").update(png).digest("hex") },
+    }), { mode: 0o600 });
+  });
 }, 30_000);
