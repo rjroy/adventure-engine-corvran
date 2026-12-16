@@ -20,15 +20,17 @@ function submit(table: Table, key: string, intent: HumanIntent) {
   return table.submit({ expectedRevision: table.inspect().sceneRevision, key, intent });
 }
 
-test("the default exchange deadline leaves room for a turn after earlier slow activations", async () => {
+test("the default exchange allows work before five minutes and pauses at five minutes", async () => {
   const initial = await open({ system: "freeform" });
   const receipt = submit(initial, "slow-exchange", { kind: "perform_action", text: "I open the door." });
-  expect(receipt.ok).toBe(true);
+  if (!receipt.ok || !receipt.id) throw new Error("The action was not queued");
   const state = initial.inspect();
   // Simulate time already charged by earlier activations without waiting.
-  state.budget.elapsedMs = 120_000;
+  state.budget.elapsedMs = 280_000;
+  let activations = 0;
   const table = await restoreTable(state, {
     async runAgent({ call, request }) {
+      activations++;
       if (!request) throw new Error("Missing action");
       await call({ name: "adjudicate", request: request.id, world: "The door is open." });
       await call({ name: "handoff" });
@@ -36,6 +38,48 @@ test("the default exchange deadline leaves room for a turn after earlier slow ac
   });
   expect(await table.step()).toBe("gm");
   expect(table.inspect()).toMatchObject({ world: "The door is open.", floor: "human", pending: [] });
+
+  state.budget.elapsedMs = 300_000;
+  const expired = await restoreTable(state, {
+    runAgent() { activations++; },
+  });
+  expect(await expired.step()).toBeNull();
+  expect(activations).toBe(1);
+  expect(expired.inspect()).toMatchObject({
+    floor: "paused", pauseReason: "Exchange time budget reached", pending: [{ id: receipt.id }],
+  });
+});
+
+test("the default exchange allows exactly twelve activations, counting the GM", async () => {
+  const table = await open({
+    system: "freeform",
+    agents: {
+      async gm({ call, request }) {
+        if (!request) throw new Error("Missing GM request");
+        if (request.intent.kind === "wait") {
+          await call({ name: "invite", character: "caldris" });
+        } else {
+          await call({ name: "answer", request: request.id, text: "Ask about another shelf." });
+        }
+      },
+      async caldris({ call }) {
+        await call({ name: "intent", intent: { kind: "ask_gm", text: "What is on this shelf?" } });
+      },
+    },
+  });
+  expect(submit(table, "browse-library", { kind: "wait" }).ok).toBe(true);
+  for (let pair = 0; pair < 6; pair++) {
+    expect(await table.step()).toBe("gm");
+    expect(await table.step()).toBe("caldris");
+  }
+  expect(table.inspect()).toMatchObject({
+    floor: "paused", pauseReason: "Exchange activation budget reached",
+    budget: { activations: 12 }, pending: [{ from: "caldris" }],
+  });
+  expect(await table.step()).toBeNull();
+  table.resume();
+  expect(await table.step()).toBe("gm");
+  expect(table.inspect().budget.activations).toBe(1);
 });
 
 test("an explicit short exchange deadline aborts the role and rejects late writes", async () => {

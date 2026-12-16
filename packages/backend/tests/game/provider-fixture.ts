@@ -6,6 +6,8 @@ import type { GameTable } from "../../src/game";
 import type { Tool } from "../../src/table";
 
 export const wireRequest = z.object({
+  max_tokens: z.number().optional(),
+  max_completion_tokens: z.number().optional(),
   messages: z.array(z.object({ content: z.string() })),
   tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
 });
@@ -46,9 +48,9 @@ export function toolCompletion(name: string, input: object, options: CompletionO
   });
 }
 
-type Respond = (tool: string, input: string, wireBytes: number) => Response;
+type Respond = (tool: string, input: string, wireBytes: number, maxOutput: number | undefined) => Response;
 
-export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" | "outputTokens"> = {}) {
+export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" | "inputTokens" | "outputTokens"> = {}) {
   let respond: Respond | undefined;
   let failure: Error | undefined;
   const providerFailure = (): Error | undefined => failure;
@@ -65,7 +67,10 @@ export function scriptedProvider(limits: Pick<OpenCodeProvider, "contextTokens" 
         const body = await request.text();
         const wire = wireRequest.parse(JSON.parse(body));
         assert.equal(wire.tools.length, 1);
-        return respond(wire.tools[0].function.name, wire.messages.map(({ content }) => content).join("\n"), Buffer.byteLength(body));
+        return respond(
+          wire.tools[0].function.name, wire.messages.map(({ content }) => content).join("\n"), Buffer.byteLength(body),
+          wire.max_tokens ?? wire.max_completion_tokens,
+        );
       } catch (error) {
         failure = error instanceof Error ? error : new Error(String(error));
         return new Response(null, { status: 400 });

@@ -141,8 +141,28 @@ export const rolePrompt = z.strictObject({
   model: z.string().min(1),
   contextTokens: z.number().int().positive().safe(),
   outputTokens: z.number().int().positive().safe(),
+  exchange: z.strictObject({
+    activations: z.number().int().positive().safe(),
+    deadlineMs: z.number().positive().finite(),
+  }).optional(),
+  conciseRetry: z.literal(true).optional(),
 });
 export type RolePrompt = z.infer<typeof rolePrompt>;
+
+export function exchangeGuidance(activations: number, timeMs: number) {
+  return `\nRemaining activations (including current): ${activations}\nRemaining time (ms): ${timeMs}\nWhen low, finish and return control.`;
+}
+
+export const conciseRetryGuidance = "\n\nKeep your response concise and complete it within the output limit.";
+
+export function roleInstructions(prompt: RolePrompt) {
+  const { exchange } = prompt;
+  const remainingMs = exchange
+    ? Math.max(0, Math.ceil(exchange.deadlineMs - (performance.timeOrigin + performance.now())))
+    : 0;
+  return prompt.instructions + (exchange ? exchangeGuidance(exchange.activations, remainingMs) : "")
+    + (prompt.conciseRetry ? conciseRetryGuidance : "");
+}
 
 export type WorkerInput =
   | { type: "start"; prompt: RolePrompt }

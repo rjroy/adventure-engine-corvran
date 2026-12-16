@@ -224,13 +224,6 @@ test("two truncations charge both generations and pause without writing the part
   await runRoleFixture(35_000, "length-persistent");
 }, 40_000);
 
-test.each([
-  ["has exactly exhausted", "length-budget-exact"],
-  ["has only one token left in", "length-budget-tiny"],
-] as const)("truncation pauses without another request when the Table %s its exchange budget", async (_description, mode) => {
-  await runRoleFixture(35_000, mode);
-}, 40_000);
-
 test("cancelling a fresh generation after truncation cannot dispatch either attempt", async () => {
   const observed = JSON.parse(await runRoleFixture(25_000, "length-cancellation")) as
     Awaited<ReturnType<typeof traceWorkerCancellation>>;
@@ -246,7 +239,7 @@ test("cancelling a fresh generation after truncation cannot dispatch either atte
   });
 }, 30_000);
 
-test("an unfunded length retry checkpoints an authorized read and resumes without asking the model to read again", async () => {
+test("a fresh length retry retains the authorized read and commits without another Table activation", async () => {
   await runRoleFixture(35_000, "length-after-read");
 }, 40_000);
 

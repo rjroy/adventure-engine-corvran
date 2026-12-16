@@ -54,7 +54,7 @@ You decide what your character does. The GM takes a “yes, and” approach: it 
 
 Use **Ask** to speak privately to the GM without taking an in-world action. “Keep the horror offscreen, please” is a request about presentation, not a change to what happened. “Can my character see a way around the guard?” asks for a ruling about the fiction without attempting to sneak past.
 
-The Table sizes native OpenCode replies to the selected model and available budget. If the model cuts a reply short, the Table discards that attempt's proposal and tries once more from scratch if limits allow. Provider limits and cancellation still apply.
+The Table can run up to 12 agent turns, including the GM, or spend up to five minutes on them before pausing an unfinished exchange. Choose **Resume** to continue with a fresh allowance. The Table does not cap total tokens or tool calls across the exchange. Each reply still has to fit the selected model's limits. If a native OpenCode reply is cut short, the Table discards the incomplete proposal and can try once more within the same deadline.
 
 ## Optional scene artwork
 

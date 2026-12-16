@@ -6,7 +6,7 @@ import { ProviderFailure, providerHttpFailure } from "./provider-diagnostics";
 import { nativeModel } from "./role-rpc";
 import { nativeTurn, type RoleService } from "./role-service";
 import {
-  rolePrompt, roleTools, validInput, workerMessage, type RolePrompt, type RoleResult,
+  roleInstructions, rolePrompt, roleTools, validInput, workerMessage, type RolePrompt, type RoleResult,
   type RoleTool, type WorkerInput,
 } from "./role-protocol";
 
@@ -35,12 +35,11 @@ type Identity<Participant extends string> = {
 };
 
 export type RoleActivation<Participant extends string = string> = Identity<Participant>
-  & Pick<RolePrompt, "instructions" | "context" | "grants">
+  & Pick<RolePrompt, "instructions" | "context" | "grants" | "exchange">
   & {
     signal: AbortSignal;
-    reportTokens?: (tokens: number) => boolean;
+    reportTokens?: (tokens: number) => void;
     outputTokens?: number;
-    tokenBudget?: number;
   };
 
 export type RoleDispatch<Participant extends string = string> = Identity<Participant>
@@ -146,8 +145,8 @@ async function complete(
   }
 }
 
-// OpenAI-compatible streams may omit usage. Charge the conservative wire
-// estimate in that case rather than letting an unmetered turn bypass the cap.
+// OpenAI-compatible streams may omit usage. Record the conservative wire
+// estimate in that case so diagnostics still account for the request.
 function completionTokens(stream: string, estimate: number) {
   const usage = z.object({ usage: z.object({ total_tokens: z.number().int().positive().safe() }) });
   for (const line of stream.split("\n").reverse()) {
@@ -163,9 +162,10 @@ function completionTokens(stream: string, estimate: number) {
 }
 
 async function runWorker(
-  directory: string, prompt: RolePrompt, provider: ControlledProvider, signal: AbortSignal,
+  directory: string, basePrompt: RolePrompt, provider: ControlledProvider, signal: AbortSignal,
   reportTokens?: RoleActivation["reportTokens"],
 ): Promise<RoleResult> {
+  let prompt = basePrompt;
   const result = Promise.withResolvers<RoleResult>();
   const transport = new AbortController();
   let started = false;
@@ -200,14 +200,13 @@ async function runWorker(
       }
       if (message.type === "ready" && !started) {
         started = true;
+        prompt = { ...basePrompt, instructions: roleInstructions(basePrompt) };
         child.send({ type: "start", prompt } satisfies WorkerInput);
       } else if (message.type === "request" && started && !root) {
         root = message.sessionID;
         void complete(provider, prompt, message.body, transport.signal).then((body) => {
           if (transport.signal.aborted) return;
-          if (reportTokens && !reportTokens(completionTokens(body, Buffer.byteLength(message.body) + prompt.outputTokens))) {
-            throw new Error("Table token budget exceeded");
-          }
+          reportTokens?.(completionTokens(body, Buffer.byteLength(message.body) + prompt.outputTokens));
           responded = true;
           child.send({ type: "response", body } satisfies WorkerInput);
         }).catch(result.reject);
@@ -306,25 +305,24 @@ export function openOpenCode<Participant extends string = string>(
       signal.throwIfAborted();
       if (running || consumed.has(key)) throw new Error("Busy or stale Table activation");
       const outputTokens = input.outputTokens ?? outputLimit;
-      const tokenBudget = input.tokenBudget ?? contextTokens;
       // The wire protocol enforces a combined limit. Express any separate
       // input ceiling there without changing the role protocol or its guards.
-      const combinedLimit = Math.min(contextTokens, tokenBudget, inputTokens + outputTokens);
+      const combinedLimit = Math.min(contextTokens, inputTokens + outputTokens);
       const grants: RoleTool[] = [...input.grants];
       const parsed = rolePrompt.safeParse({
-        instructions, context, grants, model, contextTokens: combinedLimit, outputTokens,
+        instructions, context, grants, model, contextTokens: combinedLimit, outputTokens, exchange: input.exchange,
       });
       if (!activationID || !adventureID || !participantID || !instructions.trim() || !context.trim()
-        || !Number.isSafeInteger(tokenBudget) || outputTokens > outputLimit || outputTokens >= combinedLimit
+        || outputTokens > outputLimit || outputTokens >= combinedLimit
         || new Set(grants).size !== grants.length || !parsed.success) {
         throw new Error("Invalid Table activation");
       }
       const prompt = parsed.data;
-      checkBudget(instructions + context, prompt);
+      checkBudget(roleInstructions(prompt) + context, prompt);
       consumed.add(key);
       running = "service" in provider
         ? nativeTurn(provider.service, prompt, signal, {
-          contextTokens, inputTokens, tokenBudget: input.tokenBudget, reportTokens: input.reportTokens,
+          contextTokens, inputTokens, reportTokens: input.reportTokens,
         })
         : isolatedTurn(prompt, provider, signal, input.reportTokens);
       try {
