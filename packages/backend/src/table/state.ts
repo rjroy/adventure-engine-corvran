@@ -134,7 +134,10 @@ export function enqueueIntent(state: TableState, actor: string, intent: Characte
     check.status = intent.choice === "accept" ? "accepted" : intent.choice === "decline" ? "declined" : "negotiating";
   }
   const id = nextId(state);
-  const request = { id, from: actor, intent };
+  // Human command provenance belongs to the receipt, not the simulated request.
+  const request: Request = {
+    id, from: actor, intent: intent.kind === "ask_gm" ? { kind: intent.kind, text: intent.text } : intent,
+  };
   state.pending.push(request);
   state.requests.push(request);
   return { ok: true, id };

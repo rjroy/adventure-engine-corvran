@@ -53,6 +53,7 @@ async function replayThrough(player: PlayerGame, cursor: number) {
 test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted narration context dead end", async () => {
   await withFixture({ narrator: true, world, dice: true, contextTokens: 8_192 }, async (fixture) => {
     const { script } = fixture;
+    const action = "I try the east door.";
     const stakes = "The old door could jam.";
     const changedWorld = `${world}\nThe eastern door is open.`;
     const privateExchanges = Array.from({ length: 4 }, (_, index) => ({
@@ -70,7 +71,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted nar
           { name: "offer_check", request: requestIn(context).id, difficulty: 2, stakes },
           { name: "handoff" },
         ));
-        const offer = await submitToFloor(game.player, "try-door", { kind: "perform_action", text: "I try the east door." }, "human");
+        const offer = await submitToFloor(game.player, "try-door", { kind: "perform_action", text: action }, "human");
         const check = offer.activeCheck;
         assert.ok(check);
         script.assertHealthy();
@@ -103,7 +104,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted nar
         assert.equal(narration?.clarifications.length, privateExchanges.length, "all four answers must commit before the context pause");
         assert.ok(narration);
         assert.deepEqual(narration.observations.map(({ text }) => text), [...observations]);
-        assert.deepEqual(paused.transcript.map(({ text }) => text), [stakes]);
+        assert.deepEqual(paused.transcript.map(({ text }) => text), [action, stakes]);
         assert.equal(fixture.draws(), 1);
         return { ids: narration.observations.map(({ id }) => id), rolls, cursor: paused.cursor };
       } finally {
@@ -118,7 +119,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted nar
       script.assertHealthy();
       script.assertDone();
       expect(repaused).toHaveProperty("canSkipNarration", true);
-      assert.deepEqual(repaused.transcript.map(({ text }) => text), [stakes]);
+      assert.deepEqual(repaused.transcript.map(({ text }) => text), [action, stakes]);
       assert.equal(restarted.table.inspect().narration?.clarifications.length, 4);
     } finally {
       await restarted.close();
@@ -135,9 +136,9 @@ test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted nar
       expect(skipped).not.toHaveProperty("canSkipNarration", true);
       assert.equal(skipped.floor, "human");
       assert.equal(skipped.pending, false);
-      assert.deepEqual(skipped.transcript.map(({ text }) => text), [stakes, ...observations]);
-      assert.deepEqual(skipped.transcript.slice(1).map(({ id }) => id), committed.ids);
-      assert.deepEqual(await replayedText(recovered), [stakes, ...observations]);
+      assert.deepEqual(skipped.transcript.map(({ text }) => text), [action, stakes, ...observations]);
+      assert.deepEqual(skipped.transcript.slice(2).map(({ id }) => id), committed.ids);
+      assert.deepEqual(await replayedText(recovered), [action, stakes, ...observations]);
       assert.equal(recovered.table.inspect().narration, undefined);
       assert.deepEqual(await recovered.store.pending(), []);
       assert.equal(await recovered.store.readMarkdown({ kind: "world" }, { role: "gm" }), changedWorld);
@@ -151,16 +152,17 @@ test.skipIf(process.platform !== "linux")("NAR-01: skip breaks the persisted nar
       assert.equal((await recovered.player.snapshot()).cursor, skipped.cursor);
 
       const answer = "Yes, the gallery is open.";
+      const question = "Can I enter the gallery?";
       script.stage(({ context }) => {
         const next = requestIn(context);
-        assert.equal(next.intent.text, "Can I enter the gallery?");
+        assert.equal(next.intent.text, question);
         return gmTurn({ name: "answer", request: next.id, text: answer });
       });
-      const playing = await submitToFloor(recovered.player, "ask-after-skip", { kind: "ask_gm", text: "Can I enter the gallery?" }, "human");
+      const playing = await submitToFloor(recovered.player, "ask-after-skip", { kind: "ask_gm", text: question }, "human");
       script.assertHealthy();
       script.assertDone();
       assert.equal(fixture.draws(), 1);
-      assert.deepEqual(playing.transcript.map(({ text }) => text), [stakes, ...observations, answer]);
+      assert.deepEqual(playing.transcript.map(({ text }) => text), [action, stakes, ...observations, question, answer]);
       const replay = await replayThrough(recovered.player, playing.cursor);
       const publicData = JSON.stringify({ playing, replay });
       for (const secret of [world, other, ...privateExchanges.flatMap(({ question, answer: reply }) => [question, reply.slice(0, 45)])]) {
@@ -176,6 +178,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skipping also clears a queued
   await withFixture({ narrator: true, world }, async (fixture) => {
     const { script } = fixture;
     const question = "Private question: is the hinge a clue?";
+    const action = "I lift the latch.";
     const game = await fixture.open();
     try {
       script.stage(
@@ -188,10 +191,10 @@ test.skipIf(process.platform !== "linux")("NAR-01: skipping also clears a queued
           return new Response("private failure details", { status: 503 });
         },
       );
-      const paused = await submitToFloor(game.player, "examine", { kind: "perform_action", text: "I lift the latch." }, "paused");
+      const paused = await submitToFloor(game.player, "examine", { kind: "perform_action", text: action }, "paused");
       script.assertHealthy();
       script.assertDone();
-      assert.deepEqual(paused.transcript, []);
+      assert.deepEqual(paused.transcript.map(({ text }) => text), [action]);
       assert.ok(game.table.inspect().pending.some(({ from, intent }) =>
         from === "narrator" && intent.kind === "ask_gm" && intent.text === question));
     } finally {
@@ -209,7 +212,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skipping also clears a queued
       expect(after).not.toHaveProperty("canSkipNarration", true);
       assert.deepEqual(recovered.table.inspect().pending, []);
       assert.deepEqual(await recovered.store.pending(), []);
-      assert.deepEqual(await replayedText(recovered), [observations[0]]);
+      assert.deepEqual(await replayedText(recovered), [action, observations[0]]);
       const replay = await replayThrough(recovered.player, after.cursor);
       assert.ok(!JSON.stringify({ after, replay }).includes(question));
       script.assertHealthy();
@@ -223,7 +226,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: skipping also clears a queued
 test.skipIf(process.platform !== "linux")("NAR-01: a stale skip cannot publish another paused account in the same scene", async () => {
   await withFixture({ narrator: true, world }, async (fixture) => {
     const { script } = fixture;
-    async function pauseAccount(key: string, text: string) {
+    async function pauseAccount(key: string, action: string, text: string) {
       const game = await fixture.open();
       try {
         script.stage(
@@ -235,7 +238,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: a stale skip cannot publish a
             return new Response(null, { status: 503 });
           },
         );
-        const paused = await submitToFloor(game.player, key, { kind: "perform_action", text: `I try ${key}.` }, "paused");
+        const paused = await submitToFloor(game.player, key, { kind: "perform_action", text: action }, "paused");
         script.assertHealthy();
         script.assertDone();
         expect(paused).toHaveProperty("canSkipNarration", true);
@@ -245,21 +248,23 @@ test.skipIf(process.platform !== "linux")("NAR-01: a stale skip cannot publish a
       }
     }
 
-    const first = await pauseAccount("the-latch", observations[0]);
+    const firstAction = "I try the latch.";
+    const secondAction = "I try the door.";
+    const first = await pauseAccount("the-latch", firstAction, observations[0]);
     const oldSkip = skipCommand(first, "skip-first-account");
     const firstGame = await fixture.open();
     const oldReceipt = await (async () => {
       try {
         const receipt = await firstGame.player.submit(oldSkip);
         assert.equal(receipt.status, "accepted");
-        assert.deepEqual(await replayedText(firstGame), [observations[0]]);
+        assert.deepEqual(await replayedText(firstGame), [firstAction, observations[0]]);
         return receipt;
       } finally {
         await firstGame.close();
       }
     })();
 
-    const second = await pauseAccount("the-door", observations[1]);
+    const second = await pauseAccount("the-door", secondAction, observations[1]);
     assert.equal(second.sceneRevision, first.sceneRevision, "scene revision alone must not distinguish these accounts");
     const game = await fixture.open();
     try {
@@ -269,7 +274,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: a stale skip cannot publish a
       const stale = await game.player.submit({ ...oldSkip, key: "stale-skip-with-new-key" });
       assert.equal(stale.status, "conflict", "a stale account target must be rejected independently of the command key");
       assert.deepEqual(await game.player.snapshot(), second, "rejecting the stale skip must not publish the second account");
-      assert.deepEqual(await replayedText(game), [observations[0]]);
+      assert.deepEqual(await replayedText(game), [firstAction, observations[0], secondAction]);
 
       const previousId = narrationId(first);
       const currentId = narrationId(second);
@@ -286,7 +291,7 @@ test.skipIf(process.platform !== "linux")("NAR-01: a stale skip cannot publish a
       assert.equal(narrationId(finished), undefined);
       assert.deepEqual(await game.player.submit(matching), receipt);
       assert.deepEqual(await game.player.snapshot(), finished);
-      assert.deepEqual(await replayedText(game), [...observations]);
+      assert.deepEqual(await replayedText(game), [firstAction, observations[0], secondAction, observations[1]]);
       script.assertHealthy();
       script.assertDone();
     } finally {

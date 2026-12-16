@@ -11,11 +11,11 @@ import {
 import ReactMarkdown from "react-markdown";
 import { artStatus } from "../library/artwork";
 import { TableAtmosphere, useSceneArtwork } from "./table-atmosphere";
-import { awaitingUpdate, narrationFallbackId, useCommand, usePlayer, type Submission } from "./player-session";
+import { awaitingUpdate, isPlayerAuthored, narrationFallbackId, useCommand, usePlayer, type Submission } from "./player-session";
 import styles from "./table.module.css";
 
 const modes = [
-  { label: "Ask", kind: "ask_gm", hint: "Ask the Game Master privately without taking an action." },
+  { label: "Ask", kind: "ask_gm", hint: "Private question for the Game Master." },
   { label: "Say", kind: "say", hint: "Write what you say and how. The Game Master decides who can hear you." },
   { label: "Act", kind: "perform_action", hint: "Describe what you try. The Game Master resolves the outcome." },
 ] as const;
@@ -29,16 +29,17 @@ const narrationHelp = "Read the Game Master’s original response instead of nar
 
 const redrawIntent = {
   kind: "ask_gm",
+  source: "redraw",
   text: "Please redraw the current scene with a fresh illustration. Keep the scene as it is and do not advance the story.",
 } satisfies PlayerIntent;
 
 const deliveryLabels = {
-  observation: "Scene",
+  observation: "Narration",
   answer: "Game Master · Private answer",
   refusal: "Game Master · Ruling",
   check_offer: "Game Master · Check offered",
   character_change: "Character change",
-} satisfies Record<PlayerDelivery["kind"], string>;
+};
 
 export default function TablePage() {
   return <Suspense fallback={<TableNotice loading />}><TableRoute /></Suspense>;
@@ -167,10 +168,11 @@ function Composer({ canCompose, mode, setMode, draft, setDraft, submitMessage, c
 }) {
   const id = useId();
   const modeHint = `${id}-mode-help`;
-  const hint = modes[mode].hint;
+  const { kind, hint } = modes[mode];
+  const asking = kind === "ask_gm";
   return (
-    <form className={styles.composer} onSubmit={submitMessage}>
-      <span hidden id={modeHint}>{hint}</span>
+    <form className={styles.composer} onSubmit={submitMessage} data-private={asking || undefined}>
+      <p className={styles.modeHint} hidden={!asking} id={modeHint}>{hint}</p>
       <div className={styles.modeSelect}>
         <select
           value={mode}
@@ -218,10 +220,10 @@ function Composer({ canCompose, mode, setMode, draft, setDraft, submitMessage, c
 }
 
 function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; playerQuery: string }) {
-  const { view, playbackSync, connection, refresh } = usePlayer(playerQuery);
-  const turn = useCommand(refresh, playerQuery);
-  const playback = useCommand(refresh, playerQuery, playbackSync);
-  const journal = useCommand(refresh, playerQuery);
+  const { view, sync, connection, refresh } = usePlayer(playerQuery);
+  const turn = useCommand(refresh, playerQuery, sync);
+  const playback = useCommand(refresh, playerQuery, sync);
+  const journal = useCommand(refresh, playerQuery, sync);
   const [mode, setMode] = useState(0);
   const [draft, setDraft] = useState("");
   const [change, setChange] = useState("");
@@ -230,24 +232,30 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
   const tableMenuButton = useRef<HTMLButtonElement>(null);
   const journalHeading = useRef<HTMLHeadingElement>(null);
-  const { art, checkingArt } = useSceneArtwork(view ? adventureId : undefined, view?.transcript.at(-1)?.id ?? null);
+  const latestOutcomeId = view?.transcript.findLast((entry) => !isPlayerAuthored(entry))?.id ?? null;
+  const { art, checkingArt } = useSceneArtwork(view ? adventureId : undefined, latestOutcomeId);
   const artworkStatus = checkingArt ? "Checking artwork…" : art && art.status !== "ready" ? artStatus[art.status] : null;
   const selected = modes[mode];
   const isLive = connection === "live";
-  const holdingTurn = awaitingUpdate(turn.submission, view);
-  const changingPlayback = awaitingUpdate(playback.submission, view);
+  const holdingTurn = awaitingUpdate(turn.submission, view, sync.observed);
+  const changingPlayback = awaitingUpdate(playback.submission, view, sync.observed);
   const canChoose = !!view && view.floor === "human" && !view.pending && isLive && !holdingTurn && !changingPlayback;
   const canCompose = canChoose && !view?.activeCheck;
-  const savingNote = awaitingUpdate(journal.submission, view);
+  const savingNote = awaitingUpdate(journal.submission, view, sync.observed);
   const canSaveNote = !!view && isLive && !savingNote;
   const paused = view?.floor === "paused";
   const narrationId = narrationFallbackId(view);
   const acceptedTurn = turn.submission?.status === "accepted" ? turn.submission : null;
   const acceptedPlayback = playback.submission?.status === "accepted" ? playback.submission : null;
-  // The delivery can arrive before the receipt or with the pause. Use its
-  // request link if the receipt has one, otherwise look for newly visible entries.
-  const deliveredTurn = view && acceptedTurn && view.transcript.slice(acceptedTurn.basedOn.transcript.length)
-    .some(({ request }) => !acceptedTurn.requestId || request === acceptedTurn.requestId) ? acceptedTurn : null;
+  // An outcome can arrive before the receipt or with a pause. A matching
+  // authored row only records what the player submitted.
+  const turnOutcomeId = view && acceptedTurn
+    ? view.transcript.slice(acceptedTurn.basedOn.transcript.length).findLast((entry) =>
+      !isPlayerAuthored(entry) && (!acceptedTurn.requestId || entry.request === acceptedTurn.requestId))?.id
+    : undefined;
+  const deliveredTurn = turnOutcomeId !== undefined && acceptedTurn
+    ? { submission: acceptedTurn, outcomeId: turnOutcomeId }
+    : null;
   const waitingForOtherUpdate = (
     (turn.submission?.status === "accepted" && holdingTurn) ||
     (journal.submission?.status === "accepted" && savingNote)
@@ -302,7 +310,7 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
 
   // An accepted Resume and a later pause can arrive in the same render. Keep
   // the outcome visible until the floor returns to the player or they act on playback.
-  const retryAccepted = resumedFrom !== null && playbackSync.observed.human <= resumedFrom;
+  const retryAccepted = resumedFrom !== null && sync.observed.human <= resumedFrom;
   const sendingPlayback = playback.submission?.status === "sending" ? playback.submission : null;
   const resuming = sendingPlayback?.intent.kind === "resume" || acceptedPlayback?.intent.kind === "resume"
     || (retryAccepted && view?.floor === "table");
@@ -399,14 +407,14 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
         <div className={styles.play} data-art={art?.version ? true : undefined}>
           <div className={styles.stage} data-art={art?.version ? true : undefined}>
             {adventureId && art?.version && <TableAtmosphere adventureId={adventureId} art={art} />}
-            <Transcript view={view} deliveredTurn={deliveredTurn} />
+            <Transcript view={view} latestOutcomeId={latestOutcomeId} deliveredTurn={deliveredTurn} />
             {view && (
-              <section className={styles.controls} aria-label="Scene controls">
+              <section className={styles.controls} aria-label="Response controls">
                 {view.activeCheck && (
                   <CheckControls
                     key={view.activeCheck.id}
                     check={view.activeCheck}
-                    offer={view.transcript.findLast(({ kind, check }) => kind === "check_offer" && check === view.activeCheck?.id)}
+                    offer={view.transcript.findLast((entry) => entry.kind === "check_offer" && entry.check === view.activeCheck?.id)}
                     disabled={!canChoose}
                     choose={choose}
                   />
@@ -482,15 +490,21 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   );
 }
 
-function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deliveredTurn: Submission | null }) {
+function Transcript({ view, latestOutcomeId, deliveredTurn }: {
+  view: PlayerSnapshot | null;
+  latestOutcomeId: string | null;
+  deliveredTurn: { submission: Submission; outcomeId: string } | null;
+}) {
   const scroll = useRef<HTMLDivElement>(null);
-  const latest = useRef<HTMLLIElement>(null);
+  const outcome = useRef<HTMLLIElement>(null);
   const following = useRef(true);
   const opened = useRef(false);
   const revealed = useRef<Submission | null>(null);
   const [away, setAway] = useState(false);
   const transcript = view?.transcript;
   const paused = view?.floor === "paused";
+  const deliveredSubmission = deliveredTurn?.submission;
+  const outcomeId = deliveredTurn?.outcomeId ?? latestOutcomeId;
 
   const jumpToLatest = () => {
     following.current = true;
@@ -513,16 +527,16 @@ function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deli
     if (!transcript) return;
     const openingPaused = !opened.current && paused;
     opened.current = true;
-    const ownResult = deliveredTurn && deliveredTurn !== revealed.current;
-    if (ownResult) revealed.current = deliveredTurn;
+    const ownResult = deliveredSubmission && deliveredSubmission !== revealed.current;
+    if (ownResult) revealed.current = deliveredSubmission;
     if (ownResult || openingPaused) {
       jumpToLatest();
       // The composer can be in view while the transcript is above the viewport.
-      latest.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      outcome.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
     } else if (following.current) {
       jumpToLatest();
     }
-  }, [transcript, paused, deliveredTurn]);
+  }, [transcript, paused, deliveredSubmission, outcomeId]);
 
   return (
     <section className={styles.transcript} aria-labelledby="transcript-heading">
@@ -535,7 +549,7 @@ function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deli
         ref={scroll}
         tabIndex={0}
         role="group"
-        aria-label="Scene entries"
+        aria-label="Transcript entries"
         onScroll={(event) => {
           const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
           const nearEnd = scrollHeight - clientHeight - scrollTop < 36;
@@ -544,17 +558,34 @@ function Transcript({ view, deliveredTurn }: { view: PlayerSnapshot | null; deli
         }}
       >
         {transcript?.length ? (
-          <ol className={styles.story}>
-            {transcript.map((entry, index) => (
-              <li key={entry.id} ref={index === transcript.length - 1 ? latest : undefined}>
-                <p className={styles.entryLabel}>{deliveryLabels[entry.kind]}</p>
-                <StoryText>{entry.text}</StoryText>
+          <ol className={styles.story} role="list">
+            {transcript.map((entry) => (
+              <li key={entry.id} ref={entry.id === outcomeId ? outcome : undefined}>
+                <TranscriptEntry entry={entry} />
               </li>
             ))}
           </ol>
-        ) : <p className={styles.intro}>{view ? "The scene has yet to begin." : "Opening the scene…"}</p>}
+        ) : <p className={styles.intro}>{view ? "No entries yet." : "Loading transcript…"}</p>}
       </div>
     </section>
+  );
+}
+
+function TranscriptEntry({ entry }: { entry: PlayerDelivery }) {
+  if (isPlayerAuthored(entry)) {
+    const label = entry.kind === "say" ? entry.speaker : entry.kind === "perform_action" ? "Action" : "Ask GM · Private";
+    return (
+      <>
+        <p className={styles.playerEntryLabel}>{label}</p>
+        <p className={styles.playerEntryText}>{entry.text}</p>
+      </>
+    );
+  }
+  return (
+    <>
+      <p className={styles.entryLabel}>{deliveryLabels[entry.kind]}</p>
+      <StoryText>{entry.text}</StoryText>
+    </>
   );
 }
 
@@ -641,7 +672,7 @@ function CommandFeedback({ submission, retry, waiting }: {
         message = waiting ? "Note accepted. Updating your journal…" : "Note saved.";
         break;
       default:
-        message = "Request accepted. Outcomes appear in the scene.";
+        message = "Request accepted.";
     }
   }
   return (

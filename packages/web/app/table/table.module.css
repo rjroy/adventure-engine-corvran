@@ -84,14 +84,6 @@
   margin-right: 0.125rem;
 }
 
-.entryLabel {
-  color: var(--accent-hover);
-  font-size: 0.75rem;
-  font-weight: 650;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-}
-
 .header h1,
 .chapter h2,
 .journal h2,
@@ -211,9 +203,25 @@
   gap: 1.375rem;
 }
 
+.entryLabel,
+.playerEntryLabel {
+  margin-bottom: 0.4rem;
+}
+
 .entryLabel {
   color: var(--gm-accent);
-  margin-bottom: 0.4rem;
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.playerEntryLabel {
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .story .prose {
@@ -221,7 +229,13 @@
   padding-inline-start: 0.875rem;
 }
 
+.playerEntryText {
+  padding-inline-start: calc(0.875rem + 2px);
+  white-space: pre-wrap;
+}
+
 .prose,
+.playerEntryText,
 .intro,
 .notes {
   font-family: var(--font-serif);
@@ -325,6 +339,18 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: end;
   gap: .5rem;
+}
+
+.composer[data-private] {
+  grid-template-areas: "privacy privacy privacy" "mode message send";
+  row-gap: .3rem;
+}
+
+.modeHint {
+  grid-area: privacy;
+  color: var(--text-secondary);
+  font-size: .8125rem;
+  line-height: 1.4;
 }
 
 .modeSelect {
@@ -676,6 +702,8 @@
     grid-template-areas: "message message" "mode send";
     grid-template-columns: minmax(0, 1fr) auto;
   }
+
+  .composer[data-private] { grid-template-areas: "privacy privacy" "message message" "mode send"; }
 }
 
 @media (max-width: 54rem) {

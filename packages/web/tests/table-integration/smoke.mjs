@@ -146,13 +146,14 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
     assert.deepEqual(submitted.intent, intent);
     assert.ok(receipt.key && submitted.key === receipt.key);
     assert.equal(receipt.status, "accepted");
+    return receipt;
   }
   async function compose(mode, kind, text) {
     const selector = page.getByRole("combobox", { name: "Response mode", exact: true });
     await selector.selectOption({ label: mode });
     await expect(selector.locator("option:checked")).toHaveText(mode);
     await page.getByRole("textbox", { name: "Message", exact: true }).fill(text);
-    await command(() => button("Submit").click(), { kind, text });
+    return command(() => button("Submit").click(), { kind, text });
   }
 
   const live = page.waitForResponse((response) =>
@@ -174,9 +175,9 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   await command(() => button("Save note").click(), { kind: "remember", text: journal });
   await expect(page.getByText(journal, { exact: true })).toBeVisible();
   await button("Close journal").click();
-  await compose("Say", "say", scene.say);
+  const say = await compose("Say", "say", scene.say);
   await expect(line(scene.whisper)).toBeVisible();
-  await compose("Act", "perform_action", scene.act);
+  const act = await compose("Act", "perform_action", scene.act);
   await expect(checkPanel.getByText(scene.stakes, { exact: true })).toBeVisible();
   await expect(checkPanel.getByText("Difficulty: 13", { exact: true })).toBeVisible();
   await expect(button("Accept check")).toBeEnabled();
@@ -196,7 +197,18 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   assert.equal(committed.floor, "human");
   assert.equal(committed.pending, false);
   assert.notEqual(committed.activeCheck.id, original.id);
-  assert.deepEqual(committed.transcript.map(({ text }) => text), [scene.whisper, scene.stakes, scene.revised]);
+  assert.deepEqual(committed.transcript.map(({ text }) => text), [
+    scene.say, scene.whisper, scene.act, scene.stakes, scene.revised,
+  ]);
+  const speech = committed.transcript[0];
+  const action = committed.transcript[2];
+  assert.equal(speech.kind, "say");
+  assert.equal(speech.speaker, initial.character.name);
+  assert.ok(say.requestId);
+  assert.equal(speech.request, say.requestId);
+  assert.equal(action.kind, "perform_action");
+  assert.ok(act.requestId);
+  assert.equal(action.request, act.requestId);
   assert.deepEqual(committed.memory, [journal]);
   provider.check(3);
 
@@ -233,13 +245,18 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   });
   await expect.poll(provider.outcome, { message: "GM must see the two labeled Apocrypha dice" }).toBeTruthy();
   await expect(line(provider.outcome())).toBeVisible();
-  await compose("Ask", "ask_gm", scene.ask);
+  const ask = await compose("Ask", "ask_gm", scene.ask);
   await expect(line(scene.answer)).toBeVisible();
   await expectWaitAvailable();
   const final = await snapshot();
-  const expectedLines = [...committed.transcript.map(({ text }) => text), provider.outcome(), scene.answer];
+  const expectedLines = [...committed.transcript.map(({ text }) => text), provider.outcome(), scene.ask, scene.answer];
   assert.deepEqual(final.transcript.map(({ text }) => text), expectedLines);
   assert.deepEqual(final.transcript.slice(0, committed.transcript.length), committed.transcript);
+  const question = final.transcript.at(-2);
+  assert.equal(question.kind, "ask_gm");
+  assert.equal(question.private, true);
+  assert.ok(ask.requestId);
+  assert.equal(question.request, ask.requestId);
   assert.equal(new Set(final.transcript.map(({ id }) => id)).size, expectedLines.length);
   assert.deepEqual(final.memory, [journal]);
   assert.equal(final.activeCheck, undefined);

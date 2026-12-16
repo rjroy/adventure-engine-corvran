@@ -536,6 +536,7 @@ async function exerciseNativeProvider503(failures: 1 | 2) {
   await using sharedHost = host;
   const { directory, withGame } = await gameFixture(sharedHost, "native-provider-retry");
   const providerCalls: string[][] = [];
+  const action = "I try the blue door.";
   let requestID: string | undefined;
   let narratorCalls = 0;
   let recovered = false;
@@ -571,8 +572,8 @@ async function exerciseNativeProvider503(failures: 1 | 2) {
     assert.equal(snapshot.floor, "human");
     assert.equal(snapshot.pauseReason, undefined);
     assert.equal(game.table.inspect().world, changedWorld);
-    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [account]);
-    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery.text] : []), [account]);
+    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [action, account]);
+    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery.text] : []), [action, account]);
     assert.equal(events.filter((event) => event.kind === "state" && event.state.floor === "paused").length, pauses);
     assert.deepEqual(providerCalls, [["gm_turn"], ...Array.from({ length: calls }, () => ["ask_gm", "narrate"])]);
   }
@@ -580,7 +581,7 @@ async function exerciseNativeProvider503(failures: 1 | 2) {
   const paused = await withGame(async (game) => {
     const { sceneRevision } = await game.player.snapshot();
     const receipt = await game.table.submit({
-      key: "open-door", expectedRevision: sceneRevision, intent: { kind: "perform_action", text: "I try the blue door." },
+      key: "open-door", expectedRevision: sceneRevision, intent: { kind: "perform_action", text: action },
     });
     assert.ok(receipt.ok && receipt.id);
     requestID = receipt.id;
@@ -615,7 +616,7 @@ async function exerciseNativeProvider503(failures: 1 | 2) {
     assert.equal(history.snapshot.pending, true);
     assert.match(history.snapshot.pauseReason ?? "", /provider.*temporar|temporar.*provider/i);
     assert.notEqual(history.snapshot.pauseReason, "The Table could not finish the turn. Resume to retry.");
-    assert.deepEqual(history.snapshot.transcript, []);
+    assert.deepEqual(history.snapshot.transcript.map(({ text }) => text), [action]);
     assert.equal(game.table.inspect().world, changedWorld);
     assert.deepEqual(game.table.inspect().narration, completedGM.narration);
     assert.equal(await game.table.step(), null, "An exhausted retry must wait for the player");
@@ -651,6 +652,7 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     sharedHost, "native-length-retry", { contextTokens, outputTokens },
   );
   const requests: ProviderRequest[] = [];
+  const action = "I try the blue door.";
   const discardedAccount = "The courier falls into the well. Discard this incomplete account.";
   const gmUsage = { input: 20, output: 4 };
   // The first generation uses the full model context. Retrying may use a
@@ -707,8 +709,8 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     assert.equal(snapshot.floor, "human");
     assert.equal(snapshot.pauseReason, undefined);
     assert.equal(game.table.inspect().world, changedWorld);
-    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [account]);
-    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery.text] : []), [account]);
+    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [action, account]);
+    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery.text] : []), [action, account]);
     assert.equal(events.filter((event) => event.kind === "state" && event.state.floor === "paused").length, pauses);
     assert.equal(gmCalls, 1, "Narrator recovery must not replay the committed GM turn");
     return { snapshot, events };
@@ -717,7 +719,7 @@ async function exerciseNativeLength(scenario: LengthScenario) {
   const beforeReopen = await withGame(async (game) => {
     const receipt = await game.table.submit({
       key: "length-recovery", expectedRevision: (await game.player.snapshot()).sceneRevision,
-      intent: { kind: "perform_action", text: "I try the blue door." },
+      intent: { kind: "perform_action", text: action },
     });
     assert.ok(receipt.ok && receipt.id);
     requestID = receipt.id;
@@ -748,8 +750,8 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     assert.equal(history.snapshot.floor, "paused");
     assert.equal(history.snapshot.pending, true);
     assert.ok(history.snapshot.pauseReason);
-    assert.deepEqual(history.snapshot.transcript, []);
-    assert.deepEqual(history.events.filter(({ kind }) => kind === "delivery"), []);
+    assert.deepEqual(history.snapshot.transcript.map(({ text }) => text), [action]);
+    assert.deepEqual(history.events.flatMap((event) => event.kind === "delivery" ? [event.delivery] : []), history.snapshot.transcript);
     assert.ok(!JSON.stringify(history).includes(discardedAccount));
     const paused = game.table.inspect();
     assert.equal(paused.world, committedGM.world);
@@ -784,6 +786,7 @@ async function exerciseLengthAfterRead() {
     sharedHost, "native-length-after-read", { contextTokens, outputTokens },
   );
   const discardedWorld = "The first proposal must not change this scene.";
+  const action = "I try the blue door.";
   let requestID: string | undefined;
   let gmRequests = 0;
   const read = { name: "read_world" };
@@ -820,7 +823,7 @@ async function exerciseLengthAfterRead() {
   await withGame(async (game) => {
     const receipt = await game.table.submit({
       key: "length-after-read", expectedRevision: (await game.player.snapshot()).sceneRevision,
-      intent: { kind: "perform_action", text: "I try the blue door." },
+      intent: { kind: "perform_action", text: action },
     });
     assert.ok(receipt.ok && receipt.id);
     requestID = receipt.id;
@@ -829,7 +832,7 @@ async function exerciseLengthAfterRead() {
     assert.equal(game.table.inspect().world, changedWorld);
     assert.equal(await game.table.step(), "narrator");
     const history = await playerHistory(game);
-    assert.deepEqual(history.snapshot.transcript.map(({ text }) => text), [account]);
+    assert.deepEqual(history.snapshot.transcript.map(({ text }) => text), [action, account]);
     assert.ok(!JSON.stringify(history).includes(discardedWorld));
     assert.deepEqual(activations.filter(({ actor }) => actor === "gm").map(({ outcome, calls, tokens }) => ({ outcome, calls, tokens })), [
       { outcome: "committed", calls: 3, tokens: contextTokens + 48 },

@@ -1,9 +1,10 @@
+import type { PlayerInputDelivery } from "@corvran/shared";
 import { z } from "zod";
 import type { Document, Json, MarkdownEdit, Store } from "../storage";
 import type { TableState } from "../table";
 import type { ReplayableRead } from "../table/protocol";
 import { bindPrivateMemory, findParticipant } from "../table/state";
-import { updates } from "./player";
+import { humanView, updates, type PlayerUpdate } from "./player";
 
 export interface Continuity {
   owner: string;
@@ -145,7 +146,7 @@ export async function loadGame(store: Store, adventureID: string, system: string
   // A connected browser resuming from an old cursor also needs corrected
   // player records, even if no one takes another turn.
   if (needsNarrationId || updates(before, game.state).length) {
-    return publish(store, game, { ...game, state: before }, []);
+    return (await publish(store, game, { ...game, state: before }, { edits: [] })).record;
   }
   return game;
 }
@@ -161,14 +162,16 @@ function editsFor(before: GameRecord | undefined, after: GameRecord) {
 }
 
 export async function publish(
-  store: Store, next: GameRecord, before?: GameRecord, edits = editsFor(before, next),
-): Promise<GameRecord> {
-  const deliveries = updates(before?.state, next.state);
-  const record = { ...next, cursor: (before?.cursor ?? 0) + deliveries.length };
+  store: Store, next: GameRecord, before?: GameRecord,
+  { edits = editsFor(before, next), input }: { edits?: readonly MarkdownEdit[]; input?: PlayerInputDelivery } = {},
+): Promise<{ record: GameRecord; events: PlayerUpdate[] }> {
+  const events = updates(before?.state, next.state, input);
+  const to = humanView(next.state).participant.id;
+  const record = { ...next, cursor: (before?.cursor ?? 0) + events.length };
   const pending = next.state.pending;
   const prior = before?.state.pending ?? [];
   const result = await store.commit({
-    key: crypto.randomUUID(), outcome: null, edits, deliveries,
+    key: crypto.randomUUID(), outcome: null, edits, deliveries: events.map((payload) => ({ to, payload })),
     enqueue: pending.filter(({ id }) => !prior.some((request) => request.id === id))
       .map(({ id }) => ({ id, payload: { kind: "request" } })),
     complete: prior.filter(({ id }) => !pending.some((request) => request.id === id)).map(({ id }) => id),
@@ -177,5 +180,5 @@ export async function publish(
     checkpoint: JSON.parse(JSON.stringify(record)) as Json,
   });
   if (result.status !== "committed") throw new Error("Game records require owner reconciliation");
-  return record;
+  return { record, events };
 }

@@ -129,13 +129,15 @@ The [shared schemas](../packages/shared/src/player.ts) define the versioned wire
 
 | Method and daemon path | Response and cursor behavior |
 | --- | --- |
-| `GET /player/snapshot` | `200` JSON with player state, scoped rules if available, transcript, and cursor. The transcript and cursor come from the same player checkpoint. |
+| `GET /player/snapshot` | `200` JSON with player state, scoped rules if available, transcript, and cursor. The transcript and state reflect the same committed cursor. |
 | `POST /player/commands` | Accepts `{key,expectedRevision,intent}`. A `202` receipt is not the outcome. Preserve the key when retrying the same intent. On a conflict, refresh before sending a new intent. |
 | `GET /player/events?after=N` | `200 text/event-stream`. Replay strictly after `N`, then follow the same feed. `Last-Event-ID` takes precedence on reconnect. A cursor is a nonnegative safe integer in decimal and defaults to `0`. Each `event: player` frame has its cursor as the SSE ID and carries either a `delivery` or `state` event. |
 
 Render the snapshot before opening `EventSource` with `after=<snapshot.cursor>`. A delivery appends to the transcript. A state event replaces the player-state fields without replacing the transcript or snapshot rules. Both events advance the cursor. Preserve `Last-Event-ID` through the proxy. Disconnecting a viewer does not pause the Table. A stream can close without a terminal application event; reconnect from the last good cursor.
 
-Library mode requires the current `adventure` and `selection` query parameters on snapshot, commands, and events. The events route also accepts `after`. In direct, single-config mode, only `after` on events is needed. A command body cannot select an actor, role, adventure, or source.
+A newly accepted `say`, `perform_action`, or `ask_gm` adds a player-only transcript delivery before any outcome. Each has a stable delivery `id`, the accepted `request` ID, and `text`; `say` also carries the character's display name as `speaker`, and `ask_gm` carries `private: true`. These entries do not enter the simulation inbox or journal. Rejections, journal commands, and controls add no player input entry. The artwork redraw control sends `ask_gm` with `source: "redraw"` to omit its generated prompt. Typing the same question manually still adds an entry. Replaying a saved receipt does not add another entry, and older saves retain their existing transcript without reconstructing old inputs.
+
+Library mode requires the current `adventure` and `selection` query parameters on snapshot, commands, and events. The events route also accepts `after`. In direct, single-config mode, only `after` on events is needed. A command body cannot select an actor, role, or adventure.
 
 For both library and player routes, Next requires `Host` to match the configured browser authority, including any nondefault port. In Serve mode that is the public HTTPS authority, not the loopback listener. Next requires the exact browser `Origin` on POST and checks it on other requests if present. It ignores forwarded authority and scheme headers for this decision. Next then sets the daemon's loopback `Host` and, when needed, loopback `Origin` on the private socket request. The daemon does not accept the Serve origin. There is no generic proxy or cross-origin preflight.
 

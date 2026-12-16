@@ -5,26 +5,33 @@ import {
   PlayerReceiptSchema,
   PlayerSnapshotSchema,
   type PlayerCommand,
+  type PlayerDelivery,
+  type PlayerInputDelivery,
   type PlayerIntent,
   type PlayerSnapshot,
 } from "@corvran/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Connection = "loading" | "live" | "reconnecting" | "unavailable" | "selection-required";
-type PlaybackCheckpoints = {
+type PlayerCheckpoints = {
   paused: number;
   playing: number;
   human: number;
   fallbackChanged: number;
+  turnUpdate: number;
   snapshotRequest: number;
 };
-type PlaybackSync = {
-  observed: PlaybackCheckpoints;
+type PlayerSync = {
+  observed: PlayerCheckpoints;
   lastStartedSnapshot: () => number;
 };
-const initialCheckpoints: PlaybackCheckpoints = {
-  paused: -1, playing: -1, human: -1, fallbackChanged: -1, snapshotRequest: 0,
+const initialCheckpoints: PlayerCheckpoints = {
+  paused: -1, playing: -1, human: -1, fallbackChanged: -1, turnUpdate: -1, snapshotRequest: 0,
 };
+
+export function isPlayerAuthored(entry: PlayerDelivery): entry is PlayerInputDelivery {
+  return entry.kind === "say" || entry.kind === "perform_action" || entry.kind === "ask_gm";
+}
 
 export function narrationFallbackId(view: PlayerSnapshot | null): string | undefined {
   if (view?.floor === "paused" && view.canSkipNarration === true) return view.narrationId || undefined;
@@ -50,7 +57,7 @@ function playerUrl(endpoint: string, selection: string, after?: number) {
 }
 
 export function usePlayer(selection: string) {
-  const [projection, setProjection] = useState<{ view: PlayerSnapshot; checkpoints: PlaybackCheckpoints } | null>(null);
+  const [projection, setProjection] = useState<{ view: PlayerSnapshot; checkpoints: PlayerCheckpoints } | null>(null);
   const [connection, setConnection] = useState<Connection>("loading");
   const [reload, setReload] = useState(0);
   const current = useRef<PlayerSnapshot | null>(null);
@@ -68,25 +75,25 @@ export function usePlayer(selection: string) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let retryIn = 750;
 
-    function commit(next: PlayerSnapshot, snapshotRequest?: number) {
+    function commit(next: PlayerSnapshot, change: "state" | "outcome" | "transcript", snapshotRequest?: number) {
       const narrationId = narrationFallbackId(next);
       const fallbackChanged = narrationId !== narrationFallbackId(current.current);
       const view = next.narrationId === narrationId ? next : { ...next, narrationId };
       current.current = view;
-      // Keep evidence of both states even if React batches a Resume and a subsequent pause.
       const playback = next.floor === "paused" ? "paused" : "playing";
       setProjection((previous) => {
         const checkpoints = previous?.checkpoints ?? initialCheckpoints;
-        return {
-          view,
-          checkpoints: {
-            ...checkpoints,
-            [playback]: next.cursor,
-            human: next.floor === "human" && !next.pending ? next.cursor : checkpoints.human,
-            fallbackChanged: fallbackChanged ? next.cursor : checkpoints.fallbackChanged,
-            snapshotRequest: snapshotRequest ?? checkpoints.snapshotRequest,
-          },
-        };
+        // An authored row advances the feed, but does not confirm a new turn or floor.
+        if (change === "transcript") return { view, checkpoints };
+        const confirmed = { ...checkpoints, turnUpdate: next.cursor };
+        if (change === "state") {
+          // Keep evidence of both states even if React batches a Resume and a subsequent pause.
+          confirmed[playback] = next.cursor;
+          if (next.floor === "human" && !next.pending) confirmed.human = next.cursor;
+          if (fallbackChanged) confirmed.fallbackChanged = next.cursor;
+          if (snapshotRequest !== undefined) confirmed.snapshotRequest = snapshotRequest;
+        }
+        return { view, checkpoints: confirmed };
       });
     }
 
@@ -130,12 +137,13 @@ export function usePlayer(selection: string) {
               cursor: event.cursor,
               transcript: previous.transcript,
               rules: previous.rules,
-            });
+            }, "state");
           } else {
-            const transcript = previous.transcript.some(({ id }) => id === event.delivery.id)
-              ? previous.transcript
-              : [...previous.transcript, event.delivery];
-            commit({ ...previous, cursor: event.cursor, transcript });
+            const delivery = event.delivery;
+            const duplicate = previous.transcript.some(({ id }) => id === delivery.id);
+            const transcript = duplicate ? previous.transcript : [...previous.transcript, delivery];
+            const change = duplicate || isPlayerAuthored(delivery) ? "transcript" : "outcome";
+            commit({ ...previous, cursor: event.cursor, transcript }, change);
           }
         } catch {
           source.close();
@@ -159,7 +167,7 @@ export function usePlayer(selection: string) {
         if (!response.ok) throw new Error("Snapshot unavailable");
         const snapshot = PlayerSnapshotSchema.parse(await response.json());
         if (signal.aborted) return;
-        commit(withoutRepeats(snapshot), requestId);
+        commit(withoutRepeats(snapshot), "state", requestId);
         setConnection("live");
         subscribe();
       } catch {
@@ -180,7 +188,7 @@ export function usePlayer(selection: string) {
 
   return {
     view: projection?.view ?? null,
-    playbackSync: { observed: projection?.checkpoints ?? initialCheckpoints, lastStartedSnapshot },
+    sync: { observed: projection?.checkpoints ?? initialCheckpoints, lastStartedSnapshot },
     connection,
     refresh,
   };
@@ -201,14 +209,14 @@ type Attempt = {
   onAccept?: () => void;
 };
 
-export function useCommand(refresh: () => void, selection: string, playbackSync?: PlaybackSync) {
+export function useCommand(refresh: () => void, selection: string, sync: PlayerSync) {
   const [submission, setSubmission] = useState<Submission | null>(null);
   const inFlight = useRef<AbortController | null>(null);
   const uncertain = useRef<Attempt | null>(null);
 
-  if (submission?.status === "accepted" && playbackSync) {
+  if (submission?.status === "accepted") {
     const { intent, basedOn, snapshotAtAcceptance } = submission;
-    const { paused, playing, fallbackChanged, snapshotRequest } = playbackSync.observed;
+    const { paused, playing, fallbackChanged, snapshotRequest } = sync.observed;
     const appliedAt = intent.kind === "pause" ? paused
       : intent.kind === "resume" ? playing
         : intent.kind === "skip_narration" ? fallbackChanged : undefined;
@@ -250,7 +258,7 @@ export function useCommand(refresh: () => void, selection: string, playbackSync?
           status: "accepted",
           intent: attempt.command.intent,
           basedOn: attempt.basedOn,
-          snapshotAtAcceptance: playbackSync?.lastStartedSnapshot() ?? 0,
+          snapshotAtAcceptance: sync.lastStartedSnapshot(),
           requestId: receipt.requestId,
         });
       }
@@ -281,7 +289,7 @@ export function useCommand(refresh: () => void, selection: string, playbackSync?
   };
 }
 
-export function awaitingUpdate(submission: Submission | null, view: PlayerSnapshot | null): boolean {
+export function awaitingUpdate(submission: Submission | null, view: PlayerSnapshot | null, observed: PlayerCheckpoints): boolean {
   if (submission?.status === "sending" || submission?.status === "uncertain") return true;
   if (!view || submission?.status !== "accepted") return false;
   const { intent, basedOn } = submission;
@@ -292,5 +300,5 @@ export function awaitingUpdate(submission: Submission | null, view: PlayerSnapsh
     return view.memory.filter(matches).length <= basedOn.memory.filter(matches).length;
   }
   if (intent.kind === "check_response") return view.activeCheck?.id === intent.id;
-  return view === basedOn;
+  return observed.turnUpdate <= basedOn.cursor && observed.snapshotRequest <= submission.snapshotAtAcceptance;
 }

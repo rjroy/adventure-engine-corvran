@@ -90,6 +90,7 @@ export async function startFixture(socketPath) {
   let creations = 0;
   let failure;
   let redrawAwaitingReceipt;
+  let deferActionResult;
   let heldIndexResponses;
 
   function requireDraft(command) {
@@ -249,6 +250,7 @@ export async function startFixture(socketPath) {
       assert.equal(command.expectedRevision, snapshot.sceneRevision);
       assert.match(command.key, uuid);
       if (command.intent.kind === "ask_gm") {
+        assert.equal(command.intent.source, "redraw", "Artwork commands must be marked as redraws");
         const art = adventures.get(adventure).art;
         assert.ok(art.enabled && art.status !== "pending", "Redraw requires enabled art with no pending job");
         assert.equal(redrawAwaitingReceipt, undefined, "Only one redraw may be submitted at a time");
@@ -259,14 +261,24 @@ export async function startFixture(socketPath) {
       assert.deepEqual(command.intent, { kind: "perform_action", text: action });
       const entry = adventures.get(adventure);
       const advancesScene = entry.art.status === "ready";
-      json(response, 202, { version: 1, key: command.key, status: "accepted" });
+      const table = active;
+      const requestId = command.key;
+      json(response, 202, { version: 1, key: command.key, status: "accepted", requestId });
       if (advancesScene) {
-        setPlayerState(active, { floor: "table", pending: true });
-        adventures.set(adventure, { ...entry, art: { ...entry.art, status: "pending" } });
+        setPlayerState(table, { floor: "table", pending: true });
       }
-      deliver(active, { id: "result", kind: "observation", text: actionResult });
-      if (advancesScene) {
-        setPlayerState(active, { floor: "human", pending: false, sceneRevision: snapshot.sceneRevision + 1 });
+      deliver(table, { id: `action-${command.key}`, kind: "perform_action", request: requestId, text: command.intent.text });
+      const finish = () => {
+        if (advancesScene) adventures.set(adventure, { ...entry, art: { ...entry.art, status: "pending" } });
+        deliver(table, { id: "result", kind: "observation", request: requestId, text: actionResult });
+        if (advancesScene) {
+          setPlayerState(table, { floor: "human", pending: false, sceneRevision: snapshot.sceneRevision + 1 });
+        }
+      };
+      if (deferActionResult) {
+        deferActionResult(finish);
+      } else {
+        finish();
       }
       return;
     }
@@ -325,6 +337,17 @@ export async function startFixture(socketPath) {
       return () => {
         heldIndexResponses = undefined;
         for (const response of held) sendIndex(response);
+      };
+    },
+    holdActionResult() {
+      assert.equal(deferActionResult, undefined, "An action result is already held");
+      let result;
+      deferActionResult = (finish) => { result = finish; };
+      return () => {
+        deferActionResult = undefined;
+        const finish = result;
+        result = undefined;
+        finish?.();
       };
     },
     acceptRedraw() {
