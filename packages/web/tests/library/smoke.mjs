@@ -11,7 +11,27 @@ const heading = (scope, name) => scope.getByRole("heading", { name, exact: true 
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 const text = (scope, name) => scope.getByRole("textbox", { name, exact: true });
 const artOptIn = (scope) => scope.getByRole("checkbox", { name: /art|background/i });
-const redrawScene = (scope) => button(scope, "Redraw scene");
+const tableHeader = (page) => page.locator("header").filter({ has: heading(page, "The Table") });
+const tableMenu = (page) => button(tableHeader(page), "Table menu");
+const tableAction = (page, name) => {
+  const header = tableHeader(page);
+  return control(header, name).or(header.getByRole("menuitem", { name, exact: true }));
+};
+const redrawScene = (page) => tableAction(page, "Redraw scene");
+const responseMode = (page) => page.getByRole("combobox", { name: "Response mode", exact: true });
+
+async function openTableMenu(page) {
+  const menu = tableMenu(page);
+  await expect(menu).toBeVisible();
+  if (await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+}
+
+async function closeTableMenu(page) {
+  const menu = tableMenu(page);
+  await menu.press("Escape");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+}
 
 function artworkImage(page, adventure, scope = page) {
   const path = `/api/library?${new URLSearchParams({ art: adventure.id, version: artVersion })}`;
@@ -65,9 +85,7 @@ async function openAdventure(page, fixture, adventure) {
 }
 
 async function playTurn(page, fixture, adventure, selection) {
-  const act = page.getByRole("radio", { name: "Act", exact: true });
-  await act.press("Space");
-  await expect(act).toBeChecked();
+  await responseMode(page).selectOption({ label: "Act" });
   await text(page, "Message").fill(action);
   const [response] = await Promise.all([
     page.waitForResponse((response) =>
@@ -97,7 +115,9 @@ async function continueAndReload({ page, origin, fixture }) {
   ]);
   const { adventures } = await library.json();
   assert.equal(adventures.find(({ id }) => id === saved.id)?.art.enabled, false);
+  await openTableMenu(page);
   await expect(redrawScene(page)).toBeHidden();
+  await closeTableMenu(page);
 
   const count = fixture.playerRequests.length;
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -221,8 +241,10 @@ async function playWhileArtIsPending(page, origin, fixture, adventure) {
   await expect(card.getByText(/pending|generating|queued|painting|preparing/i)).toBeVisible();
   assert.deepEqual(fixture.images, [], "Pending art must leave the placeholder in place");
   const selection = await openAdventure(page, fixture, adventure);
+  await openTableMenu(page);
   await expect(redrawScene(page)).toBeVisible();
   await expect(redrawScene(page)).toBeDisabled();
+  await closeTableMenu(page);
   await playTurn(page, fixture, adventure, selection);
   assert.deepEqual(fixture.images, [], "Pending art must not block play or be fetched before it is ready");
 
@@ -285,16 +307,15 @@ async function compactLibraryRows(page, origin, fixture, adventure) {
 async function sceneAndComposerInView(page, origin, fixture) {
   await loadLibrary(page, origin);
   await openAdventure(page, fixture, layoutAdventure);
-  const header = page.locator("header").filter({ has: heading(page, "The Table") });
-  const library = header.getByRole("link", { name: "Library", exact: true });
-  await expect(library).toBeInViewport({ ratio: 0.9 });
-  await expect(library).toHaveAttribute("href", "/");
-  await expect(header.getByText("Your turn", { exact: true })).toBeInViewport({ ratio: 0.9 });
-  for (const name of ["Private journal", "Pause", "Redraw scene"]) {
-    const action = button(header, name);
-    await expect(action).toBeEnabled();
-    await expect(action).toBeInViewport({ ratio: 0.9 });
-  }
+  const header = tableHeader(page);
+  const menu = tableMenu(page);
+  const turn = header.getByRole("status").filter({ hasText: /^Your turn$/ });
+  const menuActions = ["Library", "Private journal", "Pause", "Redraw scene"];
+  await expect(menu).toBeInViewport({ ratio: 0.9 });
+  await expect(turn).toBeInViewport({ ratio: 0.9 });
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  for (const name of menuActions) await expect(tableAction(page, name)).toBeHidden();
+
   const artwork = artworkImage(page, layoutAdventure);
   await expect(artwork).toHaveAttribute("data-loaded", "true");
   await expect(page.getByText("Artwork ready", { exact: true })).toBeHidden();
@@ -304,15 +325,18 @@ async function sceneAndComposerInView(page, origin, fixture) {
   const scene = transcript.getByText(latestScene, { exact: true });
   const message = text(page, "Message");
   const submit = button(page, "Submit");
-  for (const part of [artwork, scene, message, submit]) await expect(part).toBeVisible();
+  const mode = responseMode(page);
+  const more = button(page, "More actions");
+  const parts = [artwork, scene, message, submit, mode, more];
+  for (const part of parts) await expect(part).toBeVisible();
   await expect(message).toBeEditable();
-  const content = artwork.or(scene).or(message).or(submit);
-  await expect(content).toHaveCount(4);
+  const content = parts.reduce((combined, part) => combined.or(part));
+  await expect(content).toHaveCount(parts.length);
   const { width, height } = page.viewportSize();
-  // Observe all four in the same viewport sample without scrolling any of
+  // Observe all parts in the same viewport sample without scrolling any of
   // them into view. IntersectionObserver also accounts for transcript clipping.
-  await expect.poll(() => content.evaluateAll((nodes) => new Promise((resolve) => {
-    if (nodes.length !== 4) return resolve(null);
+  await expect.poll(() => content.evaluateAll((nodes, count) => new Promise((resolve) => {
+    if (nodes.length !== count) return resolve(null);
     const ratios = new Map();
     const observer = new IntersectionObserver((entries) => {
       for (const { target, intersectionRatio } of entries) ratios.set(target, intersectionRatio);
@@ -326,51 +350,82 @@ async function sceneAndComposerInView(page, origin, fixture) {
       }
     });
     for (const node of nodes) observer.observe(node);
-  })), {
-    message: `Artwork must be fully visible alongside the latest scene, Message, and Submit at ${width}×${height}`,
+  }), parts.length), {
+    message: `Artwork must be fully visible alongside the latest scene and composer at ${width}×${height}`,
   }).toEqual({ artwork: 1, storyAndComposerVisible: true });
+
+  const [submitBox, moreBox] = await Promise.all([submit.boundingBox(), more.boundingBox()]);
+  assert.ok(submitBox && moreBox, "Submit and More actions need visible bounds");
+  const horizontalGap = Math.max(submitBox.x, moreBox.x) - Math.min(submitBox.x + submitBox.width, moreBox.x + moreBox.width);
+  const verticalOverlap = Math.min(submitBox.y + submitBox.height, moreBox.y + moreBox.height) - Math.max(submitBox.y, moreBox.y);
+  assert.ok(verticalOverlap > 0 && horizontalGap >= 0 && horizontalGap <= 24, "More actions must sit next to Submit");
+
+  await menu.press("Enter");
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await expect(turn).toBeInViewport({ ratio: 0.9 });
+  await expect(tableAction(page, "Library")).toBeInViewport({ ratio: 0.9 });
+  await expect(tableAction(page, "Library")).toHaveAttribute("href", "/");
+  for (const name of menuActions.slice(1)) {
+    await expect(tableAction(page, name)).toBeEnabled();
+    await expect(tableAction(page, name)).toBeInViewport({ ratio: 0.9 });
+  }
+  await tableAction(page, "Pause").press("Escape");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(menu).toBeFocused();
+  for (const name of menuActions) await expect(tableAction(page, name)).toBeHidden();
 }
 
 async function pausedNarrationHeaderDoesNotOverlap(page, fixture) {
   fixture.pauseForNarration();
   const title = heading(page, "The Table");
-  const header = page.locator("header").filter({ has: title });
-  const library = header.getByRole("link", { name: "Library", exact: true });
-  const fallback = button(header, "Use GM response");
-  await expect(fallback).toBeEnabled();
-  await expect(fallback).toBeInViewport();
-  await expect(button(header, "Resume")).toBeEnabled();
-  await expect(button(header, "Redraw scene")).toBeDisabled();
+  const header = tableHeader(page);
+  const menu = tableMenu(page);
+  const fallback = tableAction(page, "Use GM response");
+  await expect(header.getByRole("status").filter({ hasText: /\bpaused\b/i })).toBeInViewport();
+  await expect(fallback).toBeHidden();
   await expect(artworkImage(page, layoutAdventure)).toHaveAttribute("data-loaded", "true");
   await expect(title).toBeInViewport();
-  await expect(library).toBeInViewport();
+  await expect(menu).toBeInViewport();
 
-  await expect.poll(() => title.or(library).evaluateAll((nodes) => {
+  await expect.poll(() => title.or(menu).evaluateAll((nodes) => {
     const heading = nodes.find((node) => node.tagName === "H1");
-    const link = nodes.find((node) => node.tagName === "A");
-    if (!heading || !link) return Infinity;
-    const linkRect = link.getBoundingClientRect();
+    const menu = nodes.find((node) => node.tagName === "BUTTON");
+    if (!heading || !menu) return Infinity;
+    const menuRect = menu.getBoundingClientRect();
     // Use the title text bounds, including text spilling outside its grid cell.
     const titleText = document.createRange();
     titleText.selectNodeContents(heading);
     return Math.max(0, ...Array.from(titleText.getClientRects(), (line) =>
-      line.top < linkRect.bottom && linkRect.top < line.bottom
-        ? Math.min(line.right, linkRect.right) - Math.max(line.left, linkRect.left)
+      line.top < menuRect.bottom && menuRect.top < line.bottom
+        ? Math.min(line.right, menuRect.right) - Math.max(line.left, menuRect.left)
         : 0));
-  }), { message: "The Table title must not overlap the Library link at 667×375 during a narration pause" }).toBe(0);
+  }), { message: "The Table title must not overlap the Table menu at 667×375 during a narration pause" }).toBe(0);
+  await openTableMenu(page);
+  await expect(fallback).toBeEnabled();
+  await expect(fallback).toBeInViewport();
+  await expect(tableAction(page, "Resume")).toBeEnabled();
+  await expect(redrawScene(page)).toBeDisabled();
+  await closeTableMenu(page);
 }
 
 async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
   const selection = await openAdventure(page, fixture, adventure);
   const redraw = redrawScene(page);
   await expect(artworkImage(page, adventure)).toHaveAttribute("data-loaded", "true");
+  await openTableMenu(page);
   await expect(redraw).toBeEnabled();
+  await closeTableMenu(page);
 
   const releaseIndex = fixture.holdLibraryIndex();
   try {
     await playTurn(page, fixture, adventure, selection);
-    await expect(button(page, "Wait")).toBeEnabled();
+    const more = button(page, "More actions");
+    await expect(more).toBeEnabled();
+    await more.click();
+    await expect(button(page, "Wait").or(page.getByRole("menuitem", { name: "Wait", exact: true }))).toBeEnabled();
+    await more.press("Escape");
     // No refresh or poll can have received the new art status yet.
+    await openTableMenu(page);
     assert.equal(await redraw.isDisabled(), true,
       "Redraw must already be disabled when a normal turn yields the floor, before artwork status arrives");
   } finally {
@@ -378,7 +433,9 @@ async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
   }
 
   await expect(page.getByText("Artwork pending", { exact: true })).toBeVisible();
+  await openTableMenu(page);
   await expect(redraw).toBeDisabled();
+  await closeTableMenu(page);
   fixture.finishArt(adventure.id);
   await loadLibrary(page, origin);
 }
@@ -386,7 +443,7 @@ async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
 async function redrawCurrentScene(page, fixture, adventure) {
   const selection = await openAdventure(page, fixture, adventure);
   const redraw = redrawScene(page);
-  const act = page.getByRole("radio", { name: "Act", exact: true });
+  const mode = responseMode(page);
   const message = text(page, "Message");
   const draft = "I ask the market keeper to read the waxed ledger.";
   const background = artworkImage(page, adventure);
@@ -398,13 +455,13 @@ async function redrawCurrentScene(page, fixture, adventure) {
   const libraryMutations = fixture.mutations.length;
 
   await expect(background).toHaveAttribute("data-loaded", "true");
-  await act.press("Space");
-  await expect(act).toBeChecked();
+  await mode.selectOption({ label: "Act" });
   await message.fill(draft);
   await expect(button(page, "Submit")).toBeEnabled();
   assert.equal(commandCount(), 0, "Opening the Table and composing must not request a redraw");
 
   async function requestRedraw(attempt) {
+    await openTableMenu(page);
     await expect(redraw).toBeEnabled();
     await redraw.click();
     await expect.poll(() => fixture.redraws.length - start).toBe(attempt);
@@ -415,18 +472,22 @@ async function redrawCurrentScene(page, fixture, adventure) {
     assert.match(request.intent.text, /\bredraw\b/i);
     assert.match(request.intent.text, /\bcurrent scene\b/i);
     assert.ok(!request.intent.text.includes(draft), "The composer draft must not go to the GM");
+    await openTableMenu(page);
     await expect(redraw).toBeDisabled();
+    await closeTableMenu(page);
     await expect(message).toHaveValue(draft);
 
     fixture.acceptRedraw();
     await expect(replies).toHaveCount(attempt);
     await expect(page.getByText("Artwork pending", { exact: true })).toBeVisible();
     await expect(button(page, "Submit")).toBeEnabled();
+    await openTableMenu(page);
     await expect(redraw).toBeDisabled();
+    await closeTableMenu(page);
     await expect(background).toBeVisible();
     await expect(background).toHaveAttribute("data-loaded", "true");
     await expect(message).toHaveValue(draft);
-    await expect(act).toBeChecked();
+    await expect(mode.locator("option:checked")).toHaveText("Act");
     assert.equal(commandCount(), attempt, "Each redraw click must send exactly one player command");
     assert.equal(fixture.mutations.length, libraryMutations, "Redraw must not change library settings");
     return request.key;

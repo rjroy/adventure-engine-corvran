@@ -4,7 +4,10 @@ import { LibraryAdventureSchema, LibraryOpenSchema, type PlayerDelivery, type Pl
 import Image from "next/image";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import {
+  Fragment, Suspense, useEffect, useId, useLayoutEffect, useRef, useState,
+  type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import { artStatus } from "../library/artwork";
 import { TableAtmosphere, useSceneArtwork } from "./table-atmosphere";
@@ -12,10 +15,17 @@ import { awaitingUpdate, narrationFallbackId, useCommand, usePlayer, type Submis
 import styles from "./table.module.css";
 
 const modes = [
-  { label: "Ask", kind: "ask_gm", hint: "Ask the Game Master privately. A question does not attempt an action." },
-  { label: "Say", kind: "say", hint: "Write what you say and how you say it. The Game Master decides who hears." },
-  { label: "Act", kind: "perform_action", hint: "Describe what you try. The Game Master decides what happens." },
+  { label: "Ask", kind: "ask_gm", hint: "Ask the Game Master privately without taking an action." },
+  { label: "Say", kind: "say", hint: "Write what you say and how. The Game Master decides who can hear you." },
+  { label: "Act", kind: "perform_action", hint: "Describe what you try. The Game Master resolves the outcome." },
 ] as const;
+
+const turnActions = [
+  { label: "Wait", kind: "wait", hint: "Give up the rest of your turn without sending your message." },
+  { label: "Continue", kind: "continue", hint: "Let the scene play out a little further without sending your message." },
+] as const;
+
+const narrationHelp = "Read the Game Master’s original response instead of narration.";
 
 const redrawIntent = {
   kind: "ask_gm",
@@ -82,6 +92,131 @@ function TableNotice({ loading = false }: { loading?: boolean }) {
   );
 }
 
+function ControlIcon({ kind }: { kind: "menu" | "chevron" }) {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+      stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <path d={kind === "menu" ? "M4 6h16M4 12h16M4 18h16" : "m6 9 6 6 6-6"} />
+    </svg>
+  );
+}
+
+function ActionDropdown({ label, opensUp = false, disabled = false, triggerRef, children }: {
+  label: string;
+  opensUp?: boolean;
+  disabled?: boolean;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
+  children: ReactNode;
+}) {
+  const id = useId();
+  const internalTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = triggerRef ?? internalTrigger;
+  const panel = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+
+  function close(restoreFocus = true) {
+    panel.current?.hidePopover();
+    if (restoreFocus) trigger.current?.focus({ preventScroll: true });
+  }
+
+  function dismissOnEscape(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== "Escape" || !panel.current?.matches(":popover-open")) return;
+    event.preventDefault();
+    close();
+  }
+
+  function dismissOnSelection(event: MouseEvent<HTMLDivElement>) {
+    const action = event.target instanceof Element && event.target.closest("button, a[href]");
+    if (!action || action.matches(":disabled, [aria-disabled='true']")) return;
+    close(action instanceof HTMLButtonElement);
+  }
+
+  return (
+    <div className={styles.dropdown} data-opens-up={opensUp || undefined} onKeyDown={dismissOnEscape}>
+      <button
+        type="button"
+        ref={trigger}
+        className={`${styles.quietButton} ${styles.dropdownTrigger}`}
+        popoverTarget={id}
+        aria-controls={id}
+        aria-expanded={open}
+        aria-disabled={disabled || undefined}
+        aria-label={label}
+        title={label}
+        onClick={(event) => { if (disabled) event.preventDefault(); }}
+      >
+        <ControlIcon kind={opensUp ? "chevron" : "menu"} />
+      </button>
+      <div id={id} className={styles.dropdownPanel} ref={panel} popover="auto"
+        onToggle={(event) => setOpen(event.currentTarget.matches(":popover-open"))}
+        onClickCapture={dismissOnSelection}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Composer({ canCompose, mode, setMode, draft, setDraft, submitMessage, choose }: {
+  canCompose: boolean;
+  mode: number;
+  setMode: (mode: number) => void;
+  draft: string;
+  setDraft: (draft: string) => void;
+  submitMessage: (event: FormEvent<HTMLFormElement>) => void;
+  choose: (intent: PlayerIntent) => void;
+}) {
+  const id = useId();
+  const modeHint = `${id}-mode-help`;
+  const hint = modes[mode].hint;
+  return (
+    <form className={styles.composer} onSubmit={submitMessage}>
+      <span hidden id={modeHint}>{hint}</span>
+      <div className={styles.modeSelect}>
+        <select
+          value={mode}
+          onChange={(event) => setMode(Number(event.target.value))}
+          aria-label="Response mode"
+          aria-describedby={modeHint}
+          title={hint}
+        >
+          {modes.map(({ label, kind }, index) => <option key={kind} value={index}>{label}</option>)}
+        </select>
+        <ControlIcon kind="chevron" />
+      </div>
+      <textarea
+        rows={2}
+        maxLength={4_000}
+        aria-label="Message"
+        aria-describedby={modeHint}
+        title={hint}
+        placeholder="Message…"
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+      />
+      <div className={styles.sendActions}>
+        <button className={styles.primaryButton} type="submit" disabled={!canCompose || !draft.trim()}>Submit</button>
+        <ActionDropdown label="More actions" opensUp disabled={!canCompose}>
+          {turnActions.map(({ label, kind, hint }) => (
+            <Fragment key={kind}>
+              <button
+                type="button"
+                className={styles.quietButton}
+                disabled={!canCompose}
+                aria-describedby={`${id}-${kind}-help`}
+                title={hint}
+                onClick={() => choose({ kind })}
+              >
+                {label}
+              </button>
+              <span hidden id={`${id}-${kind}-help`}>{hint}</span>
+            </Fragment>
+          ))}
+        </ActionDropdown>
+      </div>
+    </form>
+  );
+}
+
 function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; playerQuery: string }) {
   const { view, playbackSync, connection, refresh } = usePlayer(playerQuery);
   const turn = useCommand(refresh, playerQuery);
@@ -93,7 +228,7 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
   const [note, setNote] = useState("");
   const [journalOpen, setJournalOpen] = useState(false);
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
-  const journalButton = useRef<HTMLButtonElement>(null);
+  const tableMenuButton = useRef<HTMLButtonElement>(null);
   const journalHeading = useRef<HTMLHeadingElement>(null);
   const { art, checkingArt } = useSceneArtwork(view ? adventureId : undefined, view?.transcript.at(-1)?.id ?? null);
   const artworkStatus = checkingArt ? "Checking artwork…" : art && art.status !== "ready" ? artStatus[art.status] : null;
@@ -131,7 +266,7 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
 
   function closeJournal() {
     setJournalOpen(false);
-    journalButton.current?.focus();
+    tableMenuButton.current?.focus();
   }
 
   function controlPlayback(intent: PlayerIntent) {
@@ -175,7 +310,7 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
     : paused ? (retryAccepted ? "Still paused" : "Play paused")
     : view?.floor === "human" && !view.pending ? "Your turn" : "Scene resolving";
   const waitingForPause = playback.submission?.status === "accepted" && playback.submission.intent.kind === "pause" && !paused;
-  const pauseReason = paused && !resuming ? view.pauseReason ?? "Select Resume to continue." : undefined;
+  const pauseReason = paused && !resuming ? view.pauseReason ?? "Open the Table menu to resume." : undefined;
   const playbackButtonDisabled = changingPlayback || (paused && !isLive);
   const redrawDisabled = !canCompose || checkingArt || art?.status === "pending";
 
@@ -185,72 +320,71 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
     <main className={styles.page} data-playing data-selected={adventureId ? true : undefined}>
       <header className={styles.header}>
         <TableIdentity character={view?.character.name} />
-        {(view || adventureId) && (
-          <div className={styles.headerActions}>
-            {adventureId && <Link href="/" className={styles.quietButton}>Library</Link>}
-            {view && (
-              <button
-                type="button"
-                className={styles.quietButton}
-                ref={journalButton}
-                aria-expanded={journalOpen}
-                onClick={() => journalOpen ? closeJournal() : setJournalOpen(true)}
-              >
-                Private journal
-              </button>
-            )}
-          </div>
-        )}
         <section className={styles.headerPlayback} aria-label="Playback" data-attention={paused || resuming}>
           <p role="status" className={styles.floor} data-floor={view?.floor}>
             {view ? (waitingForPause ? "Pause requested" : floor) : "Connecting to the Table"}
             {connection === "reconnecting" && <span> · Reconnecting</span>}
             {connection === "unavailable" && <span> · Not available</span>}
           </p>
-          {view && (
-            <>
-              <button
-                type="button"
-                className={paused ? styles.primaryButton : styles.quietButton}
-                aria-describedby={pauseReason ? "playback-pause-reason" : undefined}
-                aria-disabled={playbackButtonDisabled}
-                onClick={() => {
-                  if (!playbackButtonDisabled) controlPlayback({ kind: paused ? "resume" : "pause" });
-                }}
-              >
-                {paused ? "Resume" : "Pause"}
-              </button>
-              {art && (
+        </section>
+        {(view || adventureId) && (
+          <ActionDropdown label="Table menu" triggerRef={tableMenuButton}>
+            {adventureId && <Link href="/" className={styles.quietButton}>Library</Link>}
+            {view && (
+              <>
                 <button
                   type="button"
                   className={styles.quietButton}
-                  aria-describedby={artworkStatus ? "table-artwork-status" : undefined}
-                  aria-disabled={redrawDisabled}
-                  onClick={() => { if (!redrawDisabled) choose(redrawIntent); }}
+                  aria-expanded={journalOpen}
+                  aria-controls={journalOpen ? "table-journal" : undefined}
+                  onClick={() => journalOpen ? closeJournal() : setJournalOpen(true)}
                 >
-                  Redraw scene
+                  Private journal
                 </button>
-              )}
-              {narrationId && (
+                <button
+                  type="button"
+                  className={paused ? styles.primaryButton : styles.quietButton}
+                  aria-describedby={pauseReason ? "playback-pause-reason" : undefined}
+                  aria-disabled={playbackButtonDisabled}
+                  onClick={() => {
+                    if (!playbackButtonDisabled) controlPlayback({ kind: paused ? "resume" : "pause" });
+                  }}
+                >
+                  {paused ? "Resume" : "Pause"}
+                </button>
+                {art && (
+                  <button
+                    type="button"
+                    className={styles.quietButton}
+                    aria-describedby={artworkStatus ? "table-artwork-status" : undefined}
+                    aria-disabled={redrawDisabled}
+                    onClick={() => { if (!redrawDisabled) choose(redrawIntent); }}
+                  >
+                    Redraw scene
+                  </button>
+                )}
+              </>
+            )}
+            {narrationId && (
+              <>
                 <button
                   key={narrationId}
                   type="button"
                   className={styles.quietButton}
-                  aria-describedby="narration-fallback-help"
+                  aria-describedby="playback-narration-help"
+                  title={narrationHelp}
                   disabled={changingPlayback || !isLive}
                   onClick={() => controlPlayback({ kind: "skip_narration", narrationId })}
                 >
                   Use GM response
                 </button>
-              )}
-            </>
-          )}
-        </section>
+                <span hidden id="playback-narration-help">{narrationHelp}</span>
+              </>
+            )}
+          </ActionDropdown>
+        )}
         <div className={styles.headerNotes}>
           {pauseReason && <p className={styles.pauseReason} id="playback-pause-reason">{pauseReason}</p>}
-          {narrationId && (
-            <p className={styles.hint} id="narration-fallback-help">Read the Game Master’s original response instead of narration.</p>
-          )}
           {art && <p role="status" id="table-artwork-status" className={styles.atmosphereStatus}>{artworkStatus}</p>}
           {!isLive && connection !== "loading" && (
             <div className={styles.notice}>
@@ -277,39 +411,15 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
                     choose={choose}
                   />
                 )}
-                <form className={styles.composer} onSubmit={submitMessage}>
-                  <fieldset className={styles.modes}>
-                    <legend>How do you respond?</legend>
-                    <div>
-                      {modes.map(({ label, kind }, index) => (
-                        <label className={styles.mode} key={kind}>
-                          <input type="radio" name="mode" checked={mode === index} onChange={() => setMode(index)} />
-                          <span>{label}</span>
-                        </label>
-                      ))}
-                    </div>
-                  </fieldset>
-                  <label htmlFor="turn-message">Message</label>
-                  <p id="message-hint" className={styles.hint}>{selected.hint}</p>
-                  <textarea
-                    id="turn-message"
-                    rows={2}
-                    maxLength={4_000}
-                    aria-describedby="message-hint"
-                    value={draft}
-                    onChange={(event) => setDraft(event.target.value)}
-                  />
-                  <div className={styles.composeActions}>
-                    <button className={styles.primaryButton} type="submit" disabled={!canCompose || !draft.trim()}>Submit</button>
-                    <button className={styles.quietButton} type="button" disabled={!canCompose} onClick={() => choose({ kind: "wait" })}>
-                      Wait
-                    </button>
-                    <button className={styles.quietButton} type="button" disabled={!canCompose} onClick={() => choose({ kind: "continue" })}>
-                      Continue
-                    </button>
-                    <p className={styles.hint}>Wait yields your turn. Continue lets the scene play out a little further.</p>
-                  </div>
-                </form>
+                <Composer
+                  canCompose={canCompose}
+                  mode={mode}
+                  setMode={setMode}
+                  draft={draft}
+                  setDraft={setDraft}
+                  submitMessage={submitMessage}
+                  choose={choose}
+                />
                 <CommandFeedback submission={paused && acceptedTurn ? null : turn.submission} retry={turn.retry} waiting={holdingTurn} />
               </section>
             )}
@@ -338,7 +448,7 @@ function PlayableTable({ adventureId, playerQuery }: { adventureId?: string; pla
           )}
         </div>
         {journalOpen && view && (
-          <aside className={styles.journal} aria-labelledby="journal-heading">
+          <aside className={styles.journal} id="table-journal" aria-labelledby="journal-heading">
             <div className={styles.journalHeading}>
               <h2 id="journal-heading" ref={journalHeading} tabIndex={-1}>Private journal</h2>
               <button type="button" className={styles.quietButton} onClick={closeJournal}>Close journal</button>

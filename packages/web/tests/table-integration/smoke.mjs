@@ -124,6 +124,14 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   const transcript = page.getByRole("region", { name: "Scene transcript" });
   const line = (text) => transcript.getByText(text, { exact: true });
   const checkPanel = page.getByRole("region", { name: "Proposed check" });
+  async function expectWaitAvailable() {
+    const more = button("More actions");
+    await expect(more).toBeEnabled();
+    await more.click();
+    await expect(button("Wait")).toBeEnabled();
+    await more.press("Escape");
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+  }
   async function command(click, intent) {
     const wanted = page.waitForResponse((response) =>
       response.url() === `${player}/commands` && response.request().method() === "POST");
@@ -140,10 +148,9 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
     assert.equal(receipt.status, "accepted");
   }
   async function compose(mode, kind, text) {
-    const radio = page.getByRole("group", { name: "How do you respond?" })
-      .getByRole("radio", { name: mode, exact: true });
-    await radio.press("Space");
-    await expect(radio).toBeChecked();
+    const selector = page.getByRole("combobox", { name: "Response mode", exact: true });
+    await selector.selectOption({ label: mode });
+    await expect(selector.locator("option:checked")).toHaveText(mode);
     await page.getByRole("textbox", { name: "Message", exact: true }).fill(text);
     await command(() => button("Submit").click(), { kind, text });
   }
@@ -156,11 +163,12 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   assertPrivateFree(await navigation.text(), "production HTML");
   await expect(page.getByRole("heading", { name: "The Table", level: 1 })).toBeVisible();
   await live;
-  await expect(button("Wait")).toBeEnabled();
+  await expectWaitAvailable();
   const initial = await snapshot();
   assert.equal(initial.character.id, "kael");
   const documentID = await page.evaluate(() => (window.tableSmokeDocument = crypto.randomUUID()));
 
+  await button("Table menu").click();
   await button("Private journal").click();
   await page.getByRole("textbox", { name: "New note" }).fill(journal);
   await command(() => button("Save note").click(), { kind: "remember", text: journal });
@@ -227,7 +235,7 @@ async function exercisePage(page, origin, provider, daemon, restart, assertPriva
   await expect(line(provider.outcome())).toBeVisible();
   await compose("Ask", "ask_gm", scene.ask);
   await expect(line(scene.answer)).toBeVisible();
-  await expect(button("Wait")).toBeEnabled();
+  await expectWaitAvailable();
   const final = await snapshot();
   const expectedLines = [...committed.transcript.map(({ text }) => text), provider.outcome(), scene.answer];
   assert.deepEqual(final.transcript.map(({ text }) => text), expectedLines);
