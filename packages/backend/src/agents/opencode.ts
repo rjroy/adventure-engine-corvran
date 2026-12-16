@@ -2,6 +2,7 @@ import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { TemporaryProviderUnavailable } from "../activation-pause";
 import { ProviderFailure, providerHttpFailure } from "./provider-diagnostics";
 import { nativeModel } from "./role-rpc";
 import { nativeTurn, type RoleService } from "./role-service";
@@ -124,6 +125,7 @@ async function complete(
     // The failure status is sufficient. Do not read the upstream error body,
     // and do not let failure to cancel that body replace the known HTTP failure.
     await res.body?.cancel().catch(() => {});
+    if (res.status === 503) throw new TemporaryProviderUnavailable();
     throw new ProviderFailure(message, diagnostic);
   }
   if (!res.body) throw new ProviderFailure(message, { providerCategory: "stream_error" });
@@ -293,6 +295,9 @@ export function openOpenCode<Participant extends string = string>(
   const consumed = new Set<string>();
   const shutdown = new AbortController();
   let running: Promise<RoleResult> | undefined;
+  async function idle() {
+    if (running) await Promise.allSettled([running]);
+  }
 
   return {
     async activate(input: RoleActivation<Participant>) {
@@ -349,9 +354,10 @@ export function openOpenCode<Participant extends string = string>(
         running = undefined;
       }
     },
+    idle,
     async close() {
       shutdown.abort();
-      if (running) await Promise.allSettled([running]);
+      await idle();
     },
   };
 }

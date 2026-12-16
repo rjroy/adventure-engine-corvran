@@ -1,16 +1,21 @@
 import { PlayerCommandSchema, type PlayerCommand } from "@corvran/shared";
 import { z } from "zod";
+import { temporaryProviderPause } from "../activation-pause";
 import type { OpenCodeProvider } from "../agents/opencode";
 import type { Json, Store } from "../storage";
 import { openTable, restoreTable, type Activation, type OpenTableOptions, type Receipt, type Table } from "../table";
 import { diceRollRecord } from "../table/dice";
+import { resolutionPause, type BudgetLimit } from "../table/resolution";
 import { openCast, type SceneArtSelection } from "./cast";
 import { continuityAfterTurn, loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
 import { humanView, playerFeed } from "./player";
 
-export type OpenGameOptions = Omit<OpenTableOptions, "agents" | "runAgent" | "durableRoll" | "durableDiceRoll"> & {
+export type OpenGameOptions = Omit<OpenTableOptions,
+  "agents" | "runAgent" | "durableRoll" | "durableDiceRoll" | "turnResolution"> & {
   adventureID: string;
   store: Store;
+  /** Deadline per automatic GM resolution attempt. Defaults to one minute. */
+  resolutionBudgetMs?: number;
   sceneArtwork?: {
     enabled: () => boolean;
     onPublishedScene: (scene: string) => void;
@@ -109,6 +114,16 @@ export async function openGame(options: OpenGameOptions) {
     random: options.random,
     activationBudget: options.activationBudget,
     elapsedBudgetMs: options.elapsedBudgetMs,
+    turnResolution: cast && {
+      budgetMs: options.resolutionBudgetMs,
+      async onAttempt(attempt: number, trigger: BudgetLimit) {
+        await serialize(async () => {
+          // The activation has not run; only its scheduler metadata is new.
+          await save({ ...committed, state: { ...committed.state, playerTurn: live.inspect().playerTurn } });
+        });
+        console.info("[game] Automatic turn resolution started", { attempt, trigger });
+      },
+    },
     onActivation(event: NonNullable<typeof activation>) {
       activation = event;
       // A time limit can win the race with a still-unwinding SDK call.
@@ -205,27 +220,42 @@ export async function openGame(options: OpenGameOptions) {
       return Promise.resolve({ result: live.step() });
     });
     const actor = await run.result;
+    // A budget abort can settle Table.step before the adapter retires its
+    // root. Do not publish a boundary from which another root can start yet.
+    if (activation?.outcome === "paused" && activation.budgetPause) await cast?.idle();
     return serialize(async () => {
       const scene = activation?.outcome === "committed" ? selectedScene : undefined;
       const priorInboxSize = scene ? humanView(committed.state).inbox.length : 0;
       const request = committed.state.pending[0];
       const state = live.inspect();
       const newlyPaused = state.floor === "paused" && committed.state.floor !== "paused";
+      const limits = live.exchangeLimits();
+      const limit = activation?.budgetPause ?? (!activation
+        ? state.budget.activations >= limits.activations ? "activations"
+          : state.budget.elapsedMs >= limits.elapsedMs ? "time" : undefined
+        : undefined);
       const next = { ...committed, state };
       if (activation?.outcome === "committed") {
         delete next.progress;
         next.continuity = continuityAfterTurn(committed, state, activation.actor, staged?.note);
-      } else if (activation?.budgetPause && staged && (staged.note || staged.fragment || staged.reads.length)) {
-        // Only a budget boundary checkpoints validated intermediate work.
-        // Provider errors and ordinary interruptions keep the previous
-        // checkpoint, not a tentative note or partially executed batch.
+      } else if ((activation?.budgetPause || activation?.resolution?.outcome === "unfinished")
+        && staged && (staged.note || staged.fragment || staged.reads.length)) {
+        // Budget boundaries and valid but unfinished rulings checkpoint
+        // intermediate work. Provider errors keep the previous checkpoint.
         next.progress = staged;
       }
       await save(next);
+      if (activation?.resolution) {
+        console.info("[game] Automatic turn resolution ended", activation.resolution);
+      } else if (state.floor === "human" && limit) {
+        console.info("[game] Exchange limit reached after player delivery", { trigger: limit });
+      }
       if (newlyPaused) {
         const { activations, calls, tokens, elapsedMs } = state.budget;
         console.warn("[game] Table paused", {
-          boundary: activation?.budgetPause ?? (activation ? "activation" : "before_activation"),
+          boundary: state.pauseReason === resolutionPause ? "resolution_exhausted"
+            : state.pauseReason === temporaryProviderPause ? "provider_unavailable"
+              : limit ?? (activation ? "activation" : "before_activation"),
           trigger: activation?.trigger,
           activations, calls, tokens, elapsedMs: Math.round(elapsedMs),
           checkpointedReads: next.progress?.reads.length ?? 0,

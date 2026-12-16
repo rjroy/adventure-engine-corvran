@@ -1,5 +1,6 @@
 import type { DiceRollRecord } from "./dice";
 import type { CharacterIntent, HumanIntent, Participant } from "./protocol";
+import type { Resolution } from "./resolution";
 
 export interface Request {
   id: string;
@@ -73,6 +74,8 @@ export interface TableState {
   pausedFrom: "human" | "table" | null;
   pauseReason?: string;
   budget: { activations: number; calls: number; tokens: number; elapsedMs: number };
+  /** Game scheduler metadata, absent in older saves and never projected to clients. */
+  playerTurn?: { requestId?: string; inboxStart: number; feedbackId?: string; resolution?: Resolution };
   receipts: { key: string; intent: HumanIntent; receipt: Extract<Receipt, { ok: true }> }[];
   checks: Check[];
   rolls: Roll[];

@@ -54,7 +54,9 @@ You decide what your character does. The GM takes a “yes, and” approach: it 
 
 Use **Ask** to speak privately to the GM without taking an in-world action. “Keep the horror offscreen, please” is a request about presentation, not a change to what happened. “Can my character see a way around the guard?” asks for a ruling about the fiction without attempting to sneak past.
 
-The Table can run up to 12 agent turns, including the GM, or spend up to five minutes on them before pausing an unfinished exchange. Choose **Resume** to continue with a fresh allowance. The Table does not cap total tokens or tool calls across the exchange. Each reply still has to fit the selected model's limits. If a native OpenCode reply is cut short, the Table discards the incomplete proposal and can try once more within the same deadline.
+After 12 agent turns or five minutes in one exchange, the Table hands control back if you already have an outcome and no ruling is pending. **Continue** lets you pick up any invitations that still apply. If the turn needs finishing, the GM takes up to three one-minute attempts without running optional characters. If the GM still can't finish, choose **Resume** to retry the saved turn. Reopening the adventure doesn't reset the attempt count or reroll dice.
+
+The Table doesn't cap total tokens or tool calls across the exchange, but each reply still has to fit the selected model's limits. If a native OpenCode reply is cut short, the Table discards the incomplete proposal and can try once more within the same deadline.
 
 ## Optional scene artwork
 
