@@ -17,6 +17,70 @@ const web = fileURLToPath(new URL("../../", import.meta.url));
 const next = createRequire(join(web, "package.json")).resolve("next/dist/bin/next");
 const host = "127.0.0.1";
 
+const button = (scope, name) => scope.getByRole("button", { name, exact: true });
+const tableHeader = (page) => page.locator("header").filter({
+  has: page.getByRole("heading", { name: "The Table", exact: true, level: 1 }),
+});
+const tableMenu = (page) => button(tableHeader(page), "Table menu");
+const moreActions = (page) => button(page, "More actions");
+const menuAction = (scope, name) => button(scope, name).or(scope.getByRole("menuitem", { name, exact: true }));
+const modeSelector = (page) => page.getByRole("combobox", { name: "Response mode", exact: true });
+const composerMessage = (page) => page.getByRole("textbox", { name: "Message", exact: true });
+const turnStatus = (page, text) => tableHeader(page).getByRole("status").filter({ hasText: text });
+
+async function openMenu(trigger) {
+  await expect(trigger).toBeVisible();
+  if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+}
+
+async function closeMenu(trigger) {
+  if (await trigger.getAttribute("aria-expanded") === "true") await trigger.press("Escape");
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+}
+
+async function expectMenuPosition(trigger, side, { allowFlip = false } = {}) {
+  await expect.poll(() => trigger.evaluate((button, { side, allowFlip }) => {
+    const panel = document.getElementById(button.getAttribute("aria-controls") ?? "");
+    if (!panel) return null;
+
+    const anchor = button.getBoundingClientRect();
+    const menu = panel.getBoundingClientRect();
+    const { clientWidth, clientHeight } = document.documentElement;
+    const horizontalOverlap = Math.min(anchor.right, menu.right) - Math.max(anchor.left, menu.left);
+    const aboveGap = anchor.top - menu.bottom;
+    const belowGap = menu.top - anchor.bottom;
+    const near = (gap) => gap >= -1 && gap <= 24;
+    const placement = near(aboveGap) ? "above" : near(belowGap) ? "below" : "detached";
+    // In a short viewport, a composer high on screen may need to open down.
+    // Only permit that if the same panel and gap actually need more room above.
+    const flippedForSpace = allowFlip && side === "above" && placement === "below"
+      && menu.height + Math.max(0, belowGap) > anchor.top + 1;
+
+    return {
+      alongsideTrigger: horizontalOverlap >= Math.min(anchor.width, menu.width) * 0.75,
+      insideViewport: menu.width > 0 && menu.height > 0 && menu.left >= -1 && menu.top >= -1
+        && menu.right <= clientWidth + 1 && menu.bottom <= clientHeight + 1,
+      correctSide: placement === side || flippedForSpace,
+      placement,
+      anchor: anchor.toJSON(),
+      menu: menu.toJSON(),
+    };
+  }, { side, allowFlip }), {
+    message: `Dropdown must be adjacent to and ${side} its trigger${allowFlip ? " unless there is not enough room" : ""}`,
+  }).toMatchObject({ alongsideTrigger: true, insideViewport: true, correctSide: true });
+}
+
+async function expectMoreActionsBlocked(page) {
+  const more = moreActions(page);
+  await expect(more).toBeVisible();
+  if (await more.isEnabled()) {
+    await openMenu(more);
+    for (const name of ["Wait", "Continue"]) await expect(menuAction(page, name)).toBeDisabled();
+    await closeMenu(more);
+  }
+}
+
 async function freePort() {
   const probe = createServer().listen(0, host);
   await once(probe, "listening");
@@ -119,9 +183,19 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
 
   const transcript = page.getByRole("region", { name: /transcript/i });
   const line = (text) => transcript.getByText(text, { exact: true });
-  const message = page.getByRole("textbox", { name: /message|intent/i });
-  const send = page.getByRole("button", { name: /^(send|submit)$/i });
-  const control = (name) => page.getByRole("button", { name, exact: true });
+  const message = composerMessage(page);
+  const send = button(page, "Submit");
+  const selector = modeSelector(page);
+  const header = tableHeader(page);
+  const menu = tableMenu(page);
+  const more = moreActions(page);
+  const playback = (name) => menuAction(header, name);
+  const instructions = page.getByText(/How do you respond\?|A question does not attempt an action|The Game Master decides (?:who hears|what happens)|Wait yields your turn|Continue lets the scene play out/);
+  async function playbackControl(name) {
+    await openMenu(menu);
+    await expect(playback(name)).toBeEnabled();
+    return playback(name);
+  }
   const keys = new Set();
   async function submit(clickOrPress, intent, revision = 4) {
     const count = (await fixture.inspect()).commands.length;
@@ -136,7 +210,8 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
     assert.equal(commands.length, count + 1, "One gesture must submit exactly one command");
   }
   async function compose(mode, text, kind, keyboard = false) {
-    await page.getByText(mode, { exact: true }).click();
+    await selector.selectOption({ label: mode });
+    await expect(instructions).toHaveCount(0);
     await message.fill(text);
     await submit(() => keyboard ? send.press("Enter") : send.click(), { kind, text });
   }
@@ -146,9 +221,31 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
     if (await message.isEditable()) await message.fill("Try to act without the floor");
     await expect(send).toBeDisabled();
   }
+  async function expectTurnReady() {
+    await expect(turnStatus(page, /^Your turn$/)).toBeVisible();
+    await openMenu(more);
+    await expect(menuAction(page, "Wait")).toBeEnabled();
+    await expect(menuAction(page, "Continue")).toBeEnabled();
+    await closeMenu(more);
+  }
 
   await expect(line(scene.intro)).toBeVisible();
   await expect.poll(async () => (await fixture.inspect()).views[0]?.after).toBe("1");
+  await expect(turnStatus(page, /^Your turn$/)).toBeVisible();
+  await expect(selector).toBeVisible();
+  await expect(selector.locator("option")).toHaveText(["Ask", "Say", "Act"]);
+  await expect(message).toBeEditable();
+  await expect(send).toBeVisible();
+  await expect(more).toBeVisible();
+  await expect(menuAction(page, "Wait")).toBeHidden();
+  await expect(menuAction(page, "Continue")).toBeHidden();
+  await expect(instructions).toHaveCount(0);
+  await openMenu(menu);
+  await expectMenuPosition(menu, "below");
+  await closeMenu(menu);
+  await openMenu(more);
+  await expectMenuPosition(more, "above");
+  await closeMenu(more);
   await compose("Ask", scene.question, "ask_gm", true);
   await expect(line(scene.answer)).toHaveCount(0);
   assert.equal((await fixture.inspect()).letterTaken, false, "An accepted question must not take the letter");
@@ -162,6 +259,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.equal(pending.floor, "table");
   await expect(line(scene.intro)).toHaveCount(1);
   await expectTurnBlocked();
+  await expectMoreActionsBlocked(page);
   await expect.poll(async () => (await fixture.inspect()).views.slice(beforeRefresh.length).some(
     ({ after }) => after === String(pendingCursor),
   )).toBe(true);
@@ -182,7 +280,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.ok(error.error.message, "Reconnect failure must have a readable message");
   assert.ok(!JSON.stringify(error).includes(socket), "Reconnect error exposed the Unix socket path");
   assert.equal(await failure.request().headerValue("last-event-id"), String(answerCursor));
-  await expect(control("Reconnect now")).toBeVisible();
+  await expect(button(page, "Reconnect now")).toBeVisible();
   await expectTurnBlocked();
   await expect(line(scene.answer)).toHaveCount(1);
   assert.equal(saved.snapshot.pending, true);
@@ -194,8 +292,8 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   const { views: recoveredViews } = await fixture.inspect();
   assert.ok(recoveredViews.some(({ after, lastEventId }) =>
     (lastEventId ?? after) === String(answerCursor)), "Recovery must start from the last good cursor");
-  await expect(control("Resume")).toBeEnabled();
-  await submit(() => control("Resume").click(), { kind: "resume" });
+  const resumeAfterRestart = await playbackControl("Resume");
+  await submit(() => resumeAfterRestart.click(), { kind: "resume" });
   await expect(line(scene.resumedAfterRestart)).toHaveCount(1);
   const { views: beforeDetach, cursor: resumedCursor } = await fixture.inspect();
   await fixture.detach();
@@ -217,7 +315,10 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
 
   const note = page.getByRole("textbox", { name: /journal|note/i });
   const openJournal = async () => {
-    if (!(await note.isVisible())) await page.getByRole("button", { name: /^(private )?journal$/i }).click();
+    if (!(await note.isVisible())) {
+      await openMenu(menu);
+      await menuAction(header, "Private journal").click();
+    }
   };
   await openJournal();
   await expect(page.getByText(scene.journal, { exact: true })).toBeVisible();
@@ -235,6 +336,9 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await openJournal();
   await expect(page.getByText(scene.note, { exact: true })).toBeVisible();
   await expect(transcript).not.toContainText(scene.note);
+  await button(page, "Close journal").click();
+  await expect(note).toBeHidden();
+  await expect(menu).toBeFocused();
 
   assert.ok((await fixture.inspect()).requests.every((route) => [
     "GET /player/snapshot", "POST /player/commands", "GET /player/events",
@@ -250,23 +354,28 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
 
   // WEB-01: the first Resume has settled. A later automatic pause must not
   // revive that old submission and disable the next Resume.
-  await submit(() => control("Pause").click(), { kind: "pause" }, 5);
-  await expect(control("Resume")).toBeEnabled();
+  const pause = playback("Pause");
+  const resume = playback("Resume");
+  await playbackControl("Pause");
+  await submit(() => pause.click(), { kind: "pause" }, 5);
+  await playbackControl("Resume");
   await expectTurnBlocked();
-  await submit(() => control("Resume").click(), { kind: "resume" }, 5);
-  await expect(control("Wait")).toBeEnabled();
+  await submit(() => resume.click(), { kind: "resume" }, 5);
+  await expectTurnReady();
   await fixture.pause(scene.budgetPause);
   await expect(page.getByText(scene.budgetPause, { exact: true })).toBeVisible();
-  await expect(control("Resume"), "WEB-01: a later automatic pause must allow another Resume").toBeEnabled();
+  await openMenu(menu);
+  await expect(resume, "WEB-01: a later automatic pause must allow another Resume").toBeEnabled();
   await expectTurnBlocked();
-  await submit(() => control("Resume").click(), { kind: "resume" }, 5);
-  await expect(control("Wait")).toBeEnabled();
+  await submit(() => resume.click(), { kind: "resume" }, 5);
+  await expectTurnReady();
   await expect(page.getByText(scene.budgetPause, { exact: true })).toHaveCount(0);
 
   // Exercise the snapshot-only path: neither the completed Resume nor the
   // automatic pause is delivered by SSE before recovery.
-  await submit(() => control("Pause").click(), { kind: "pause" }, 5);
-  await expect(control("Resume")).toBeEnabled();
+  await playbackControl("Pause");
+  await submit(() => pause.click(), { kind: "pause" }, 5);
+  await playbackControl("Resume");
   const beforeOfflineResume = await fixture.inspect();
   const offlineDocument = await page.evaluate(() => (window.tableSmokeDocument = crypto.randomUUID()));
   await fixture.repauseNextResume();
@@ -276,7 +385,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   const fallbackSnapshot = playerResponse("snapshot");
   void unavailableEvents.catch(() => {});
   void fallbackSnapshot.catch(() => {});
-  await submit(() => control("Resume").click(), { kind: "resume" }, 5);
+  await submit(() => resume.click(), { kind: "resume" }, 5);
   const unavailable = await unavailableEvents;
   await readPlayerResponse(unavailable, unavailable.status());
   const fallback = await readPlayerResponse(await fallbackSnapshot, 200);
@@ -300,9 +409,10 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.equal(await page.evaluate(() => window.tableSmokeDocument), offlineDocument);
   assert.equal((await fixture.inspect()).commands.length, beforeOfflineResume.commands.length + 1,
     "Reconnect must not resubmit the accepted Resume");
-  await expect(control("Resume"), "Resume must allow a new command after snapshot-only recovery").toBeEnabled();
-  await submit(() => control("Resume").click(), { kind: "resume" }, 5);
-  await expect(control("Wait")).toBeEnabled();
+  await openMenu(menu);
+  await expect(resume, "Resume must allow a new command after snapshot-only recovery").toBeEnabled();
+  await submit(() => resume.click(), { kind: "resume" }, 5);
+  await expectTurnReady();
   assert.equal((await fixture.inspect()).commands.length, beforeOfflineResume.commands.length + 2);
 
   // Rules are delivered on the player snapshot, not by opening a raw file.
@@ -310,7 +420,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   const rulesSnapshot = playerResponse("snapshot");
   await page.reload({ waitUntil: "domcontentloaded" });
   assert.deepEqual((await readPlayerResponse(await rulesSnapshot, 200)).rules, playerRules);
-  const rulesControl = control("Rules").or(page.locator("summary").filter({ hasText: /^Rules$/ }));
+  const rulesControl = button(page, "Rules").or(page.locator("summary").filter({ hasText: /^Rules$/ }));
   await expect(rulesControl).toBeVisible();
   await rulesControl.press("Enter");
   await expect(page.getByText(playerRules.introduction, { exact: true })).toBeVisible();
@@ -326,15 +436,25 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.equal(narration.canSkipNarration, true);
   assert.equal(narration.narrationId, narrationId);
   await expect(page.getByText(scene.narrationPause, { exact: true })).toBeVisible();
-  const useGmResponse = control("Use GM response");
-  await expect(useGmResponse).toBeVisible();
-  await expect(useGmResponse).toBeEnabled();
+  await expect(playback("Use GM response")).toBeHidden();
+  const useGmResponse = await playbackControl("Use GM response");
   await submit(() => useGmResponse.press("Enter"), { kind: "skip_narration", narrationId }, 5);
-  await expect(control("Wait")).toBeEnabled();
-  await expect(useGmResponse).toHaveCount(0);
+  await expectTurnReady();
 
-  await submit(() => control("Pause").click(), { kind: "pause" }, 5);
-  await expect(control("Resume")).toBeEnabled();
+  const draft = "Keep this draft without sending it.";
+  await message.fill(draft);
+  for (const [label, kind, delivery] of [["Wait", "wait", scene.waited], ["Continue", "continue", scene.continued]]) {
+    await openMenu(more);
+    await submit(() => menuAction(page, label).click(), { kind }, 5);
+    await expect(line(delivery)).toBeVisible();
+    await expect(message).toHaveValue(draft);
+    await expectTurnReady();
+  }
+
+  await playbackControl("Pause");
+  await expect(useGmResponse).toHaveCount(0);
+  await submit(() => pause.click(), { kind: "pause" }, 5);
+  await playbackControl("Resume");
   await expect(useGmResponse).toHaveCount(0);
 }
 
@@ -359,7 +479,8 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
   const line = (text) => page.getByText(text, { exact: true });
   const oldest = line(longScene.history[0]);
   const consequence = line(longScene.consequence);
-  const resume = page.getByRole("button", { name: "Resume", exact: true });
+  const menu = tableMenu(page);
+  const resume = menuAction(tableHeader(page), "Resume");
   const snapshotUrl = `${origin}/api/player/snapshot`;
 
   await page.goto(`${origin}/table`, { waitUntil: "domcontentloaded" });
@@ -372,15 +493,14 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
   await expect(oldest, "A passive observation must not interrupt reading earlier history")
     .toBeInViewport({ ratio: 0.9 });
 
-  await page.getByText("Act", { exact: true }).click();
-  await page.getByRole("textbox", { name: /message|intent/i }).fill(longScene.action);
+  await modeSelector(page).selectOption({ label: "Act" });
+  await composerMessage(page).fill(longScene.action);
   const [receipt] = await Promise.all([
     page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
-    page.getByRole("button", { name: /^(send|submit)$/i }).click(),
+    button(page, "Submit").click(),
   ]);
   await readPlayerResponse(receipt, 202);
   assert.deepEqual(receipt.request().postDataJSON().intent, { kind: "perform_action", text: longScene.action });
-  await expect(resume).toBeEnabled();
   await expect(line(scene.budgetPause)).toBeVisible();
 
   const committed = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
@@ -391,6 +511,9 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
     id: "stairwell", kind: "observation", text: longScene.consequence,
   });
   await expectReadableInView(consequence, "Act’s observation must be readable when the next state pauses the Table");
+  await openMenu(menu);
+  await expect(resume).toBeEnabled();
+  await closeMenu(menu);
 
   await oldest.scrollIntoViewIfNeeded();
   await expect(oldest, "Earlier history must still be readable after Act").toBeInViewport({ ratio: 0.9 });
@@ -401,18 +524,19 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
     page.reload({ waitUntil: "domcontentloaded" }),
   ]);
   assert.equal((await readPlayerResponse(reopened, 200)).cursor, 19);
-  await expect(resume).toBeEnabled();
   await expectReadableInView(consequence, "Reopening the paused Table must show the latest observation");
+  await openMenu(menu);
+  await expect(resume).toBeEnabled();
 }
 
 async function exercisePausedSave(page, fixture, origin) {
   const snapshotUrl = `${origin}/api/player/snapshot`;
   const text = (value) => page.getByText(value, { exact: true });
   const latest = text(longScene.history.at(-1));
-  const paused = page.getByText(/\bpaused\b/i);
-  const resuming = page.getByText(/^(?:(?:the table is )?(?:resuming|retrying)|resume requested|scene resolving)\b/i);
-  const resume = page.getByRole("button", { name: "Resume", exact: true });
-  const wait = page.getByRole("button", { name: "Wait", exact: true });
+  const paused = turnStatus(page, /\bpaused\b/i);
+  const resuming = turnStatus(page, /^(?:(?:the table is )?(?:resuming|retrying)|resume requested|scene resolving)\b/i);
+  const menu = tableMenu(page);
+  const resume = menuAction(tableHeader(page), "Resume");
   const entries = page.getByRole("region", { name: /transcript/i }).getByRole("listitem");
   const body = page.locator("body");
 
@@ -435,12 +559,14 @@ async function exercisePausedSave(page, fixture, origin) {
   }
 
   async function expectPaused(reason, stage) {
-    await expect(resume).toBeEnabled();
-    await expect(resume).toBeInViewport({ ratio: 0.9 });
     await expectReadableInView(paused, `${stage}: paused state must be apparent without scrolling`);
     await expectReadableInView(text(reason), `${stage}: explain how to retry`);
-    await expect(wait).toBeDisabled();
+    await expect(menu).toBeInViewport({ ratio: 0.9 });
     await expectPublicHistory(stage);
+    await expectMoreActionsBlocked(page);
+    await openMenu(menu);
+    await expect(resume).toBeEnabled();
+    await expect(resume).toBeInViewport({ ratio: 0.9 });
   }
 
   await expectPaused(scene.genericPause, "Opening the paused save");
@@ -457,8 +583,8 @@ async function exercisePausedSave(page, fixture, origin) {
     assert.deepEqual(intent, { kind: "resume" });
     assert.equal(expectedRevision, saved.sceneRevision);
     await expectReadableInView(resuming, "Resume must show that the retry is in progress, not leave the Table looking paused");
-    await expect(wait).toBeDisabled();
     await expectPublicHistory("Retry in progress");
+    await expectMoreActionsBlocked(page);
 
     await fixture.pause(reason);
     await expect(resuming).toHaveCount(0);
@@ -474,10 +600,11 @@ async function exercisePausedSave(page, fixture, origin) {
 
 async function exercisePauseFromComposer(page, fixture, origin) {
   const snapshotUrl = `${origin}/api/player/snapshot`;
-  const header = page.locator("header").filter({ has: page.getByRole("heading", { name: "The Table", exact: true }) });
-  const pause = header.getByRole("button", { name: "Pause", exact: true });
-  const resume = page.getByRole("button", { name: "Resume", exact: true });
-  const send = page.getByRole("button", { name: /^(send|submit)$/i });
+  const menu = tableMenu(page);
+  const header = tableHeader(page);
+  const pause = menuAction(header, "Pause");
+  const resume = menuAction(header, "Resume");
+  const send = button(page, "Submit");
   const entries = page.getByRole("region", { name: /transcript/i }).getByRole("listitem");
   const question = "Can I see what the latch is attached to?";
 
@@ -491,11 +618,18 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   await expect(entries).toHaveCount(initial.transcript.length);
   const visibleHistory = await entries.allTextContents();
 
-  await page.getByText("Ask", { exact: true }).click();
-  await page.getByRole("textbox", { name: /message|intent/i }).fill(question);
+  await openMenu(menu);
+  await expectMenuPosition(menu, "below");
+  await expect(pause, "UI-01: playback controls belong to the Table menu in the header").toBeEnabled();
+  await closeMenu(menu);
+  await modeSelector(page).selectOption({ label: "Ask" });
+  await composerMessage(page).fill(question);
   await send.evaluate((button) => button.scrollIntoView({ block: "center" }));
   await expect(send).toBeInViewport({ ratio: 0.9 });
-  await expect(pause, "UI-01: playback controls belong to the Table header").toBeEnabled();
+  const more = moreActions(page);
+  await openMenu(more);
+  await expectMenuPosition(more, "above", { allowFlip: true });
+  await closeMenu(more);
 
   const [receipt] = await Promise.all([
     page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
@@ -510,18 +644,20 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   // The provider pauses after acceptance and before delivering any new text.
   // From here, only observe the viewport: scrolling would mask the regression.
   await fixture.pause(scene.transientPause);
-  await expectReadableInView(page.getByText(/\bpaused\b/i),
+  await expectReadableInView(turnStatus(page, /\bpaused\b/i),
     "UI-01: show the pause, not just an accepted receipt, after submitting from the composer");
   await expectReadableInView(page.getByText(scene.transientPause, { exact: true }),
     "UI-01: retry guidance must be readable without scrolling");
-  await expect(resume).toBeEnabled();
-  await expectReadableInView(resume, "UI-01: Resume must be in view without scrolling");
+  await expectReadableInView(menu, "UI-01: the Table menu must be in view without scrolling");
   await expect(entries).toHaveText(visibleHistory);
 
   const paused = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
   assert.equal(paused.floor, "paused");
   assert.deepEqual(paused.transcript, initial.transcript);
-  console.log("UI-01: the provider pause and Resume were visible after submitting from the mobile composer.");
+  await openMenu(menu);
+  await expect(resume).toBeEnabled();
+  await expectReadableInView(resume, "UI-01: Resume must be in view after opening the Table menu");
+  console.log("UI-01: the provider pause and Table menu were visible after submitting from the mobile composer.");
 }
 
 const dir = await mkdtemp(join(tmpdir(), "table-smoke-"));

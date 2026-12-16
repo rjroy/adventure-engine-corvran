@@ -9,6 +9,8 @@ export const scene = {
   reply: "Miriam nods.",
   action: "I take the letter.",
   consequence: "You take the letter.",
+  waited: "Miriam listens at the door while you wait.",
+  continued: "Footsteps pass the door and fade.",
   restartPause: "The Table restarted with an answer still pending.",
   resumedAfterRestart: "Miriam keeps watch while the scene resumes.",
   budgetPause: "The Table reached its turn budget. Resume to continue.",
@@ -159,6 +161,8 @@ export async function startPlayerFixture(socketPath, origin, {
         deliver("taken", "observation", scene.consequence);
         updateState({ sceneRevision: snapshot.sceneRevision + 1 });
       },
+      wait: () => deliver("waited", "observation", scene.waited),
+      continue: () => deliver("continued", "observation", scene.continued),
       remember: () => updateState({ memory: [...snapshot.memory, intent.text] }),
       recall: () => updateState({}),
       pause: () => updateState({ floor: "paused", pauseReason: "Paused by the player." }),
