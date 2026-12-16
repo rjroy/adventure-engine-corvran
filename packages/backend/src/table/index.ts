@@ -1,4 +1,4 @@
-import { ExchangeTokenBudgetExhausted, temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
+import { temporaryProviderPause, TemporaryProviderUnavailable } from "../activation-pause";
 import type { DurableDiceRoll } from "./dice";
 import { availableTools, isClarification, rejected, RoleDispatch, type DurableRoll, type ToolResult } from "./dispatch";
 import { checkpointReadLimit, humanCommand, participantInput, type Participant, type ReplayableRead, type ToolName } from "./protocol";
@@ -35,21 +35,21 @@ export interface Activation {
   call(tool: unknown): Promise<ToolResult>;
   /** Restore a validated daemon checkpoint read before issuing any fresh calls. */
   replayRead(tool: ReplayableRead): Promise<ToolResult>;
-  readonly remainingTokens: number;
-  /** Pause if a generation cannot fit. Only reportTokens charges usage. */
-  preflightTokens(estimate: number): boolean;
-  /** Report newly used tokens, not a cumulative count. False means stop. */
-  reportTokens(tokens: number): boolean;
+  readonly remainingActivations: number;
+  /** Deadline on the epoch clock derived from performance.timeOrigin. */
+  readonly exchangeDeadlineMs: number;
+  /** Record newly used tokens for diagnostics, not a cumulative count. */
+  reportTokens(tokens: number): void;
 }
 
 export type Agent = (activation: Activation) => void | Promise<void>;
 
 const budgetPauseReasons = {
-  calls: "Exchange tool call budget reached",
-  tokens: "Exchange token budget reached",
+  activations: "Exchange activation budget reached",
   time: "Exchange time budget reached",
 } as const;
 type BudgetPause = keyof typeof budgetPauseReasons;
+type ExchangeLimits = Readonly<Pick<TableState["budget"], "activations" | "elapsedMs">>;
 
 export interface RuntimeOptions {
   agents?: Readonly<Partial<Record<string, Agent>>>;
@@ -60,8 +60,6 @@ export interface RuntimeOptions {
   /** Load or persist a request-scoped auxiliary roll before returning it. */
   durableDiceRoll?: DurableDiceRoll;
   activationBudget?: number;
-  toolCallBudget?: number;
-  tokenBudget?: number;
   elapsedBudgetMs?: number;
   onActivation?: (event: Readonly<{
     actor: string; trigger: "request" | "invitation" | "reply" | "narration";
@@ -85,7 +83,7 @@ function positiveLimit(value: number): number {
 
 export class Table {
   private busy = false;
-  private readonly limits: TableState["budget"];
+  private readonly limits: ExchangeLimits;
 
   constructor(
     private state: TableState,
@@ -94,8 +92,6 @@ export class Table {
   ) {
     this.limits = {
       activations: positiveLimit(runtime.activationBudget ?? 12),
-      calls: positiveLimit(runtime.toolCallBudget ?? 64),
-      tokens: positiveLimit(runtime.tokenBudget ?? 65_536),
       elapsedMs: positiveLimit(runtime.elapsedBudgetMs ?? 5 * 60_000),
     };
   }
@@ -105,8 +101,8 @@ export class Table {
     return structuredClone(this.state);
   }
 
-  get tokenBudget() {
-    return this.limits.tokens;
+  exchangeLimits(): ExchangeLimits {
+    return { ...this.limits };
   }
 
   humanView() {
@@ -214,7 +210,7 @@ export class Table {
     if (this.busy || this.state.floor !== "table") return null;
     const limit = this.limitReached(this.state.budget);
     if (limit) {
-      this.pause(limit);
+      this.pause(budgetPauseReasons[limit]);
       return null;
     }
 
@@ -290,6 +286,7 @@ export class Table {
     const result = await this.runActivation(draft, agent, dispatch, activationData);
     this.busy = false;
 
+    let budgetPause = result.budgetPause;
     if (result.reason) {
       // Roll back the draft's game effects, not the work already charged.
       this.state.budget = { ...draft.budget };
@@ -307,37 +304,39 @@ export class Table {
       }
       this.state = draft;
       const after = this.limitReached(draft.budget);
-      if (draft.floor === "table" && after) this.pause(after);
+      if (draft.floor === "table" && after) {
+        budgetPause = after;
+        this.pause(budgetPauseReasons[after]);
+      }
     }
 
     this.runtime.onActivation?.({
       actor: participant.id, trigger: request ? "request" : narrating ? "narration" : wake ? "reply" : "invitation",
       requestId: request?.id ?? resumedBy?.request ?? activationData.narration?.observations[0]?.request,
       outcome: result.reason ? "paused" : "committed", elapsedMs: result.elapsedMs,
-      ...(result.budgetPause && { budgetPause: result.budgetPause }),
+      ...(budgetPause && { budgetPause }),
       calls: result.calls, tokens: result.tokens,
     });
     return participant.id;
   }
 
-  private limitReached(budget: TableState["budget"]): string | undefined {
-    if (budget.activations >= this.limits.activations) return "Exchange activation budget reached";
-    if (budget.calls >= this.limits.calls) return budgetPauseReasons.calls;
-    if (budget.tokens >= this.limits.tokens) return budgetPauseReasons.tokens;
-    if (budget.elapsedMs >= this.limits.elapsedMs) return budgetPauseReasons.time;
+  private limitReached(budget: TableState["budget"]): BudgetPause | undefined {
+    if (budget.activations >= this.limits.activations) return "activations";
+    if (budget.elapsedMs >= this.limits.elapsedMs) return "time";
   }
 
   private async runActivation(
     draft: TableState, agent: Agent, dispatch: RoleDispatch,
-    data: Omit<Activation, "call" | "replayRead" | "reportTokens" | "signal" | "remainingTokens" | "preflightTokens">,
+    data: Omit<Activation, "call" | "replayRead" | "reportTokens" | "signal" | "remainingActivations" | "exchangeDeadlineMs">,
   ) {
     const started = performance.now();
     const controller = new AbortController();
     const budget = draft.budget;
     const initialCalls = budget.calls;
     const initialTokens = budget.tokens;
-    const tokenLimit = this.limits.tokens;
+    const remainingActivations = this.limits.activations - budget.activations;
     const remainingMs = this.limits.elapsedMs - budget.elapsedMs;
+    const timeLeft = () => Math.max(0, remainingMs - (performance.now() - started));
     let reason: string | undefined;
     let budgetPause: BudgetPause | undefined;
     let active = true;
@@ -354,16 +353,16 @@ export class Table {
       controller.abort();
       stop?.();
     };
-    const pauseForBudget = (limit: BudgetPause) => {
-      if (!reason) budgetPause = limit;
-      halt(budgetPauseReasons[limit]);
+    const pauseForTime = () => {
+      if (!reason) budgetPause = "time";
+      halt(budgetPauseReasons.time);
     };
     const callTool = async (tool: unknown, mode: "fresh" | "replay"): Promise<ToolResult> => {
       if (!active || reason || dispatch.ended) return rejected("Activation is no longer accepting tools");
-      if (performance.now() - started >= remainingMs) pauseForBudget("time");
+      if (timeLeft() <= 0) pauseForTime();
       if (reason) return rejected(reason);
       try {
-        return await dispatch.call(tool, () => active && !reason && performance.now() - started < remainingMs, mode);
+        return await dispatch.call(tool, () => active && !reason && timeLeft() > 0, mode);
       } catch {
         if (active && !reason) halt("A Table tool failed");
         return rejected("A Table tool failed");
@@ -378,15 +377,13 @@ export class Table {
     const activation: Activation = {
       ...data,
       signal: controller.signal,
+      remainingActivations,
+      exchangeDeadlineMs: performance.timeOrigin + started + remainingMs,
       call: (tool) => {
         if (!active || !acceptingCalls || reason || dispatch.ended) {
           return Promise.resolve(rejected("Activation is no longer accepting tools"));
         }
         freshCallsStarted = true;
-        if (budget.calls >= this.limits.calls) {
-          pauseForBudget("calls");
-          return cancelledTool;
-        }
         budget.calls++;
         return queueTool(tool, "fresh");
       },
@@ -398,25 +395,11 @@ export class Table {
         replayedReads++;
         return queueTool(tool, "replay");
       },
-      get remainingTokens() { return tokenLimit - budget.tokens; },
-      preflightTokens: (estimate) => {
-        if (!active || reason) return false;
-        if (!Number.isSafeInteger(estimate) || estimate < 0) halt("Agent reported invalid token estimate");
-        else if (estimate > tokenLimit - budget.tokens) pauseForBudget("tokens");
-        return !reason;
-      },
       reportTokens: (tokens) => {
-        if (!active || reason) return false;
-        if (!Number.isSafeInteger(tokens) || tokens < 0) {
-          halt("Agent reported invalid token usage");
-          return false;
-        }
-        budget.tokens += tokens;
-        if (budget.tokens > tokenLimit) pauseForBudget("tokens");
-        return !reason;
+        if (active && !reason && Number.isSafeInteger(tokens) && tokens >= 0) budget.tokens += tokens;
       },
     };
-    const timer = setTimeout(() => pauseForBudget("time"), remainingMs);
+    const timer = setTimeout(pauseForTime, remainingMs);
     const play = async () => {
       await agent(activation);
       acceptingCalls = false;
@@ -424,13 +407,12 @@ export class Table {
     };
     try {
       await Promise.race([Promise.resolve().then(play), stopped]);
-      if (performance.now() - started >= remainingMs) pauseForBudget("time");
+      if (timeLeft() <= 0) pauseForTime();
       reason ??= dispatch.finish();
     } catch (error) {
-      if (error instanceof ExchangeTokenBudgetExhausted) {
-        pauseForBudget(performance.now() - started >= remainingMs ? "time" : "tokens");
+      if (timeLeft() <= 0) {
+        pauseForTime();
       } else if (error instanceof TemporaryProviderUnavailable) {
-        if (performance.now() - started >= remainingMs) pauseForBudget("time");
         reason ??= temporaryProviderPause;
       } else {
         reason ??= "Agent activation failed";

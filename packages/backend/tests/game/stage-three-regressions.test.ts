@@ -7,8 +7,9 @@ import type { PlayerEvent, PlayerSnapshot } from "@corvran/shared";
 import { z } from "zod";
 import type { OpenCodeProvider } from "../../src/agents/opencode";
 import { openGame, type GameTable, type OpenGameOptions } from "../../src/game";
+import { loadGame, publish, type GameRecord } from "../../src/game/checkpoint";
 import { openStore, type Store } from "../../src/storage";
-import { SYSTEM_MANIFEST, type HumanIntent, type Tool } from "../../src/table";
+import { openTable, SYSTEM_MANIFEST, type HumanIntent, type Tool } from "../../src/table";
 import { completion, scriptedProvider } from "./provider-fixture";
 
 const linuxTest = test.skipIf(process.platform !== "linux");
@@ -16,7 +17,9 @@ const timeout = 90_000;
 type Cast = ReturnType<typeof scriptedProvider>;
 type Game = Awaited<ReturnType<typeof openGame>> & { store: Store };
 type FixtureOptions = Partial<Pick<OpenGameOptions,
-  "system" | "packageDirectories" | "random" | "world" | "elapsedBudgetMs" | "tokenBudget" | "toolCallBudget">>;
+  "system" | "participants" | "packageDirectories" | "random" | "world" | "elapsedBudgetMs" | "onActivation">>;
+
+const adventureID = "regression-library";
 
 async function adventure<T>(run: (root: string) => Promise<T>) {
   const root = await mkdtemp(join(tmpdir(), "corvran-stage-three-"));
@@ -33,7 +36,7 @@ async function play<T>(root: string, provider: OpenCodeProvider, run: (game: Gam
   const { store } = result;
   try {
     const game = await openGame({
-      adventureID: "regression-library",
+      adventureID,
       system: "freeform",
       world: "A library holds a locked cabinet and a stack of annotated folios.",
       participants: [
@@ -63,6 +66,22 @@ async function request(table: GameTable, key: string, intent: HumanIntent) {
   const receipt = await submit(table, key, intent);
   assert.ok(receipt.ok && receipt.id, `expected a receipt for ${key}`);
   return receipt.id;
+}
+
+async function seedLegacyPause(
+  store: Store, reason: "Exchange tool call budget reached" | "Exchange token budget reached",
+  progress: NonNullable<GameRecord["progress"]>,
+) {
+  const before = await loadGame(store, adventureID, "freeform", "kael");
+  assert.ok(before && before.state.floor === "table");
+  const next = structuredClone(before);
+  next.state.floor = "paused";
+  next.state.pausedFrom = "table";
+  next.state.pauseReason = reason;
+  const toolPause = reason === "Exchange tool call budget reached";
+  next.state.budget = { activations: 2, calls: toolPause ? 64 : 3, tokens: toolPause ? 128 : 65_537, elapsedMs: 20 };
+  next.progress = progress;
+  await publish(store, next, before);
 }
 
 async function invite(table: GameTable, cast: Cast, key = "wait-for-caldris") {
@@ -106,27 +125,87 @@ async function acceptedCheck(game: Game, cast: Cast) {
 
 const refusal = "The owner withdraws permission before the roll.";
 
-linuxTest("CROSS-01: large model context cannot strand a turn on metered private history", () => adventure(async (root) => {
-  const exchangeLimit = 32_000;
-  const limits = { tokenBudget: exchangeLimit };
-  const cast = scriptedProvider({ contextTokens: 500_512, outputTokens: 512 });
+function exchangeGuidance(input: string, activations: number) {
+  const instructions = input.slice(0, input.lastIndexOf("\n"));
+  assert.match(instructions, new RegExp(`Remaining activations \\(including current\\): ${activations}\\b`));
+  const time = Number(instructions.match(/Remaining time \(ms\): (\d+)\b/)?.[1]);
+  assert.ok(time > 0 && time <= 300_000, "instructions must show the live exchange time left in milliseconds");
+  assert.match(instructions, /\b(?:finish|complete|resolve)\b/i);
+  assert.match(instructions, /\b(?:return control|hand (?:back )?control|give (?:back )?control|hand ?off|yield)\b/i);
+  return time;
+}
+
+function assertOperationGuidance(input: string) {
+  const instructions = input.slice(0, input.lastIndexOf("\n")).split(/[.!?\n]+/);
+  assert.ok(instructions.some((line) => /\bcalls\b/i.test(line) && /\bstring\b/i.test(line)),
+    "role instructions must identify calls as a string");
+  assert.ok(instructions.some((line) => /\bname\b/i.test(line) && /\b(?:each|every|must|requires?|required|needs?)\b/i.test(line)),
+    "role instructions must say that operations require a name discriminator");
+}
+
+linuxTest("BTR-04: long GM query rounds finish without cumulative caps and count usage diagnostically", () => adventure(async (root) => {
+  const modelContext = 32_768;
+  const modelOutput = 512;
+  const cast = scriptedProvider({ contextTokens: modelContext, outputTokens: modelOutput });
+  const events: { actor: string; outcome: string; calls: number; tokens: number }[] = [];
+  const calls = Array.from({ length: 22 }, (): Tool => ({ name: "read_character", character: "caldris" }));
+  const usage = { promptTokens: 18_000, completionTokens: 200 };
+  const observation = "The annotation names the last librarian.";
+  await play(root, cast.provider, async ({ table, player, store }) => {
+    const id = await request(table, "read-annotations", { kind: "perform_action", text: "I examine the annotations." });
+    const times: number[] = [];
+    const context = z.object({ results: z.array(z.unknown()) });
+    await cast.turn(table, "gm", (tool, input, bytes) => {
+      assert.equal(tool, "gm_turn");
+      assert.ok(bytes + modelOutput <= modelContext, "each inference must fit the model's context");
+      const { results } = context.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1)));
+      assert.equal(results.length, times.length * calls.length, "each query batch must reach the next inference");
+      assertOperationGuidance(input);
+      times.push(exchangeGuidance(input, 12));
+      assert.ok(times.length <= 4, "the scripted resolution must be the fourth inference");
+      return completion(tool, times.length <= 3 ? calls : [
+        { name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }] },
+        { name: "invite", character: "caldris" },
+      ], { usage });
+    });
+    assert.equal(times.length, 4);
+    assert.ok(times.every((time, index) => index === 0 || time <= times[index - 1]));
+    assert.ok(times[3] < times[0], "query rounds must see the live countdown, not the activation's starting allowance");
+    const diagnostics = { calls: 68, tokens: 72_800 };
+    assert.deepEqual(events, [{ actor: "gm", outcome: "committed", ...diagnostics }]);
+    const { activations, calls: countedCalls, tokens } = table.inspect().budget;
+    assert.deepEqual({ activations, calls: countedCalls, tokens }, { activations: 1, ...diagnostics });
+    assert.deepEqual(await store.pending(), []);
+    assert.equal((await player.snapshot()).transcript.at(-1)?.text, observation);
+    await cast.batch(table, "character_turn", [{ name: "intent", intent: { kind: "wait" } }], (input) => {
+      assertOperationGuidance(input);
+      assert.ok(exchangeGuidance(input, 11) <= times[0], "the next role must see the charged activation time");
+    });
+    assert.equal(table.humanView().floor, "human");
+  }, {
+    onActivation: ({ actor, outcome, calls, tokens }) => events.push({ actor, outcome, calls, tokens }),
+  });
+}), timeout);
+
+linuxTest("CROSS-01: a large model can use private history above the former exchange token cap", () => adventure(async (root) => {
+  const contextTokens = 500_512;
+  const outputTokens = 512;
+  const cast = scriptedProvider({ contextTokens, outputTokens });
   const facts = [
     ["🧭", "The archivist kept a basil seal."],
     ["🔑", "The cedar key is under the lectern."],
     ["🕯", "The lantern goes out at midnight."],
   ] as const;
   const filler = " Unsorted minutes from the archives.";
-  const section = filler.repeat(Math.ceil(exchangeLimit * 2 / filler.length));
+  const section = filler.repeat(Math.ceil(140_000 / filler.length));
   const privateHistory = facts.map(([marker, fact]) => `${marker} ${fact}`).join(section);
-  const notes = { kind: "gm-notes" } as const;
-  const scope = { role: "gm" } as const;
   const earlierObservation = "The archivist points toward the eastern gallery.";
   await play(root, cast.provider, async ({ table }) => {
     const id = await request(table, "approach-archivist", { kind: "perform_action", text: "I approach the archivist." });
     await cast.batch(table, "gm_turn", [{
       name: "adjudicate", request: id, observations: [{ to: "kael", text: earlierObservation }],
     }]);
-  }, limits);
+  });
   // Seed optional GM context without dozens of setup turns or an unrealistically
   // long SDK completion. An owner can edit this continuity between sessions.
   await writeFile(join(root, "gm", "notes.md"), privateHistory);
@@ -134,133 +213,44 @@ linuxTest("CROSS-01: large model context cannot strand a turn on metered private
   const key = "ask-for-the-lectern";
   const intent = { kind: "say", text: "I approach the lectern." } as const;
   const observation = "You reach the lectern.";
-  const setup = await play(root, cast.provider, async ({ table, player, store }) => {
+  await play(root, cast.provider, async ({ table, player, store }) => {
     const snapshot = await player.snapshot();
     assert.deepEqual(snapshot.transcript.map(({ text }) => text), [earlierObservation]);
-    const checkpoint = await store.restoreCheckpoint();
-    const receipt = await submit(table, key, intent);
-    if (!receipt.ok) {
-      assert.deepEqual(await player.snapshot(), snapshot, "rejection must not publish or block the human floor");
-      assert.deepEqual(await store.restoreCheckpoint(), checkpoint, "an unserviceable turn must not be durably accepted");
-      assert.deepEqual(await store.pending(), []);
-      assert.equal(await store.readMarkdown(notes, scope), privateHistory);
-      return undefined;
-    }
-    assert.ok(receipt.id);
-    return { id: receipt.id, snapshot };
-  }, limits);
-  if (!setup) return;
-
-  const measured: { tool: string; tokens: number }[] = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const completed = await play(root, cast.provider, async ({ table, player, store }) => {
-      if (table.humanView().floor === "paused") await table.resume();
-      await cast.turn(table, "gm", (tool, input, bytes) => {
-        // Model metered usage, not the SDK's fallback for missing usage.
-        const usage = { promptTokens: Math.ceil(bytes / 4), completionTokens: 87 };
-        measured.push({ tool, tokens: usage.promptTokens + usage.completionTokens });
-        const visibleFacts = facts.filter(([marker, fact]) => input.includes(marker) || input.includes(fact))
-          .map(([, fact]) => fact);
-        if (tool === "save_continuity") {
-          return completion(tool, visibleFacts.join(" ") || "Archived minutes reviewed.", { usage });
-        }
-        assert.equal(tool, "gm_turn");
-        assert.ok(input.includes(intent.text));
-        assert.deepEqual(visibleFacts, facts.map(([, fact]) => fact), "adjudication needs the granted facts across all history sections");
-        return completion(tool, [{
-          name: "adjudicate", request: setup.id, observations: [{ to: "kael", text: observation }],
-        }], { usage });
-      });
-      const snapshot = await player.snapshot();
-      if (snapshot.floor === "paused") {
-        assert.deepEqual(snapshot.transcript, setup.snapshot.transcript);
-        assert.deepEqual((await store.pending()).map(({ id }) => id), [setup.id]);
-        return false;
+    const id = await request(table, key, intent);
+    let tokens = 0;
+    await cast.turn(table, "gm", (tool, input, bytes) => {
+      assert.equal(tool, "gm_turn", "history fits this model without reflection");
+      assert.ok(bytes + outputTokens <= contextTokens);
+      assert.ok(input.includes(intent.text));
+      for (const [marker, fact] of facts) {
+        assert.ok(input.includes(`${marker} ${fact}`), `adjudication must see ${fact}`);
       }
-      assert.equal(snapshot.floor, "human");
-      assert.deepEqual(snapshot.transcript.map(({ text }) => text), [earlierObservation, observation]);
-      assert.deepEqual(await store.pending(), []);
-      assert.ok(!facts.some(([, fact]) => JSON.stringify(snapshot).includes(fact)), "private GM history must stay private");
-      return true;
-    }, limits);
-    if (completed) {
-      assert.ok(measured.filter(({ tool }) => tool === "save_continuity").every(({ tokens }) => tokens <= exchangeLimit),
-        "reflection requests must also fit the Table exchange budget");
-      return;
-    }
-  }
-  assert.fail(`reopen/resume did not finish the admitted turn; metered provider calls: ${JSON.stringify(measured)}`);
+      const usage = { promptTokens: Math.ceil(bytes / 4), completionTokens: 87 };
+      tokens = usage.promptTokens + usage.completionTokens;
+      return completion(tool, [{
+        name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }],
+      }], { usage });
+    });
+    assert.ok(tokens > 65_536);
+    assert.equal(table.inspect().budget.tokens, tokens);
+    const finished = await player.snapshot();
+    assert.equal(finished.floor, "human");
+    assert.deepEqual(finished.transcript.map(({ text }) => text), [earlierObservation, observation]);
+    assert.deepEqual(await store.pending(), []);
+    assert.ok(!facts.some(([, fact]) => JSON.stringify(finished).includes(fact)), "private GM history must stay private");
+  });
 }), timeout);
 
 linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawing dice", () => adventure(async (root) => {
   let draws = 0;
   const system = await diceSystem(root, () => { draws++; return 0.5; }, [{ label: "amber", sides: 8 }]);
-  const limits = { ...system, tokenBudget: 32_000 };
   const cast = scriptedProvider({ contextTokens: 32_768, outputTokens: 512 });
   const unmetered = { usage: false };
-  // Either leg fits this provider individually. Repeating both mandatory CJK
-  // inputs on the roll and adjudication legs can exhaust the exchange budget.
   const longAttempt = `I examine every mark on the cabinet: ${"查".repeat(3_000)}`;
   const longAcceptance = `I take the risk: ${"准".repeat(3_000)}`;
   const observation = "The amber catch releases.";
 
-  async function leaveCabinet({ table, player }: Pick<Game, "table" | "player">, key: string) {
-    const question = "Can I leave the cabinet as it is?";
-    const next = await request(table, key, { kind: "ask_gm", text: question });
-    await cast.turn(table, "gm", (tool, input) => {
-      if (tool === "save_continuity") return completion("save_continuity", "The cabinet was left closed.", unmetered);
-      assert.equal(tool, "gm_turn");
-      assert.ok(input.includes(question));
-      return completion("gm_turn", [{ name: "answer", request: next, text: "Yes." }], unmetered);
-    });
-    const snapshot = await player.snapshot();
-    assert.equal(snapshot.transcript.at(-1)?.text, "Yes.");
-    assert.equal(snapshot.floor, "human");
-    assert.equal(draws, 0);
-  }
-
-  async function advanceCheck({ table, player, store }: Game, check: string, id: string) {
-    if (table.humanView().floor === "paused") await table.resume();
-    if (table.humanView().floor === "table") {
-      await cast.turn(table, "gm", (tool, input) => {
-        if (tool === "save_continuity") return completion("save_continuity", "The cabinet has an amber catch.", unmetered);
-        assert.equal(tool, "gm_turn");
-        // A recovered roll may be injected directly or fetched through the
-        // same query. Either way the provider must see the actual die result.
-        if (!input.includes('"label":"amber","value":5')) {
-          return completion("gm_turn", [{ name: "roll_check", id: check }], unmetered);
-        }
-        return completion("gm_turn", [{
-          name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }],
-        }], unmetered);
-      });
-    }
-    assert.ok(draws <= 1, "resuming must never redraw");
-    const snapshot = await player.snapshot();
-    if (snapshot.floor !== "human") {
-      assert.ok((await store.pending()).some((work) => work.id === id), "pending adjudication must remain durable");
-      if (draws === 1) {
-        assert.deepEqual(await store.once(id, check, () => { throw new Error("the draw was not durable"); }), [5]);
-      }
-      return false;
-    }
-
-    assert.deepEqual(await store.pending(), []);
-    const last = snapshot.transcript.at(-1);
-    if (last?.kind === "refusal") {
-      assert.equal(draws, 0, "refusal is safe only before the irreversible draw");
-      assert.equal(last.request, id);
-      await leaveCabinet({ table, player }, "continue-after-safe-refusal");
-    } else {
-      assert.equal(draws, 1);
-      assert.equal(snapshot.transcript.filter(({ text }) => text === observation).length, 1);
-      assert.deepEqual(table.inspect().rolls, [{ check, dice: [{ label: "amber", value: 5 }] }]);
-    }
-    return true;
-  }
-
-  const started = await play(root, cast.provider, async (game) => {
-    const { table, player, store } = game;
+  await play(root, cast.provider, async ({ table, player, store }) => {
     const attempt = await request(table, "long-cabinet-attempt", { kind: "perform_action", text: longAttempt });
     await cast.turn(table, "gm", (tool, input) => {
       assert.equal(tool, "gm_turn");
@@ -269,32 +259,33 @@ linuxTest("CROSS-02: an unmetered long check cannot strand the game after drawin
         name: "offer_check", request: attempt, difficulty: 4, stakes: "The catch could jam.",
       }], unmetered);
     });
-    const offer = await player.snapshot();
-    const check = offer.activeCheck?.id;
+    const check = (await player.snapshot()).activeCheck?.id;
     assert.ok(check);
-    const key = "accept-unmetered-check";
-    const acceptance = await submit(table, key, { kind: "check_response", id: check, choice: "accept", text: longAcceptance });
-    if (!acceptance.ok) {
-      assert.equal(draws, 0);
-      assert.deepEqual(await store.pending(), []);
-      assert.deepEqual(await player.snapshot(), offer, "rejecting a large acceptance must leave the offer playable");
-      await leaveCabinet(game, key);
-      return undefined;
-    }
-    const id = acceptance.id;
-    assert.ok(id);
-    return { check, id, completed: await advanceCheck(game, check, id) };
-  }, limits);
-
-  if (started && !started.completed) {
-    await play(root, cast.provider, async (game) => {
-      const before = draws;
-      let completed = await advanceCheck(game, started.check, started.id);
-      // A resumed exchange may yield at its first durable roll boundary.
-      if (!completed && before === 0 && draws === 1) completed = await advanceCheck(game, started.check, started.id);
-      assert.ok(completed, `reopening and resuming must not repeat the same budget stall: ${game.table.humanView().pauseReason}`);
-    }, limits);
-  }
+    const id = await request(table, "accept-unmetered-check", {
+      kind: "check_response", id: check, choice: "accept", text: longAcceptance,
+    });
+    let rolled = false;
+    await cast.turn(table, "gm", (tool, input, bytes) => {
+      if (tool === "save_continuity") return completion(tool, "The cabinet has an amber catch.", unmetered);
+      assert.equal(tool, "gm_turn");
+      assert.ok(bytes + 512 <= 32_768);
+      assert.ok(input.includes(longAcceptance) && input.includes(longAttempt));
+      if (!rolled) {
+        rolled = true;
+        return completion(tool, [{ name: "roll_check", id: check }], unmetered);
+      }
+      assert.ok(input.includes('"label":"amber","value":5'));
+      return completion(tool, [{
+        name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }],
+      }], unmetered);
+    });
+    const snapshot = await player.snapshot();
+    assert.equal(snapshot.floor, "human");
+    assert.equal(snapshot.transcript.filter(({ text }) => text === observation).length, 1);
+    assert.equal(draws, 1);
+    assert.deepEqual(await store.once(id, check, () => { throw new Error("the draw was not durable"); }), [5]);
+    assert.deepEqual(await store.pending(), []);
+  }, system);
 }), timeout);
 
 linuxTest("GAME-01: the GM may refuse an accepted check before any dice receipt exists", () => adventure(async (root) => {
@@ -624,31 +615,37 @@ for (const [kind, internalDetail] of [
   }), timeout);
 }
 
-linuxTest("GAME-04: mandatory context overflow rejects before acceptance and a smaller retry still plays", () => adventure(async (root) => {
-  const cast = scriptedProvider({ contextTokens: 4_096, outputTokens: 512 });
-  const key = "read-the-margin";
-  await play(root, cast.provider, async ({ table, player, store }) => {
-    const before = await player.snapshot();
-    // The text itself fits in 4,096 bytes, but not alongside the role prompt,
-    // wire envelope and reserved output of this actual provider configuration.
-    const oversized = "margin ".repeat(505).trim();
-    const receipt = await submit(table, key, { kind: "say", text: oversized });
-    assert.equal(receipt.ok, false, "an impossible activation must not receive a command receipt");
-    assert.deepEqual(await store.pending(), []);
-    assert.deepEqual(await player.snapshot(), before);
-  });
+for (const [limit, model] of [
+  ["model context", { contextTokens: 4_096 }],
+  ["model input", { contextTokens: 32_768, inputTokens: 3_584 }],
+] as const) {
+  linuxTest(`GAME-04: mandatory ${limit} overflow rejects before acceptance and a smaller retry still plays`, () =>
+    adventure(async (root) => {
+      const cast = scriptedProvider({ ...model, outputTokens: 512 });
+      const key = "read-the-margin";
+      await play(root, cast.provider, async ({ table, player, store }) => {
+        const before = await player.snapshot();
+        // The text fits on its own, but not alongside the role prompt, wire
+        // envelope and applicable output reserve.
+        const oversized = "margin ".repeat(505).trim();
+        const receipt = await submit(table, key, { kind: "say", text: oversized });
+        assert.equal(receipt.ok, false, "an impossible activation must not receive a command receipt");
+        assert.deepEqual(await store.pending(), []);
+        assert.deepEqual(await player.snapshot(), before);
+      });
 
-  await play(root, cast.provider, async ({ table, player }) => {
-    const text = "I ask who wrote the margin notes.";
-    const pending = await request(table, key, { kind: "say", text });
-    const observation = "The librarian points to a brass nameplate.";
-    await cast.batch(table, "gm_turn", [{
-      name: "adjudicate", request: pending, observations: [{ to: "kael", text: observation }],
-    }], (input) => assert.ok(input.includes(text)));
-    assert.equal((await player.snapshot()).transcript.at(-1)?.text, observation);
-    assert.equal(table.humanView().floor, "human");
-  });
-}), timeout);
+      await play(root, cast.provider, async ({ table, player }) => {
+        const text = "I ask who wrote the margin notes.";
+        const pending = await request(table, key, { kind: "say", text });
+        const observation = "The librarian points to a brass nameplate.";
+        await cast.batch(table, "gm_turn", [{
+          name: "adjudicate", request: pending, observations: [{ to: "kael", text: observation }],
+        }], (input) => assert.ok(input.includes(text)));
+        assert.equal((await player.snapshot()).transcript.at(-1)?.text, observation);
+        assert.equal(table.humanView().floor, "human");
+      });
+    }), timeout);
+}
 
 async function findAdmissionEdge(
   { table, store }: Game, key: string, limit: number, intentAt: (padding: number) => HumanIntent,
@@ -752,13 +749,135 @@ linuxTest("GAME-04: an admitted Apocrypha acceptance can adjudicate after receiv
   });
 }, timeout);
 
+linuxTest("BTR-02: a legacy near-limit Freeform request resumes with exchange guidance", () =>
+  adventure(async (root) => {
+    const contextTokens = 4_096;
+    const outputTokens = 512;
+    const cast = scriptedProvider({ contextTokens, outputTokens });
+    const participants = [
+      { id: "gm", name: "Game Master", role: "gm", controller: "agent" },
+      { id: "player", name: "Player", role: "character", controller: "human", sheet: "scribe" },
+    ] as const;
+    const text = "x".repeat(696);
+    const outcome = "The archivist acknowledges you.";
+    const request = z.object({ request: z.object({ id: z.string(), intent: z.object({ text: z.string() }) }) });
+    const legacy = await openTable({ system: "freeform", participants });
+    // Seed a request that had already been admitted before the new guidance.
+    // Do not route this setup through the current model admission check.
+    const receipt = legacy.submit({ key: "say", expectedRevision: 0, intent: { kind: "say", text } });
+    assert.ok(receipt.ok && receipt.id);
+    const id = receipt.id;
+    legacy.pause("Exchange token budget reached");
+    const opened = await openStore(root);
+    assert.ok(opened.status === "ready");
+    try {
+      await publish(opened.store, {
+        version: 1, adventureID, state: legacy.inspect(), cursor: 0, continuity: [], controls: [],
+      });
+    } finally {
+      opened.store.close();
+    }
+
+    await play(root, cast.provider, async ({ table, player, store }) => {
+      assert.equal(table.humanView().floor, "paused");
+      assert.deepEqual((await store.pending()).map(({ id }) => id), [id]);
+      await table.resume();
+      let requests = 0;
+      await cast.turn(table, "gm", (tool, input, bytes, maxOutput) => {
+        requests++;
+        assert.equal(tool, "gm_turn");
+        assert.ok(maxOutput && maxOutput <= outputTokens, "preserve the configured model output limit");
+        assert.ok(bytes + maxOutput <= contextTokens, "the request with guidance must fit the actual model");
+        exchangeGuidance(input, 12);
+        assert.deepEqual(request.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1))).request, {
+          id, intent: { text },
+        });
+        return completion(tool, [{
+          name: "adjudicate", request: id, observations: [{ to: "player", text: outcome }],
+        }]);
+      });
+      assert.equal(requests, 1, "resume must resolve the original request without truncating the action");
+      assert.equal(table.humanView().floor, "human");
+      assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [outcome]);
+      assert.deepEqual(await store.pending(), []);
+    }, { participants, world: "" });
+  }), timeout);
+
+linuxTest("BTR-03: an elapsed pause checkpoints an authorized read but not an unfinished adjudication", () =>
+  adventure(async (root) => {
+    const cast = scriptedProvider();
+    const world = "The archivist keeps the map in a brass cabinet.";
+    const read = { name: "read_world" } as const;
+    const proposal = "A draft outcome that must not become history.";
+    const outcome = "The archivist hands over the map.";
+    const context = z.object({ results: z.array(z.unknown()) });
+    function results(input: string) {
+      return context.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1))).results;
+    }
+    const readResult = [{ call: read, result: { ok: true, text: world } }];
+    let cancelled = false;
+    const id = await play(root, cast.provider, async ({ table, player, store }) => {
+      const id = await request(table, "find-the-map", { kind: "perform_action", text: "I ask for the map." });
+      let requests = 0;
+      await cast.turn(table, "gm", (tool, input) => {
+        assert.equal(tool, "gm_turn");
+        if (++requests === 1) {
+          assert.deepEqual(results(input), []);
+          return completion(tool, [read]);
+        }
+        assert.equal(requests, 2);
+        assert.deepEqual(results(input), readResult);
+        const draft = completion(tool, [{
+          name: "adjudicate", request: id, world: proposal, observations: [{ to: "kael", text: proposal }],
+        }]);
+        return new Response(new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const bytes = await draft.text();
+            // Send a tool proposal but never finish its response. The real
+            // deadline must cancel this stream, not accept the proposal.
+            controller.enqueue(new TextEncoder().encode(bytes.slice(0, bytes.indexOf("data: [DONE]"))));
+          },
+          cancel() { cancelled = true; },
+        }), { headers: draft.headers });
+      });
+      assert.equal(requests, 2, "the Table must reach the provider after executing the authorized read");
+      assert.equal(table.humanView().pauseReason, "Exchange time budget reached");
+      assert.equal(table.inspect().budget.calls, 1);
+      assert.equal(table.inspect().world, world);
+      assert.deepEqual((await player.snapshot()).transcript, []);
+      assert.deepEqual((await store.pending()).map(({ id }) => id), [id]);
+      return id;
+    }, { world, elapsedBudgetMs: 6_000 });
+    assert.ok(cancelled, "the exchange deadline must cancel the provider response");
+
+    await play(root, cast.provider, async ({ table, player, store }) => {
+      assert.equal(table.humanView().floor, "paused");
+      assert.equal(table.inspect().world, world);
+      assert.deepEqual((await player.snapshot()).transcript, []);
+      await table.resume();
+      await cast.batch(table, "gm_turn", [{
+        name: "adjudicate", request: id, observations: [{ to: "kael", text: outcome }],
+      }], (input) => {
+        assert.deepEqual(results(input), readResult, "the first resumed inference must receive the checkpointed read");
+        assert.ok(!input.includes(proposal), "the unfinished proposal must not be replayed");
+      });
+      assert.equal(table.humanView().floor, "human");
+      assert.equal(table.inspect().world, world);
+      assert.equal(table.inspect().budget.calls, 1, "replayed reads are not fresh calls");
+      assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [outcome]);
+      assert.deepEqual(await store.pending(), []);
+    }, { world });
+  }), timeout);
+
 linuxTest("BTR-01: a durable damage roll remains playable after a replacement search and provider failure", () =>
   adventure(async (root) => {
     const outputTokens = 512;
-    const contextTokens = 4_250;
+    // Keep the original narrow query/dice budget and leave room for the
+    // exchange countdown and handoff guidance now present in every request.
+    const contextTokens = 4_400;
     const cast = scriptedProvider({ contextTokens, outputTokens });
     let draws = 0;
-    const limits = { toolCallBudget: 2, random: () => { draws++; return 0.9999; } };
+    const limits = { random: () => { draws++; return 0.9999; } };
     const longSearch = { name: "search_world", query: "查".repeat(200) } as const;
     const shortSearch = { name: "search_world", query: "hinge" } as const;
     const damage = {
@@ -785,30 +904,18 @@ linuxTest("BTR-01: a durable damage roll remains playable after a replacement se
       return prompt.parse(JSON.parse(input.slice(input.lastIndexOf("\n") + 1))).results;
     }
 
-    const id = await play(root, cast.provider, async ({ table, store, player }) => {
+    const id = await play(root, cast.provider, async ({ table, store }) => {
       const id = await request(table, "strike-cabinet", { kind: "perform_action", text: "I strike the cabinet." });
-      await cast.turn(table, "gm", (tool, input, bytes) => {
-        assert.equal(tool, "gm_turn");
-        const read = results(input, bytes).find(({ call }) => call.name === "search_world");
-        if (!read) return completion(tool, [longSearch]);
-        assert.deepEqual(read.call, longSearch);
-        // Only the search should survive the pause, not this over-budget draft.
-        return completion(tool, [
-          { name: "adjudicate", request: id, observations: [{ to: "kael", text: observation }] },
-          { name: "handoff" },
-        ]);
+      await seedLegacyPause(store, "Exchange tool call budget reached", {
+        owner: "gm", requestId: id, reads: [longSearch],
       });
-      assert.equal(table.humanView().floor, "paused");
-      assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
-      const checkpoint = await store.restoreCheckpoint();
-      const saved = z.object({ progress: z.object({ reads: z.array(z.unknown()) }) }).parse(checkpoint?.state);
-      assert.deepEqual(saved.progress.reads, [longSearch]);
-      assert.deepEqual((await player.snapshot()).transcript, []);
-      assert.deepEqual(await store.operations(id), []);
       return id;
     }, limits);
 
     const interrupted = await play(root, cast.provider, async ({ table, store, player }) => {
+      assert.equal(table.humanView().floor, "paused");
+      assert.equal(await table.step(), null, "an old pause still waits for the player to resume");
+      assert.deepEqual((await store.pending()).map((work) => work.id), [id]);
       await table.resume();
       let received: z.infer<typeof diceReceipt> | undefined;
       await cast.turn(table, "gm", (tool, input, bytes) => {
@@ -966,6 +1073,7 @@ const reflectionFacts = [
 
 function checkReflectionInput(input: string, wireBytes: number) {
   assert.ok(wireBytes + reservedOutput <= narrowContext, "every actual provider request must fit the wire budget");
+  exchangeGuidance(input, 12);
   assert.ok(!input.includes("\uFFFD"), "fragment boundaries must not corrupt UTF-8");
   assert.ok(!input.includes(caldrisSecret), "GM reflection must not see Caldris's journal");
 }
@@ -1207,9 +1315,8 @@ linuxTest("editing a character journal and continuity together does not skip the
 const memoryContext = 8_192;
 const memoryOutput = 512;
 const memoryLimits = { contextTokens: memoryContext, outputTokens: memoryOutput };
-// These cases stress the 6,912-byte cast context per call, not the total exchange
-// token/elapsed limits. The scripted provider independently meters each response.
-const memoryExchange = { tokenBudget: 65_536, elapsedBudgetMs: 2 * timeout };
+// These cases stress the cast context per request, not the elapsed limit.
+const memoryExchange = { elapsedBudgetMs: 2 * timeout };
 const memoryJournal = { kind: "character-journal", owner: "caldris" } as const;
 const memoryOwner = { role: "character", character: "caldris" } as const;
 const memoryQueryContext = z.object({
@@ -1328,108 +1435,12 @@ for (const query of ["search_memory", "recall"] as const) {
   }), timeout);
 }
 
-linuxTest("MEM-02: tool-budget pauses preserve the latest private page across reopen without replaying writes", () =>
+linuxTest("MEM-02: a legacy token pause resumes mixed sheet and journal reads without starting over", () =>
   adventure(async (root) => {
     const cast = scriptedProvider(memoryLimits);
-    const limits = { ...memoryExchange, toolCallBudget: 3 };
-    const fact = "The spare lantern is in the eastern staircase.";
-    const journal = `Caretaker ledger.\n${"Filed and checked. ".repeat(325)}\n${fact}`;
-    const proof = `I recovered this from the last page: ${fact}`;
-    const discarded = "This over-budget draft must never be published.";
-    await play(root, cast.provider, async () => {}, limits);
-    await writeFile(join(root, "characters", "caldris", "journal.md"), journal);
-
-    const pages = new Map<number, number>();
-    let frontier = 0;
-    let finalProposals = 0;
-    let pauses = 0;
-    let finished = false;
-    for (let attempt = 0; attempt < 8 && !finished; attempt++) {
-      // Close the store and provider between attempts. The next agent must
-      // get its cursor from durable reads, not from the previous SDK session.
-      finished = await play(root, cast.provider, async ({ table, store }) => {
-        if (attempt === 0) {
-          await invite(table, cast, "read-ledger-across-reopens");
-        } else {
-          assert.equal(table.humanView().floor, "paused");
-          await table.resume();
-          assert.equal(table.humanView().floor, "table");
-        }
-        await cast.turn(table, "caldris", (tool, input, wireBytes) => {
-          if (tool === "save_continuity") {
-            assert.ok(wireBytes + memoryOutput <= memoryContext);
-            return completion(tool, "I keep a caretaker ledger.");
-          }
-          assert.equal(tool, "character_turn");
-          const latest = memoryResults(input, wireBytes).at(-1);
-          if (!latest || latest.call.name === "search_memory") {
-            assert.equal(attempt, 0, "reopening must not restart the search or first page");
-            if (!latest) return completion(tool, [{ name: "search_memory", query: "Caretaker ledger" }]);
-            const id = latest.result.matches?.[0]?.id;
-            assert.ok(id);
-            return completion(tool, [{ name: "read_memory", id }]);
-          }
-
-          assert.equal(latest.call.name, "read_memory");
-          const { id, offset = 0 } = latest.call;
-          const { text, nextOffset } = latest.result;
-          assert.ok(id && text);
-          const end = offset + text.length;
-          assert.equal(text, journal.slice(offset, end));
-          if (pages.has(offset)) {
-            assert.equal(end, frontier, "only the latest completed page may be replayed");
-          } else {
-            assert.equal(offset, frontier, "paging must advance without gaps");
-            pages.set(offset, end);
-            frontier = end;
-          }
-          if (nextOffset !== undefined) {
-            assert.equal(nextOffset, end);
-            return completion(tool, [{ name: "read_memory", id, offset: nextOffset }]);
-          }
-          assert.equal(end, journal.length);
-          if (finalProposals++ === 0) {
-            // A final batch deliberately larger than the fresh tool budget
-            // must roll back any writes it executes before hitting the cap.
-            return completion(tool, [
-              { name: "remember", text: discarded },
-              { name: "remember", text: proof },
-              { name: "remember", text: discarded },
-              { name: "intent", intent: { kind: "wait" } },
-            ]);
-          }
-          return completion(tool, [{ name: "remember", text: proof }]);
-        });
-
-        const saved = await store.readMarkdown(memoryJournal, memoryOwner);
-        if (table.humanView().floor === "paused") {
-          assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
-          assert.equal(saved, journal, "paused drafts cannot publish a journal write");
-          pauses++;
-          return false;
-        }
-        assert.equal(table.humanView().floor, "human");
-        assert.equal(saved, `${journal}\n\n${proof}`);
-        return true;
-      }, limits);
-    }
-
-    assert.ok(finished, `paging stalled at ${frontier} after ${pauses} tool-budget pauses`);
-    assert.ok(pauses >= 2 && pages.size >= 4, "exercise multiple resumptions and more than one exchange of page reads");
-    assert.equal(finalProposals, 2, "the rejected draft must be proposed again before any write commits");
-    await play(root, cast.provider, async ({ table, store }) => {
-      assert.equal(await table.step(), null, "the committed activation must not run again");
-      assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), `${journal}\n\n${proof}`);
-    }, limits);
-  }), timeout);
-
-linuxTest("MEM-02: mixed sheet and journal reads leave budget to advance after reopening", () =>
-  adventure(async (root) => {
-    const cast = scriptedProvider(memoryLimits);
-    const limits = { ...memoryExchange, toolCallBudget: 2 };
     const sheet = "Caldris is the annex watchkeeper.";
     const fact = "The annex key is inside the empty tripwire spool.";
-    const journal = `Annex patrol ledger.\n${"Rechecked. ".repeat(345)}\n${fact}`;
+    const journal = `Annex patrol ledger.\n${"Rechecked. ".repeat(600)}\n${fact}`;
     const proof = `I finished reading the annex ledger: ${fact}`;
     await play(root, cast.provider, async () => {});
     const directory = join(root, "characters", "caldris");
@@ -1438,88 +1449,64 @@ linuxTest("MEM-02: mixed sheet and journal reads leave budget to advance after r
       writeFile(join(directory, "character.md"), sheet),
     ]);
 
-    // Find the record in an earlier turn so the mixed query starts with two
-    // available calls, without having to guess an opaque ID.
-    const recordId = await play(root, cast.provider, async ({ table }) => {
+    const { id, offset } = await play(root, cast.provider, async ({ table, store }) => {
       await invite(table, cast, "locate-annex-ledger");
       let id: string | undefined;
+      let offset: number | undefined;
       await cast.turn(table, "caldris", (tool, input, wireBytes) => {
         if (tool === "save_continuity") return completion(tool, "I keep an annex patrol ledger.");
         assert.equal(tool, "character_turn");
         const [result] = memoryResults(input, wireBytes);
         if (!result) return completion(tool, [{ name: "search_memory", query: "Annex patrol ledger" }]);
-        id = result.result.matches?.[0]?.id;
+        if (result.call.name === "search_memory") {
+          id = result.result.matches?.[0]?.id;
+          assert.ok(id);
+          return completion(tool, [{ name: "read_memory", id }]);
+        }
+        offset = result.result.nextOffset;
         return completion(tool, [{ name: "intent", intent: { kind: "wait" } }]);
       });
-      assert.ok(id);
+      assert.ok(id && offset, "the legacy save represents a read that advanced past the first page");
       assert.equal(table.humanView().floor, "human");
-      return id;
+      await invite(table, cast, "resume-annex-ledger");
+      await seedLegacyPause(store, "Exchange token budget reached", {
+        owner: "caldris",
+        reads: [{ name: "read_character", character: "caldris" }, { name: "read_memory", id, offset }],
+      });
+      return { id, offset };
     }, memoryExchange);
 
-    let frontier = 0;
-    let mixedResultsSeen = false;
-    let stalledResumes = 0;
-    let finished = false;
-    for (let attempt = 0; attempt < 8 && !finished; attempt++) {
-      const previousFrontier = frontier;
-      finished = await play(root, cast.provider, async ({ table, store }) => {
-        if (attempt === 0) {
-          await request(table, "invite-annex-watchkeeper", { kind: "wait" });
-          await cast.batch(table, "gm_turn", [{ name: "invite", character: "caldris" }, { name: "handoff" }]);
-          assert.equal(table.humanView().floor, "human");
-          assert.ok((await submit(table, "begin-fresh-annex-turn", { kind: "continue" })).ok);
-        } else {
-          assert.equal(table.humanView().floor, "paused");
-          await table.resume();
+    await play(root, cast.provider, async ({ table, store }) => {
+      assert.equal(table.humanView().floor, "paused");
+      assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), journal);
+      await table.resume();
+      let frontier = offset;
+      await cast.turn(table, "caldris", (tool, input, wireBytes) => {
+        if (tool === "save_continuity") return completion(tool, "I keep an annex patrol ledger.");
+        assert.equal(tool, "character_turn");
+        const results = memoryResults(input, wireBytes);
+        const character = results.find(({ call }) => call.name === "read_character");
+        const page = results.find(({ call }) => call.name === "read_memory");
+        assert.equal(character?.result.text, sheet);
+        assert.ok(page);
+        assert.equal(page.call.offset, frontier, "resume must replay the latest page, then advance without gaps");
+        const { text, nextOffset } = page.result;
+        assert.ok(text);
+        assert.equal(text, journal.slice(frontier, frontier + text.length));
+        frontier += text.length;
+        if (nextOffset !== undefined) {
+          assert.equal(nextOffset, frontier);
+          return completion(tool, [{ name: "read_memory", id, offset: frontier }]);
         }
-        await cast.turn(table, "caldris", (tool, input, wireBytes) => {
-          if (tool === "save_continuity") return completion(tool, "I keep an annex patrol ledger.");
-          assert.equal(tool, "character_turn");
-          const results = memoryResults(input, wireBytes);
-          if (!results.length) {
-            assert.equal(attempt, 0, "resume must not restart the mixed query from scratch");
-            return completion(tool, [
-              { name: "read_character", character: "caldris" }, { name: "read_memory", id: recordId },
-            ]);
-          }
-          const page = results.find(({ call }) => call.name === "read_memory");
-          assert.ok(page, "the journal page must survive replay");
-          if (!mixedResultsSeen) {
-            const character = results.find(({ call }) => call.name === "read_character");
-            assert.equal(character?.result.text, sheet, "the first mixed batch must return the authorized sheet and journal page");
-            mixedResultsSeen = true;
-          }
-          const offset = page.call.offset ?? 0;
-          const { text, nextOffset } = page.result;
-          assert.ok(text);
-          assert.equal(text, journal.slice(offset, offset + text.length));
-          assert.ok(offset <= frontier, "paging must not skip over unread text");
-          frontier = Math.max(frontier, offset + text.length);
-          if (nextOffset !== undefined) {
-            assert.equal(nextOffset, offset + text.length);
-            return completion(tool, [{ name: "read_memory", id: recordId, offset: nextOffset }]);
-          }
-          assert.equal(frontier, journal.length);
-          return completion(tool, [{ name: "remember", text: proof }]);
-        });
-
-        const saved = await store.readMarkdown(memoryJournal, memoryOwner);
-        if (table.humanView().floor === "paused") {
-          assert.match(table.humanView().pauseReason ?? "", /tool call budget/i);
-          assert.equal(saved, journal, "a suspended activation cannot commit a write");
-          return false;
-        }
-        assert.equal(table.humanView().floor, "human");
-        assert.equal(saved, `${journal}\n\n${proof}`);
-        return true;
-      }, limits);
-
-      stalledResumes = !finished && attempt > 0 && frontier === previousFrontier ? stalledResumes + 1 : 0;
-      assert.ok(stalledResumes < 3, `replayed mixed reads exhausted three fresh tool budgets at offset ${frontier}`);
-    }
-    assert.ok(finished && mixedResultsSeen, "the mixed read must reach a committed final write across reopens");
+        assert.equal(frontier, journal.length);
+        return completion(tool, [{ name: "remember", text: proof }]);
+      });
+      assert.equal(frontier, journal.length);
+      assert.equal(table.humanView().floor, "human");
+      assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), `${journal}\n\n${proof}`);
+    }, memoryExchange);
     await play(root, cast.provider, async ({ table, store }) => {
       assert.equal(await table.step(), null);
       assert.equal(await store.readMarkdown(memoryJournal, memoryOwner), `${journal}\n\n${proof}`);
-    }, limits);
+    }, memoryExchange);
   }), timeout);

@@ -149,7 +149,7 @@ async function withCatalog(run: (fixture: {
   stop: () => Promise<void>;
   get: (path: string) => Promise<SocketResponse>;
   post: (path: string, command: object) => Promise<SocketResponse>;
-}) => Promise<void>, profileAdventureID = seedID) {
+}) => Promise<void>, profileAdventureID = seedID, mode: "fixture" | "native" = "fixture") {
   const root = await mkdtemp(join(tmpdir(), "aec-cat-"));
   const daemons: Daemon[] = [];
   try {
@@ -183,7 +183,7 @@ async function withCatalog(run: (fixture: {
           XDG_STATE_HOME: join(root, "state"),
           XDG_RUNTIME_DIR: runtime,
           TMPDIR: root,
-          CORVRAN_TEST_FIXTURE: "1",
+          ...(mode === "fixture" ? { CORVRAN_TEST_FIXTURE: "1" } : {}),
           TABLE_SOCKET_PATH: socket,
           TABLE_BROWSER_ORIGIN: origin,
           TABLE_CONFIG_PATH: config,
@@ -268,6 +268,29 @@ test.skipIf(process.platform !== "linux")("catalog opens an existing adventure w
     const reopened = await openProfile();
     snapshot(await get(playerPath("snapshot", reopened)), seedCharacter, [seedNote]);
   }, profileID);
+}, 45_000);
+
+test.skipIf(process.platform !== "linux")("BTR-01: the native catalog saves ordinary opening context without a selected model", async () => {
+  await withCatalog(async ({ launch, post, profile }) => {
+    const { systems } = await launch();
+    assert.ok(systems.some(({ id }) => id === "apocrypha"), "include the bundled Apocrypha system");
+    const sheet = `${createdSheet} ${"Courier equipment. ".repeat(150)}`.slice(0, 2_500);
+    const world = `${createdWorld} ${"Lantern district. ".repeat(150)}`.slice(0, 2_500);
+    for (const { id: system } of systems) {
+      const draft = json(await post("/library", { kind: "begin", system }), LibraryDraftSchema);
+      const response = await post("/library", {
+        kind: "create", id: draft.id, revision: draft.revision,
+        title: `Lantern Vault (${system})`, character: createdCharacter,
+        sheet, world, artStyle: "Ink wash", artEnabled: false,
+      });
+      assert.equal(response.status, 200, `${system} must accept 2,500 characters each of sheet and world without a selected model`);
+      assertPrivate(response);
+      const save = json(response, LibraryAdventureSchema);
+      assert.equal(save.system, system);
+      const scenario = JSON.parse(await readFile(join(profile, "saves", save.id, "scenario.json"), "utf8"));
+      assert.deepEqual(scenario, { sheet, world });
+    }
+  }, seedID, "native");
 }, 45_000);
 
 test.skipIf(process.platform !== "linux")("catalog resumes and discards drafts, then isolates created saves and player selections across restart", async () => {

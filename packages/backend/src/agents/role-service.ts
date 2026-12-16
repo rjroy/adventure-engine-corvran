@@ -3,9 +3,9 @@ import { link, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { OpenCodeClient } from "@opencode/client";
-import { ExchangeTokenBudgetExhausted, TemporaryProviderUnavailable } from "../activation-pause";
+import { TemporaryProviderUnavailable } from "../activation-pause";
 import { ProviderFailure } from "./provider-diagnostics";
-import type { RolePrompt, RoleResult } from "./role-protocol";
+import { conciseRetryGuidance, type RolePrompt, type RoleResult } from "./role-protocol";
 import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "./role-rpc";
 
 // Both SDK.Interface and the standalone client expose these methods. There is
@@ -125,11 +125,10 @@ export async function prepareRoleService(service: RoleService, signal: AbortSign
 
 export async function nativeTurn(
   service: RoleService, prompt: RolePrompt, caller: AbortSignal,
-  { contextTokens, inputTokens, tokenBudget, reportTokens }: {
+  { contextTokens, inputTokens, reportTokens }: {
     contextTokens: number;
     inputTokens: number;
-    tokenBudget?: number;
-    reportTokens?: (tokens: number) => boolean;
+    reportTokens?: (tokens: number) => void;
   },
 ): Promise<RoleResult> {
   const { client, location } = service;
@@ -161,11 +160,12 @@ export async function nativeTurn(
       if (data.failure === "provider-unavailable") throw new TemporaryProviderUnavailable();
       if (data.failure === "provider") throw new ProviderFailure("Table OpenCode generation failed", data.diagnostic);
     }
-    // Charge the exchange for each generation, but check the context and
-    // output limits against this request rather than against cumulative usage.
+    // Record each attempt's usage, and check only this generation against
+    // the model limits.
     const { tokens, output } = data;
-    if ((reportTokens && !reportTokens(tokens)) || tokens > attempt.contextTokens || output > attempt.outputTokens) {
-      throw new Error("Table token budget exceeded");
+    reportTokens?.(tokens);
+    if (tokens > attempt.contextTokens || output > attempt.outputTokens) {
+      throw new Error("Table generation exceeded model limits");
     }
     signal.throwIfAborted();
     return data;
@@ -174,24 +174,18 @@ export async function nativeTurn(
   const first = await generate(prompt);
   if ("result" in first) return first.result;
 
-  const instructions = `${prompt.instructions}\n\nKeep your response concise and complete it within the output limit.`;
   // The plugin measured the first request with model, schemas and transport
-  // envelope. Only the instructions and output cap change on retry. Lowering
-  // the cap cannot grow its encoding, and the plugin still checks the new wire.
-  const estimatedInput = first.estimatedInput + Buffer.byteLength(JSON.stringify(instructions))
-    - Buffer.byteLength(JSON.stringify(prompt.instructions));
-  const modelOutput = Math.min(prompt.outputTokens, contextTokens - estimatedInput);
-  if (estimatedInput > inputTokens || modelOutput <= 0) {
+  // envelope. The countdown cannot grow, so reserve only the additional
+  // reminder. Lowering the output cap cannot grow its encoding.
+  const estimatedInput = first.estimatedInput + Buffer.byteLength(JSON.stringify(conciseRetryGuidance)) - 2;
+  const outputTokens = Math.min(prompt.outputTokens, contextTokens - estimatedInput);
+  if (estimatedInput > inputTokens || outputTokens <= 0) {
     throw new Error("Table model context cannot fit a fresh generation");
   }
-  const remaining = tokenBudget === undefined ? contextTokens : tokenBudget - first.tokens;
-  const outputTokens = Math.min(modelOutput, remaining - estimatedInput);
-  if (outputTokens <= 0) throw new ExchangeTokenBudgetExhausted("Exchange cannot fund a fresh Table generation");
-
   const retry = await generate({
     ...prompt,
-    instructions,
-    contextTokens: Math.min(contextTokens, remaining, inputTokens + outputTokens),
+    conciseRetry: true,
+    contextTokens: Math.min(contextTokens, inputTokens + outputTokens),
     outputTokens,
   });
   if ("result" in retry) return retry.result;

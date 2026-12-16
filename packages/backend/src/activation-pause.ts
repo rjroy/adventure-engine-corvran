@@ -6,6 +6,3 @@ export class TemporaryProviderUnavailable extends Error {
     super(temporaryProviderPause);
   }
 }
-
-/** A viable generation cannot fit in the exchange's remaining tokens. */
-export class ExchangeTokenBudgetExhausted extends Error {}

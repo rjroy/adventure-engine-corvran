@@ -108,14 +108,12 @@ export async function openGame(options: OpenGameOptions) {
     packageDirectories: options.packageDirectories,
     random: options.random,
     activationBudget: options.activationBudget,
-    toolCallBudget: options.toolCallBudget,
     elapsedBudgetMs: options.elapsedBudgetMs,
-    tokenBudget: options.tokenBudget,
     onActivation(event: NonNullable<typeof activation>) {
       activation = event;
       // A time limit can win the race with a still-unwinding SDK call.
       // Snapshot only the complete work at this boundary.
-      if (event.budgetPause) staged = structuredClone(staged);
+      if (event.outcome === "paused" && event.budgetPause) staged = structuredClone(staged);
     },
     durableRoll(requestId: string, checkId: string, produce: () => number[]) {
       return saveRoll(requestId, checkId, produce, (saved) => z.array(z.number().finite()).parse(saved), () => {
@@ -212,6 +210,7 @@ export async function openGame(options: OpenGameOptions) {
       const priorInboxSize = scene ? humanView(committed.state).inbox.length : 0;
       const request = committed.state.pending[0];
       const state = live.inspect();
+      const newlyPaused = state.floor === "paused" && committed.state.floor !== "paused";
       const next = { ...committed, state };
       if (activation?.outcome === "committed") {
         delete next.progress;
@@ -223,6 +222,15 @@ export async function openGame(options: OpenGameOptions) {
         next.progress = staged;
       }
       await save(next);
+      if (newlyPaused) {
+        const { activations, calls, tokens, elapsedMs } = state.budget;
+        console.warn("[game] Table paused", {
+          boundary: activation?.budgetPause ?? (activation ? "activation" : "before_activation"),
+          trigger: activation?.trigger,
+          activations, calls, tokens, elapsedMs: Math.round(elapsedMs),
+          checkpointedReads: next.progress?.reads.length ?? 0,
+        });
+      }
       if (scene && sceneArtwork) {
         const deliveries = humanView(committed.state).inbox.slice(priorInboxSize);
         try {

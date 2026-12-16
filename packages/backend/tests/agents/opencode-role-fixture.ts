@@ -494,7 +494,7 @@ async function playerHistory(game: Awaited<ReturnType<typeof openGame>>) {
 }
 
 async function gameFixture(
-  host: OpenCode.Interface, name: string, limits?: { contextTokens: number; outputTokens: number }, tokenBudget?: number,
+  host: OpenCode.Interface, name: string, limits?: { contextTokens: number; outputTokens: number },
 ) {
   const directory = process.cwd();
   const adventure = join(directory, "..", name);
@@ -505,7 +505,6 @@ async function gameFixture(
     adventureID: name,
     provider: { service: { client: host, location: { directory } }, model: modelID, ...limits },
     system: "freeform",
-    tokenBudget,
     onActivation: (event: ActivationEvent) => activations.push(event),
     participants: [
       { id: "gm", name: "GM", role: "gm", controller: "agent" },
@@ -641,40 +640,32 @@ async function exerciseNativeProvider503(failures: 1 | 2) {
   }
 }
 
-type LengthScenario = "length-once" | "length-persistent" | "length-budget-exact" | "length-budget-tiny";
+type LengthScenario = "length-once" | "length-persistent";
 
 async function exerciseNativeLength(scenario: LengthScenario) {
   const { host, route } = await startFixture();
   await using sharedHost = host;
-  const remaining = scenario === "length-budget-exact" ? 0 : scenario === "length-budget-tiny" ? 1 : undefined;
-  const retryDenied = remaining !== undefined;
   const contextTokens = 8_192;
   const outputTokens = 512;
-  const tokenBudget = retryDenied ? contextTokens : undefined;
   const { activations, directory, withGame } = await gameFixture(
-    sharedHost, "native-length-retry", { contextTokens, outputTokens }, tokenBudget,
+    sharedHost, "native-length-retry", { contextTokens, outputTokens },
   );
   const requests: ProviderRequest[] = [];
   const discardedAccount = "The courier falls into the well. Discard this incomplete account.";
   const gmUsage = { input: 20, output: 4 };
-  const gmTokens = gmUsage.input + gmUsage.output;
-  // Together these exceed a single call's context cap, but each fits on its
-  // own. In the tight cases the truncated Narrator uses all but 0 or 1 token
-  // of the exchange; Table accepts the charge, but another request cannot fit.
-  const firstUsage = {
-    input: remaining === undefined ? 4_000 : contextTokens - gmTokens - outputTokens - remaining,
-    output: outputTokens,
-  };
+  // The first generation uses the full model context. Retrying may use a
+  // fresh context, but the sum of both generations must still be reported.
+  const firstUsage = { input: contextTokens - outputTokens, output: outputTokens };
   const secondUsage = { input: 4_100, output: 9 };
-  const firstTokens = firstUsage.input + firstUsage.output;
-  const totalUsage = firstTokens + (retryDenied ? 0 : secondUsage.input + secondUsage.output);
+  const totalUsage = contextTokens + secondUsage.input + secondUsage.output;
   let requestID: string | undefined;
   let gmCalls = 0;
   let resumed = false;
   route(async (input, init) => {
     const request = new Request(input, init);
     assertCompletionRequest(request);
-    const body = await request.json() as ProviderRequest;
+    const raw = await request.text();
+    const body = JSON.parse(raw) as ProviderRequest;
     if (toolNames(body).includes("gm_turn")) {
       gmCalls++;
       assert.ok(requestID);
@@ -685,10 +676,22 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     }
     requests.push(body);
     assert.deepEqual(toolNames(body), ["ask_gm", "narrate"]);
+    const allowance = body.max_tokens ?? body.max_completion_tokens;
+    assert.ok(allowance && allowance <= outputTokens, "Each generation must enforce the model output limit");
+    assert.ok(Buffer.byteLength(raw) + allowance <= contextTokens, "Each generation must fit its own model context");
     const text = JSON.stringify(body.messages);
     assert.ok(text.includes(observation));
     assert.ok(!text.includes(discardedAccount), "A retry must not see the discarded assistant response");
     assert.deepEqual(body.messages.map(({ role }) => role), ["system", "user"]);
+    const instructions = body.messages[0].content;
+    assert.ok(typeof instructions === "string");
+    assert.match(instructions, resumed
+      ? /Remaining activations \(including current\): 12\b/
+      : /Remaining activations \(including current\): 11\b/);
+    const remainingTime = Number(instructions.match(/Remaining time \(ms\): (\d+)\b/)?.[1]);
+    assert.ok(remainingTime > 0 && remainingTime <= 300_000);
+    assert.match(instructions, /\b(?:finish|complete|resolve)\b/i);
+    assert.match(instructions, /\b(?:return control|hand (?:back )?control|give (?:back )?control|hand ?off|yield)\b/i);
     if (requests.length === 1 || (scenario === "length-persistent" && !resumed)) {
       // Even syntactically complete tool arguments cannot be committed when
       // the provider declares truncation. Reuse the call ID on the fresh root.
@@ -723,21 +726,18 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     assert.equal(committedGM.world, changedWorld);
     assert.ok(committedGM.narration);
     assert.equal(await game.table.step(), "narrator");
-    assert.equal(requests.length, retryDenied ? 1 : 2, retryDenied
-      ? "A fresh request must not reach the provider if it cannot fit in the remaining exchange budget"
-      : "The Narrator activation may send exactly one fresh generation");
-    if (!retryDenied) {
-      assert.deepEqual(requests[1].tools, requests[0].tools);
-      assert.equal(requests[1].model, requests[0].model);
-      const originalInstructions = requests[0].messages[0].content;
-      const retryInstructions = requests[1].messages[0].content;
-      assert.ok(typeof originalInstructions === "string" && typeof retryInstructions === "string");
-      assert.ok(retryInstructions.includes(originalInstructions), "The role's original instructions must still apply");
-      assert.notEqual(retryInstructions, originalInstructions, "The retry should guide the role to fit its output");
-      assert.deepEqual(requests[1].messages[1], requests[0].messages[1]);
-      const { data: sessions } = await sharedHost.sessions.list();
-      assert.equal(sessions.filter(({ location, parentID }) => location.directory === directory && parentID == null).length, 3);
-    }
+    assert.equal(requests.length, 2, "The Narrator activation may send exactly one fresh generation");
+    assert.deepEqual(requests[1].tools, requests[0].tools);
+    assert.equal(requests[1].model, requests[0].model);
+    const originalInstructions = requests[0].messages[0].content;
+    const retryInstructions = requests[1].messages[0].content;
+    assert.ok(typeof originalInstructions === "string" && typeof retryInstructions === "string");
+    const omitClock = (text: string) => text.replace(/Remaining time \(ms\): \d+\b/g, "");
+    assert.ok(omitClock(retryInstructions).includes(omitClock(originalInstructions)), "The role's original instructions must still apply");
+    assert.notEqual(omitClock(retryInstructions), omitClock(originalInstructions), "The retry should guide the role to fit its output");
+    assert.deepEqual(requests[1].messages[1], requests[0].messages[1]);
+    const { data: sessions } = await sharedHost.sessions.list();
+    assert.equal(sessions.filter(({ location, parentID }) => location.directory === directory && parentID == null).length, 3);
     const narrationActivations = activations.filter(({ actor }) => actor === "narrator");
     assert.deepEqual(narrationActivations.map(({ outcome, tokens }) => ({ outcome, tokens })), [{
       outcome: scenario === "length-once" ? "committed" : "paused", tokens: totalUsage,
@@ -755,9 +755,8 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     assert.equal(paused.world, committedGM.world);
     assert.deepEqual(paused.narration, committedGM.narration);
     assert.equal(paused.budget.calls, committedGM.budget.calls, "Incomplete proposals must not call Table tools");
-    if (remaining !== undefined) assert.equal(paused.budget.tokens, contextTokens - remaining);
     assert.equal(await game.table.step(), null);
-    assert.equal(requests.length, retryDenied ? 1 : 2, "A paused turn must wait for the user to resume");
+    assert.equal(requests.length, 2, "A paused turn must wait for the user to resume");
     return history;
   });
 
@@ -772,22 +771,21 @@ async function exerciseNativeLength(scenario: LengthScenario) {
     await game.table.resume();
     assert.equal(await game.table.step(), "narrator");
     await assertDelivery(game, 1);
-    assert.equal(requests.length, retryDenied ? 2 : 3);
+    assert.equal(requests.length, 3);
   });
 }
 
 async function exerciseLengthAfterRead() {
   const { host, route } = await startFixture();
   await using sharedHost = host;
-  const tokenBudget = 8_192;
+  const contextTokens = 8_192;
   const outputTokens = 512;
   const { activations, withGame } = await gameFixture(
-    sharedHost, "native-length-after-read", { contextTokens: tokenBudget, outputTokens }, tokenBudget,
+    sharedHost, "native-length-after-read", { contextTokens, outputTokens },
   );
   const discardedWorld = "The first proposal must not change this scene.";
   let requestID: string | undefined;
   let gmRequests = 0;
-  let resumed = false;
   const read = { name: "read_world" };
   route(async (input, init) => {
     const request = new Request(input, init);
@@ -806,12 +804,12 @@ async function exerciseLengthAfterRead() {
       return completion(batch([read]));
     }
     assert.deepEqual(results, [{ call: read, result: { ok: true, text: "" } }],
-      "The first provider request after resume must already have the checkpointed read result");
-    if (!resumed) {
+      "The retry must already have the authorized read result");
+    if (gmRequests === 2) {
       return completion(batch([
         { name: "adjudicate", request: requestID, world: discardedWorld, observations: [{ to: "player", text: discardedWorld }] },
         { name: "handoff" },
-      ]), "length", { input: tokenBudget - 24 - outputTokens, output: outputTokens });
+      ]), "length", { input: contextTokens - outputTokens, output: outputTokens });
     }
     return completion(batch([
       { name: "adjudicate", request: requestID, world: changedWorld, observations: [{ to: "player", text: observation }] },
@@ -819,7 +817,7 @@ async function exerciseLengthAfterRead() {
     ]));
   });
 
-  const paused = await withGame(async (game) => {
+  await withGame(async (game) => {
     const receipt = await game.table.submit({
       key: "length-after-read", expectedRevision: (await game.player.snapshot()).sceneRevision,
       intent: { kind: "perform_action", text: "I try the blue door." },
@@ -827,31 +825,14 @@ async function exerciseLengthAfterRead() {
     assert.ok(receipt.ok && receipt.id);
     requestID = receipt.id;
     assert.equal(await game.table.step(), "gm");
-    assert.equal(gmRequests, 2);
-    assert.equal(await game.table.step(), null);
-    assert.equal(game.table.inspect().world, "");
-    assert.equal(game.table.inspect().narration, undefined);
-    const history = await playerHistory(game);
-    assert.equal(history.snapshot.floor, "paused");
-    assert.deepEqual(history.snapshot.transcript, []);
-    assert.ok(!JSON.stringify(history).includes(discardedWorld));
-    return history;
-  });
-
-  await withGame(async (game) => {
-    assert.deepEqual(await playerHistory(game), paused);
-    resumed = true;
-    await game.table.resume();
-    assert.equal(await game.table.step(), "gm");
-    assert.equal(gmRequests, 3, "Resume must not regenerate the already completed read");
+    assert.equal(gmRequests, 3);
     assert.equal(game.table.inspect().world, changedWorld);
     assert.equal(await game.table.step(), "narrator");
     const history = await playerHistory(game);
     assert.deepEqual(history.snapshot.transcript.map(({ text }) => text), [account]);
     assert.ok(!JSON.stringify(history).includes(discardedWorld));
     assert.deepEqual(activations.filter(({ actor }) => actor === "gm").map(({ outcome, calls, tokens }) => ({ outcome, calls, tokens })), [
-      { outcome: "paused", calls: 1, tokens: tokenBudget },
-      { outcome: "committed", calls: 2, tokens: 24 },
+      { outcome: "committed", calls: 3, tokens: contextTokens + 48 },
     ]);
   });
 }
@@ -932,7 +913,7 @@ if (import.meta.main) {
   const mode = process.argv[2];
   if (mode === "provider-503-once" || mode === "provider-503-persistent") {
     await exerciseNativeProvider503(mode === "provider-503-once" ? 1 : 2);
-  } else if (mode === "length-once" || mode === "length-persistent" || mode === "length-budget-exact" || mode === "length-budget-tiny") {
+  } else if (mode === "length-once" || mode === "length-persistent") {
     await exerciseNativeLength(mode);
   } else if (mode === "length-after-read") {
     await exerciseLengthAfterRead();

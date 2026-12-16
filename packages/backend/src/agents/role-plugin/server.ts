@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin";
 import type { SessionRetry } from "@opencode/plugin/promise/session";
 import { providerHttpFailure, providerSessionFailure } from "../provider-diagnostics";
-import { roleTools, validInput, type RolePrompt, type RoleResult, type RoleTool } from "../role-protocol";
+import { roleInstructions, roleTools, validInput, type RolePrompt, type RoleResult, type RoleTool } from "../role-protocol";
 import { nativeGenerationTimeoutMs, pluginID, roleRpc } from "../role-rpc";
 
 const names = Object.keys(roleTools) as RoleTool[];
@@ -198,8 +198,8 @@ async function registerBoundary(ctx: Plugin.Context, lookup: Lookup) {
       await turn.finished.promise;
       throw new Error("Unexpected Table model step");
     }
-    const { instructions, context, grants, outputTokens } = turn.prompt;
-    event.system = [{ type: "text", text: instructions }];
+    const { context, grants, outputTokens } = turn.prompt;
+    event.system = [{ type: "text", text: roleInstructions(turn.prompt) }];
     event.messages = [{ role: "user", content: [{ type: "text", text: context }] }];
     event.options = { maxTokens: outputTokens };
     event.tools = Object.fromEntries(grants.map((name) => {
