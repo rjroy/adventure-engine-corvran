@@ -26,13 +26,16 @@ function privatePath(path, label, isExpectedType) {
   }
 }
 
-function privateDirectory(path, label) {
+function profileDirectory(path, label) {
   try {
     mkdirSync(path, { mode: 0o700 });
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
   }
-  privatePath(path, label, (info) => info.isDirectory());
+  const info = lstatSync(path);
+  if (!info.isDirectory() || info.uid !== process.getuid()) {
+    throw new StartupError(`${label} must be a directory owned by your user, not a symlink. No existing data was replaced.`);
+  }
 }
 
 export function prepareProfile(fixture) {
@@ -49,10 +52,10 @@ export function prepareProfile(fixture) {
     privatePath(temporary, "The fixture TMPDIR", (info) => info.isDirectory());
   }
   mkdirSync(dataHome, { recursive: true, mode: 0o700 });
-  privateDirectory(appRoot, "The Table data directory");
+  profileDirectory(appRoot, "The Table data directory");
   const profile = join(appRoot, fixture ? "library-fixture" : "library");
-  privateDirectory(profile, "The Table profile");
-  privateDirectory(join(profile, "library-data"), "The library save directory");
+  profileDirectory(profile, "The Table profile");
+  profileDirectory(join(profile, "library-data"), "The library save directory");
 
   const config = join(profile, "library.json");
   if (!lstatSync(config, { throwIfNoEntry: false })) {
