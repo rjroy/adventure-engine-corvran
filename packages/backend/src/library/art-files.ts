@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { inflateSync } from "node:zlib";
 
@@ -68,8 +68,16 @@ export async function inArtworkDirectory<T>(
   }
 }
 
-export async function readOwnedFile(
-  path: string, limit: number, options: { privateOnly?: boolean; freshAfter?: number } = {},
+type OwnedFileOptions = { privateOnly?: boolean; freshAfter?: number };
+
+function fileFingerprint(info: BigIntStats) {
+  if (typeof info.mtimeNs !== "bigint" || typeof info.ctimeNs !== "bigint" || info.ctimeNs <= 0n) return;
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+export async function withOwnedFile<T>(
+  path: string, limit: number, options: OwnedFileOptions,
+  inspect: (fingerprint: string | undefined, read: () => Promise<Buffer>) => Promise<T>,
 ) {
   let fd: FileHandle;
   try {
@@ -79,24 +87,31 @@ export async function readOwnedFile(
     throw error;
   }
   try {
-    const info = await fd.stat();
-    if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1 ||
-      (info.mode & (options.privateOnly ? 0o077 : 0o022)) !== 0 ||
-      info.size < 1 || info.size > limit ||
+    const info = await fd.stat({ bigint: true });
+    if (!info.isFile() || info.uid !== BigInt(process.getuid?.() ?? -1) || info.nlink !== 1n ||
+      (info.mode & (options.privateOnly ? 0o077n : 0o022n)) !== 0n ||
+      info.size < 1n || info.size > limit ||
       (options.freshAfter !== undefined && (info.mtimeMs < options.freshAfter || info.ctimeMs < options.freshAfter))) {
       throw new Error("Unsafe artwork file");
     }
-    const bytes = Buffer.alloc(info.size);
-    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
-    const after = await fd.stat();
-    if (bytesRead !== bytes.length || after.size !== info.size ||
-      after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs) {
-      throw new Error("Artwork changed during verification");
-    }
-    return bytes;
+    const fingerprint = fileFingerprint(info);
+    return await inspect(fingerprint, async () => {
+      const bytes = Buffer.alloc(Number(info.size));
+      const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
+      const after = await fd.stat({ bigint: true });
+      if (bytesRead !== bytes.length || after.size !== info.size ||
+        after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs || fileFingerprint(after) !== fingerprint) {
+        throw new Error("Artwork changed during verification");
+      }
+      return bytes;
+    });
   } finally {
     await fd.close();
   }
+}
+
+export function readOwnedFile(path: string, limit: number, options: OwnedFileOptions = {}) {
+  return withOwnedFile(path, limit, options, (_fingerprint, read) => read());
 }
 
 export async function removeFile(path: string) {

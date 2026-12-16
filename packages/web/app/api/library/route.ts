@@ -109,6 +109,8 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
     connection.headers.Accept = imageType;
   }
 
+  const ifNoneMatch = image ? req.headers.get("if-none-match") : null;
+  if (ifNoneMatch !== null) connection.headers["If-None-Match"] = ifNoneMatch;
   const deadline = method === "POST" ? AbortSignal.timeout(libraryWriteTimeoutMs.proxy) : undefined;
   const signal = deadline ? AbortSignal.any([req.signal, deadline]) : req.signal;
   try {
@@ -116,19 +118,31 @@ async function forwardLibrary(req: Request, method: "GET" | "POST"): Promise<Res
       body,
       idleTimeoutMs: method === "GET" ? 10_000 : undefined,
     });
-    if (response.statusCode !== 200) {
+    const notModified = response.statusCode === 304 && ifNoneMatch !== null;
+    if (response.statusCode !== 200 && !notModified) {
       // A daemon rejection is its outcome, not a proxy timeout or disconnect.
       response.destroy();
       return upstreamError(response.statusCode, kind);
     }
     if (image) {
+      const etag = response.headers.etag;
+      const policy = response.headers["cache-control"];
+      const headers = new Headers({ ...noStore, "X-Content-Type-Options": "nosniff" });
+      if (etag && policy === "private, no-cache") {
+        headers.set("ETag", etag);
+        headers.set("Cache-Control", policy);
+      }
+      if (notModified) {
+        response.resume();
+        if (!headers.has("ETag")) throw new Error("Invalid artwork revalidation reply");
+        return new Response(null, { status: 304, headers });
+      }
       if (response.headers["content-type"] !== imageType) {
         response.destroy();
         throw new Error("Invalid library image type");
       }
-      return new Response(responseStream(response), {
-        headers: { ...noStore, "Content-Type": imageType, "X-Content-Type-Options": "nosniff" },
-      });
+      headers.set("Content-Type", imageType);
+      return new Response(responseStream(response), { headers });
     }
     return Response.json(projectReply(await readJsonResponse(response), kind), { headers: noStore });
   } catch {
