@@ -6,7 +6,7 @@ const text = z.string().trim().min(1);
 
 // The wire allowlist mirrors the Table human intents, not the role tool API.
 export const PlayerIntentSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("ask_gm"), text }).strict(),
+  z.object({ kind: z.literal("ask_gm"), text, source: z.literal("redraw").optional() }).strict(),
   z.object({ kind: z.literal("perform_action"), text }).strict(),
   z.object({
     kind: z.literal("say"),
@@ -35,13 +35,21 @@ export const PlayerCommandSchema = z.object({
   intent: PlayerIntentSchema,
 }).strict();
 
-export const PlayerDeliverySchema = z.object({
+export const PlayerOutcomeDeliverySchema = z.object({
   id: z.string(),
   kind: z.enum(["observation", "answer", "refusal", "check_offer", "character_change"]),
   text: z.string(),
   request: z.string().optional(),
   check: z.string().optional(),
 });
+
+const playerInput = z.object({ id: text, text, request: text });
+export const PlayerDeliverySchema = z.discriminatedUnion("kind", [
+  PlayerOutcomeDeliverySchema,
+  playerInput.extend({ kind: z.literal("say"), speaker: text }),
+  playerInput.extend({ kind: z.literal("perform_action") }),
+  playerInput.extend({ kind: z.literal("ask_gm"), private: z.literal(true) }),
+]);
 
 export const PlayerStateSchema = z.object({
   character: z.object({ id: z.string(), name: z.string(), sheet: z.string().optional() }),
@@ -91,6 +99,7 @@ export const PlayerErrorSchema = z.object({
 export type PlayerIntent = z.infer<typeof PlayerIntentSchema>;
 export type PlayerCommand = z.infer<typeof PlayerCommandSchema>;
 export type PlayerDelivery = z.infer<typeof PlayerDeliverySchema>;
+export type PlayerInputDelivery = Extract<PlayerDelivery, { kind: "say" | "perform_action" | "ask_gm" }>;
 export type PlayerState = z.infer<typeof PlayerStateSchema>;
 export type PlayerSnapshot = z.infer<typeof PlayerSnapshotSchema>;
 export type PlayerEvent = z.infer<typeof PlayerEventSchema>;

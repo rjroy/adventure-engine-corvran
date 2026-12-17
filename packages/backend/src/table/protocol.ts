@@ -16,8 +16,9 @@ export const participantInput = z.discriminatedUnion("role", [
 export type Participant = z.infer<typeof participantInput>;
 export type Role = Participant["role"];
 
+const askGM = z.strictObject({ kind: z.literal("ask_gm"), text });
 export const characterIntent = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("ask_gm"), text }),
+  askGM,
   z.strictObject({ kind: z.literal("perform_action"), text }),
   z.strictObject({ kind: z.literal("say"), text, to: participantId.optional() }),
   z.strictObject({ kind: z.literal("request_character_change"), text }),
@@ -30,6 +31,7 @@ export const characterIntent = z.discriminatedUnion("kind", [
 
 const humanIntent = z.union([
   characterIntent,
+  askGM.extend({ source: z.literal("redraw").optional() }),
   z.strictObject({ kind: z.literal("continue") }),
   z.strictObject({ kind: z.literal("remember"), text }),
   z.strictObject({ kind: z.literal("recall") }),

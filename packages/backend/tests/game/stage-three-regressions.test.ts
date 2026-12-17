@@ -1,4 +1,4 @@
-import { test } from "bun:test";
+import { spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,14 +82,43 @@ async function atPlayerBoundary(player: Game["player"], after: number) {
   assert.fail("the Game pump never reached a player boundary");
 }
 
-function unfinished(proposal: Response, onCancel: () => void) {
+function unfinished(proposal: Response, onCancel: () => void, onStall?: () => void) {
   return new Response(new ReadableStream<Uint8Array>({
     async start(controller) {
       const bytes = await proposal.text();
       controller.enqueue(new TextEncoder().encode(bytes.slice(0, bytes.indexOf("data: [DONE]"))));
     },
+    pull: onStall,
     cancel: onCancel,
   }), { headers: proposal.headers });
+}
+
+async function withActivationDeadline(budgetMs: number, run: (expire: () => void) => Promise<void>) {
+  const schedule = globalThis.setTimeout;
+  let fire: (() => void) | undefined;
+  let expired = false;
+  // Leave worker and transport timers alone. Drive the Table's real timeout
+  // callback only after the provider starts to stall, not during worker boot.
+  using deadline = spyOn(globalThis, "setTimeout").mockImplementation(new Proxy(schedule, {
+    apply(target, _receiver, args: Parameters<typeof setTimeout>) {
+      const [callback, delay] = args;
+      const timer = target(...args);
+      if (delay === budgetMs && typeof callback === "function") {
+        fire = () => {
+          clearTimeout(timer);
+          Reflect.apply(callback, timer, args.slice(2));
+        };
+      }
+      return timer;
+    },
+  }));
+  await run(() => {
+    if (expired) return;
+    assert.ok(fire, "the Table must arm its deadline before the provider stalls");
+    expired = true;
+    fire();
+  });
+  assert.ok(expired, "the scripted stall must expire the Table deadline");
 }
 
 function turnContext(input: string) {
@@ -238,9 +267,10 @@ linuxTest("CROSS-01: a large model can use private history above the former exch
   const filler = " Unsorted minutes from the archives.";
   const section = filler.repeat(Math.ceil(140_000 / filler.length));
   const privateHistory = facts.map(([marker, fact]) => `${marker} ${fact}`).join(section);
+  const approach = "I approach the archivist.";
   const earlierObservation = "The archivist points toward the eastern gallery.";
   await play(root, cast.provider, async ({ table }) => {
-    const id = await request(table, "approach-archivist", { kind: "perform_action", text: "I approach the archivist." });
+    const id = await request(table, "approach-archivist", { kind: "perform_action", text: approach });
     await cast.batch(table, "gm_turn", [{
       name: "adjudicate", request: id, observations: [{ to: "kael", text: earlierObservation }],
     }]);
@@ -254,7 +284,7 @@ linuxTest("CROSS-01: a large model can use private history above the former exch
   const observation = "You reach the lectern.";
   await play(root, cast.provider, async ({ table, player, store }) => {
     const snapshot = await player.snapshot();
-    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [earlierObservation]);
+    assert.deepEqual(snapshot.transcript.map(({ text }) => text), [approach, earlierObservation]);
     const id = await request(table, key, intent);
     let tokens = 0;
     await cast.turn(table, "gm", (tool, input, bytes) => {
@@ -274,7 +304,7 @@ linuxTest("CROSS-01: a large model can use private history above the former exch
     assert.equal(table.inspect().budget.tokens, tokens);
     const finished = await player.snapshot();
     assert.equal(finished.floor, "human");
-    assert.deepEqual(finished.transcript.map(({ text }) => text), [earlierObservation, observation]);
+    assert.deepEqual(finished.transcript.map(({ text }) => text), [approach, earlierObservation, intent.text, observation]);
     assert.deepEqual(await store.pending(), []);
     assert.ok(!facts.some(([, fact]) => JSON.stringify(finished).includes(fact)), "private GM history must stay private");
   });
@@ -416,6 +446,147 @@ function briefFeedback(deliveries: PlayerSnapshot["transcript"], request: string
   return feedback;
 }
 
+linuxTest("the live player feed shows accepted inputs before their outcomes and replays them once", () => adventure(async (root) => {
+  const cast = scriptedProvider();
+  const turns = [
+    { intent: { kind: "say", text: "The ledger belongs in the archive.", to: "caldris" }, outcome: "Caldris nods." },
+    { intent: { kind: "perform_action", text: "I lift the ledger." }, outcome: "The leather cover creaks." },
+    { intent: { kind: "ask_gm", text: "Who signed the last page?" }, outcome: "Only the archivist signed it." },
+  ] as const;
+  const { before, finished, lastCommand, lastReceipt } = await play(root, cast.provider, async ({ table, player }) => {
+    const before = await player.snapshot();
+    const abort = new AbortController();
+    const stream = player.events(before.cursor, AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]))[Symbol.asyncIterator]();
+    const live: PlayerSnapshot["transcript"][number][] = [];
+    let next = stream.next();
+    async function collectThrough(cursor: number) {
+      for (;;) {
+        const { done, value: event } = await next;
+        assert.ok(!done, "the active feed must reach the snapshot cursor");
+        if (event.kind === "delivery") live.push(event.delivery);
+        next = stream.next();
+        if (event.cursor === cursor) return;
+      }
+    }
+    try {
+      let last: { command: PlayerCommand; receipt: Awaited<ReturnType<GameTable["submit"]>> } | undefined;
+      for (const { intent, outcome } of turns) {
+        const ready = await player.snapshot();
+        const inboxes = table.inspect().participants.map(({ participant, inbox }) => ({ id: participant.id, inbox }));
+        const command = { key: intent.kind, expectedRevision: ready.sceneRevision, intent };
+        // Step the GM manually so the live subscriber must see acceptance first.
+        const receipt = await table.submit(command);
+        assert.ok(receipt.ok && receipt.id);
+        const id = receipt.id;
+        const accepted = await player.snapshot();
+        assert.equal(accepted.transcript.length, ready.transcript.length + 1);
+        assert.deepEqual(accepted.transcript.slice(0, -1), ready.transcript);
+        const echo = accepted.transcript.at(-1);
+        assert.ok(echo);
+        assert.equal(echo.kind, intent.kind);
+        assert.equal(echo.text, intent.text);
+        assert.equal(echo.request, id);
+        if (echo.kind === "say") assert.equal(echo.speaker, "Kael");
+        if (echo.kind === "ask_gm") assert.equal(echo.private, true);
+        assert.deepEqual(accepted.memory, ready.memory);
+        assert.equal(accepted.sceneRevision, ready.sceneRevision);
+        assert.deepEqual(table.inspect().participants.map(({ participant, inbox }) => ({ id: participant.id, inbox })), inboxes);
+        await collectThrough(accepted.cursor);
+        assert.deepEqual(live, accepted.transcript.slice(before.transcript.length));
+        assert.deepEqual(await table.submit(command), receipt);
+        assert.deepEqual(await player.snapshot(), accepted, "the same accepted command must not publish again");
+
+        await cast.batch(table, "gm_turn", [intent.kind === "ask_gm"
+          ? { name: "answer", request: id, text: outcome }
+          : { name: "adjudicate", request: id, observations: [{ to: "kael", text: outcome }] }]);
+        const resolved = await player.snapshot();
+        assert.equal(resolved.floor, "human");
+        assert.equal(resolved.transcript.length, accepted.transcript.length + 1);
+        assert.deepEqual(resolved.transcript.slice(0, -1), accepted.transcript);
+        const result = resolved.transcript.at(-1);
+        assert.ok(result);
+        assert.equal(result.kind, intent.kind === "ask_gm" ? "answer" : "observation");
+        assert.equal(result.text, outcome);
+        assert.equal(result.request, id);
+        assert.deepEqual(resolved.memory, ready.memory);
+        assert.deepEqual(unread(table), [], "the human's input and private outcomes are not NPC deliveries");
+        await collectThrough(resolved.cursor);
+        assert.deepEqual(live, resolved.transcript.slice(before.transcript.length));
+        last = { command, receipt };
+      }
+      assert.ok(last);
+      const finished = await player.snapshot();
+      assert.equal(new Set(live.map(({ id }) => id)).size, live.length, "inputs and outcomes must have distinct delivery IDs");
+      return { before, finished, lastCommand: last.command, lastReceipt: last.receipt };
+    } finally {
+      abort.abort();
+      await stream.return?.();
+    }
+  });
+
+  await play(root, cast.provider, async ({ table, player }) => {
+    assert.deepEqual(await player.snapshot(), finished);
+    assert.deepEqual(await table.submit(lastCommand), lastReceipt);
+    assert.deepEqual(await player.snapshot(), finished);
+    const replay = await replayThrough(player, before.cursor, finished.cursor);
+    assert.deepEqual(replay.flatMap((event) => event.kind === "delivery" ? [event.delivery] : []),
+      finished.transcript.slice(before.transcript.length));
+  });
+}), timeout);
+
+linuxTest("rejected submissions, journal entries, and controls are not player-input deliveries", () => adventure(async (root) => {
+  const cast = scriptedProvider();
+  await play(root, cast.provider, async ({ table, player }) => {
+    const before = await player.snapshot();
+    const rejected = await table.submit({
+      key: "stale-dialogue", expectedRevision: before.sceneRevision + 1, intent: { kind: "say", text: "I turn back." },
+    });
+    assert.equal(rejected.ok, false);
+    assert.deepEqual(await player.snapshot(), before);
+    const note = "The ledger has a torn corner.";
+    for (const intent of [
+      { kind: "remember", text: note }, { kind: "recall" }, { kind: "pause" }, { kind: "resume" }, { kind: "continue" },
+    ] as const) {
+      assert.equal((await table.submit({ key: intent.kind, expectedRevision: before.sceneRevision, intent })).ok, true);
+      assert.deepEqual((await player.snapshot()).transcript, before.transcript);
+    }
+    const text = "Please redraw the current scene.";
+    const redrawCommand: PlayerCommand = {
+      key: "redraw-control", expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text, source: "redraw" },
+    };
+    const redraw = await table.submit(redrawCommand);
+    assert.ok(redraw.ok && redraw.id);
+    assert.deepEqual((await player.snapshot()).transcript, before.transcript);
+    const id = redraw.id;
+    await cast.batch(table, "gm_turn", [{ name: "answer", request: id, text: "I can redraw it." }]);
+    const redrawn = await player.snapshot();
+    assert.deepEqual(redrawn.transcript.slice(before.transcript.length).map(({ kind }) => kind), ["answer"]);
+
+    const question = await request(table, "typed-question", { kind: "ask_gm", text });
+    const asked = await player.snapshot();
+    const echo = asked.transcript.at(-1);
+    assert.ok(echo?.kind === "ask_gm");
+    assert.deepEqual({ text: echo.text, request: echo.request, private: echo.private },
+      { text, request: question, private: true });
+    await cast.batch(table, "gm_turn", [{ name: "answer", request: question, text: "I can redraw it again." }]);
+
+    const answered = await player.snapshot();
+    const wait = await request(table, "wait", { kind: "wait" });
+    const waiting = await player.snapshot();
+    assert.deepEqual(waiting.transcript, answered.transcript);
+    assert.equal((await submit(table, "out-of-turn",
+      { kind: "ask_gm", text: "Who owns the ledger?" })).ok, false);
+    assert.deepEqual(await player.snapshot(), waiting);
+    await cast.batch(table, "gm_turn", [{ name: "handoff" }]);
+    const finished = await player.snapshot();
+    assert.deepEqual(finished.memory, [...before.memory, note]);
+    const feedback = briefFeedback(finished.transcript.slice(answered.transcript.length), wait);
+    const events = await replayThrough(player, before.cursor, finished.cursor);
+    assert.deepEqual(events.flatMap((event) => event.kind === "delivery" ? [event.delivery] : []),
+      [...answered.transcript.slice(before.transcript.length), feedback]);
+  });
+}), timeout);
+
 linuxTest("TURN-FEEDBACK: a redundant invite to the active guest cannot discard a valid GM answer", () => adventure(async (root) => {
   const cast = scriptedProvider();
   const question = "Do I recognize the engraving from my apprenticeship?";
@@ -528,7 +699,8 @@ for (const kind of ["perform_action", "say"] as const) {
       const committed = await player.snapshot();
       assert.equal(committed.floor, "table", "the invited guest should still have a turn queued");
       assert.deepEqual(await store.pending(), []);
-      const feedback = briefFeedback(committed.transcript, id);
+      assert.equal(committed.transcript[0]?.text, intent.text);
+      const feedback = briefFeedback(committed.transcript.slice(1), id);
       assert.notEqual(feedback.text, intent.text, "the feedback must do more than echo the player's input");
       return { before, committed };
     });
@@ -846,6 +1018,7 @@ linuxTest("BTR-03: elapsed exhaustion automatically replays an authorized read b
   adventure(async (root) => {
     const cast = scriptedProvider();
     const world = "The archivist keeps the map in a brass cabinet.";
+    const action = "I ask for the map.";
     const read = { name: "read_world" } as const;
     const proposal = "A draft outcome that must not become history.";
     const outcome = "The archivist hands over the map.";
@@ -876,14 +1049,14 @@ linuxTest("BTR-03: elapsed exhaustion automatically replays an authorized read b
         assert.ok(resolutionGuidance(input) > 45_000, "the first recovery attempt gets a fresh minute, not the exhausted exchange's time");
         assert.ok(!input.includes(proposal), "the incomplete proposal must not be replayed");
         assert.equal(table.inspect().world, world);
-        assert.deepEqual((await player.snapshot()).transcript, []);
+        assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [action]);
         assert.deepEqual((await store.pending()).map(({ id }) => id), [original]);
         assert.equal((await playerCommand(player, "overtake", { kind: "say", text: "I leave." })).status, "conflict");
         return completion(tool, [{
           name: "adjudicate", request: request.id, observations: [{ to: "kael", text: outcome }],
         }]);
       }, async () => {
-        assert.equal((await playerCommand(player, "find-the-map", { kind: "perform_action", text: "I ask for the map." })).status, "accepted");
+        assert.equal((await playerCommand(player, "find-the-map", { kind: "perform_action", text: action })).status, "accepted");
         return atPlayerBoundary(player, before.cursor);
       });
       assert.equal(requests, 3);
@@ -891,7 +1064,7 @@ linuxTest("BTR-03: elapsed exhaustion automatically replays an authorized read b
       assert.deepEqual(activationCalls, [1, 1], "the checkpointed read must not count as a fresh call");
       assert.equal(after.floor, "human");
       assert.equal(table.inspect().world, world);
-      assert.deepEqual(after.transcript.map(({ text }) => text), [outcome]);
+      assert.deepEqual(after.transcript.map(({ text }) => text), [action, outcome]);
       assert.ok((await replayThrough(player, before.cursor, after.cursor))
         .every((event) => event.kind !== "state" || event.state.floor !== "paused"));
       assert.deepEqual(await store.pending(), []);
@@ -1004,13 +1177,14 @@ linuxTest("TURN-RESOLUTION: a valid but unfinished final activation keeps the re
   adventure(async (root) => {
     const cast = scriptedProvider();
     const world = "The cabinet has a silver catch beneath the handle.";
+    const action = "I try to open the cabinet.";
     const scene = "You press the catch and the door swings open.";
     const read = { name: "read_world" } as const;
     const settings = { activationBudget: 1, world };
     const context = z.object({ request: z.object({ id: z.string() }), results: z.array(z.unknown()) });
     const readResult = [{ call: read, result: { ok: true, text: world } }];
     const id = await play(root, cast.provider, async ({ table, player, store }) => {
-      const id = await request(table, "try-cabinet", { kind: "perform_action", text: "I try to open the cabinet." });
+      const id = await request(table, "try-cabinet", { kind: "perform_action", text: action });
       let calls = 0;
       await cast.turn(table, "gm", (tool, input) => {
         assert.equal(tool, "gm_turn");
@@ -1025,7 +1199,7 @@ linuxTest("TURN-RESOLUTION: a valid but unfinished final activation keeps the re
       const boundary = await player.snapshot();
       assert.equal(boundary.floor, "table", "valid but incomplete adjudication at the last activation must schedule recovery");
       assert.equal(boundary.pauseReason, undefined);
-      assert.deepEqual(boundary.transcript, []);
+      assert.deepEqual(boundary.transcript.map(({ text }) => text), [action]);
       assert.deepEqual((await store.pending()).map(({ id }) => id), [id]);
       return id;
     }, settings);
@@ -1044,7 +1218,7 @@ linuxTest("TURN-RESOLUTION: a valid but unfinished final activation keeps the re
         return atPlayerBoundary(player, before.cursor);
       });
       assert.equal(after.floor, "human");
-      assert.deepEqual(after.transcript.map(({ text }) => text), [scene]);
+      assert.deepEqual(after.transcript.map(({ text }) => text), [action, scene]);
       assert.deepEqual(await store.pending(), []);
     }, settings);
   }), timeout);
@@ -1053,13 +1227,14 @@ linuxTest("TURN-RESOLUTION: manual pause preserves an unfinished final activatio
   adventure(async (root) => {
     const cast = scriptedProvider();
     const world = "The cabinet's spring latch is under its left hinge.";
+    const action = "I open the cabinet.";
     const scene = "You release the latch and open the cabinet.";
     const settings = { activationBudget: 1, world };
     const read = { name: "read_world" } as const;
     const readResult = [{ call: read, result: { ok: true, text: world } }];
     const context = z.object({ request: z.object({ id: z.string() }), results: z.array(z.unknown()) });
     const id = await play(root, cast.provider, async ({ table, player, store }) => {
-      const id = await request(table, "open-cabinet-before-pause", { kind: "perform_action", text: "I open the cabinet." });
+      const id = await request(table, "open-cabinet-before-pause", { kind: "perform_action", text: action });
       let calls = 0;
       await cast.turn(table, "gm", async (tool, input) => {
         assert.equal(tool, "gm_turn");
@@ -1076,7 +1251,7 @@ linuxTest("TURN-RESOLUTION: manual pause preserves an unfinished final activatio
       const paused = await player.snapshot();
       assert.equal(paused.floor, "paused");
       assert.equal(paused.pauseReason, "Paused by the human");
-      assert.deepEqual(paused.transcript, []);
+      assert.deepEqual(paused.transcript.map(({ text }) => text), [action]);
       assert.deepEqual((await store.pending()).map(({ id }) => id), [id]);
       assert.equal(await table.step(), null);
       return id;
@@ -1104,7 +1279,7 @@ linuxTest("TURN-RESOLUTION: manual pause preserves an unfinished final activatio
       assert.equal(calls, 1);
       assert.deepEqual(activationCalls, [1], "only adjudication is a fresh tool call");
       assert.equal(after.floor, "human");
-      assert.deepEqual(after.transcript.map(({ text }) => text), [scene]);
+      assert.deepEqual(after.transcript.map(({ text }) => text), [action, scene]);
       assert.deepEqual(await store.pending(), []);
     }, { ...settings, onActivation: ({ calls }) => activationCalls.push(calls) });
   }), timeout);
@@ -1112,14 +1287,22 @@ linuxTest("TURN-RESOLUTION: manual pause preserves an unfinished final activatio
 linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Resume without redrawing", () =>
   adventure(async (root) => {
     const cast = scriptedProvider();
-    const resolutionBudgetMs = 1_500;
+    const budgetMs = 20_001;
     const world = "A map lies just inside the cabinet.";
     const read = { name: "read_world" } as const;
+    const timedOutAttempts: number[] = [];
     let draws = 0;
-    const settings = {
+    const settings: FixtureOptions = {
       ...await diceSystem(root, () => { draws++; return 0.5; }),
-      world, elapsedBudgetMs: 2_500, resolutionBudgetMs,
+      world, elapsedBudgetMs: budgetMs, resolutionBudgetMs: budgetMs,
+      onActivation: ({ resolution }) => {
+        if (resolution?.outcome === "timed_out") timedOutAttempts.push(resolution.attempt);
+      },
     };
+    function timeoutGmTurn(table: GameTable, script: (tool: string, input: string, expire: () => void) => Response) {
+      return withActivationDeadline(budgetMs, (expire) =>
+        cast.turn(table, "gm", (tool, input) => script(tool, input, expire)));
+    }
     const source = z.object({
       request: z.object({ id: z.string() }),
       results: z.array(z.object({ call: z.object({ name: z.string() }), result: z.unknown() })),
@@ -1136,12 +1319,12 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
     const scene = "The cabinet opens and you see the map.";
     let attempts = 0;
     function nextAttempt(check: string, acceptance: string, roll: Roll) {
-      return (tool: string, input: string) => {
+      return (tool: string, input: string, expire: () => void) => {
         assert.equal(tool, "gm_turn");
-        resolutionGuidance(input, resolutionBudgetMs);
+        resolutionGuidance(input, budgetMs);
         assertCarriedResults(input, acceptance, roll);
         attempts++;
-        return unfinished(completion("gm_turn", [{ name: "roll_check", id: check }]), () => {});
+        return unfinished(completion("gm_turn", [{ name: "roll_check", id: check }]), () => {}, expire);
       };
     }
 
@@ -1149,16 +1332,17 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       const { table, player, store } = game;
       const { check, acceptance } = await acceptedCheck(game, cast);
       const { transcript } = await player.snapshot();
-      assert.equal(transcript.length, 1, "the check offer belongs to the preceding player action");
+      assert.deepEqual(transcript.map(({ kind }) => kind), ["perform_action", "check_offer"],
+        "the check offer belongs to the preceding player action; check acceptance is not a transcript entry");
       let calls = 0;
-      await cast.turn(table, "gm", (tool, input) => {
+      await timeoutGmTurn(table, (tool, input, expire) => {
         assert.equal(tool, "gm_turn");
         assert.equal(source.parse(turnContext(input)).request.id, acceptance);
         if (++calls === 1) return completion(tool, [read, { name: "roll_check", id: check }]);
         assert.equal(calls, 2);
         return unfinished(completion(tool, [{
           name: "adjudicate", request: acceptance, observations: [{ to: "kael", text: "Unfinished proposal" }],
-        }]), () => {});
+        }]), () => {}, expire);
       });
       const [roll] = table.inspect().rolls;
       assert.ok(roll);
@@ -1166,8 +1350,9 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       assert.equal(journal.length, 1);
       assert.equal(draws, 2);
       assert.equal((await player.snapshot()).floor, "table");
-      await cast.turn(table, "gm", nextAttempt(check, acceptance, roll));
+      await timeoutGmTurn(table, nextAttempt(check, acceptance, roll));
       assert.equal(attempts, 1);
+      assert.deepEqual(timedOutAttempts, [1]);
       assert.deepEqual((await player.snapshot()).transcript, transcript);
       assert.equal((await player.snapshot()).floor, "table", "one failed attempt must not require Resume");
       assert.equal((await playerCommand(player, "skip-original-action", { kind: "wait" })).status, "conflict");
@@ -1178,11 +1363,12 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       assert.equal((await player.snapshot()).floor, "table");
       assert.deepEqual(await store.operations(saved.acceptance), saved.journal);
       const attempt = nextAttempt(saved.check, saved.acceptance, saved.roll);
-      await cast.turn(table, "gm", attempt);
+      await timeoutGmTurn(table, attempt);
       assert.equal(attempts, 2);
       assert.equal((await player.snapshot()).floor, "table");
-      await cast.turn(table, "gm", attempt);
+      await timeoutGmTurn(table, attempt);
       assert.equal(attempts, 3);
+      assert.deepEqual(timedOutAttempts, [1, 2, 3]);
       const paused = await player.snapshot();
       assert.equal(paused.floor, "paused");
       assert.match(paused.pauseReason ?? "", /\b(?:finish|resolve|complete|resolution)\b/i);
@@ -1217,6 +1403,7 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
 linuxTest("TURN-RESOLUTION: activation exhaustion after a visible scene hands back control and keeps Continue", () =>
   adventure(async (root) => {
     const cast = scriptedProvider();
+    const action = "I ask for the map.";
     const scene = "The archivist sets a map on the lectern.";
     const observe = z.object({ request: z.object({ id: z.string() }) });
     await play(root, cast.provider, async ({ table, player, store }) => {
@@ -1231,12 +1418,12 @@ linuxTest("TURN-RESOLUTION: activation exhaustion after a visible scene hands ba
           { name: "invite", character: "caldris" },
         ]);
       }, async () => {
-        assert.equal((await playerCommand(player, "ask-for-map", { kind: "perform_action", text: "I ask for the map." })).status, "accepted");
+        assert.equal((await playerCommand(player, "ask-for-map", { kind: "perform_action", text: action })).status, "accepted");
         return atPlayerBoundary(player, before.cursor);
       });
       assert.equal(after.floor, "human");
       assert.equal(after.pauseReason, undefined);
-      assert.deepEqual(after.transcript.map(({ text }) => text), [scene]);
+      assert.deepEqual(after.transcript.map(({ text }) => text), [action, scene]);
       assert.deepEqual(await store.pending(), []);
 
       let characterCalls = 0;
@@ -1259,15 +1446,16 @@ linuxTest("TURN-RESOLUTION: an unpublished narration source is not a player-visi
   adventure(async (root) => {
     const cast = scriptedProvider();
     const source = "The hidden hinge gives way to a stairwell.";
+    const action = "I press the hinge.";
     await play(root, cast.provider, async ({ table, player, start }) => {
-      const id = await request(table, "press-hinge", { kind: "perform_action", text: "I press the hinge." });
+      const id = await request(table, "press-hinge", { kind: "perform_action", text: action });
       await cast.batch(table, "gm_turn", [
         { name: "advance_scene" },
         { name: "adjudicate", request: id, observations: [{ to: "kael", text: source }] },
         { name: "invite", character: "caldris" },
       ]);
       const boundary = await player.snapshot();
-      assert.deepEqual(boundary.transcript, [], "a prepared account is not yet published");
+      assert.deepEqual(boundary.transcript.map(({ text }) => text), [action], "a prepared account is not yet published");
       assert.equal(boundary.floor, "table", "an unpublished source must not trigger an early handoff");
 
       const scene = "The stairwell opens in front of you.";
@@ -1300,8 +1488,9 @@ linuxTest("TURN-RESOLUTION: successful but silent GM activations are bounded and
   adventure(async (root) => {
     const cast = scriptedProvider();
     const settings = { activationBudget: 1 };
+    const action = "I inspect the shelf.";
     await play(root, cast.provider, async ({ table, store }) => {
-      await request(table, "inspect-shelf", { kind: "perform_action", text: "I inspect the shelf." });
+      await request(table, "inspect-shelf", { kind: "perform_action", text: action });
       const before = await loadGame(store, adventureID, "freeform", "kael");
       assert.ok(before);
       // Install a boundary with the action consumed, a privately advanced
@@ -1332,7 +1521,7 @@ linuxTest("TURN-RESOLUTION: successful but silent GM activations are bounded and
       });
       assert.equal(attempts, 3);
       assert.deepEqual(activations, Array.from({ length: 3 }, () => ({ actor: "gm", outcome: "committed" })));
-      assert.deepEqual(after.transcript, []);
+      assert.deepEqual(after.transcript.map(({ text }) => text), [action]);
       assert.equal(after.floor, "paused");
       assert.match(after.pauseReason ?? "", /\b(?:resume|retry)\b/i);
       assert.equal(await table.step(), null);
@@ -1343,8 +1532,9 @@ linuxTest("TURN-RESOLUTION: manual pause and provider failure are not budget rec
   adventure(async (root) => {
     const cast = scriptedProvider();
     const settings = { activationBudget: 1, elapsedBudgetMs: 2_500 };
+    const action = "I search the shelves.";
     const id = await play(root, cast.provider, async ({ table, player }) => {
-      const id = await request(table, "search-shelves", { kind: "perform_action", text: "I search the shelves." });
+      const id = await request(table, "search-shelves", { kind: "perform_action", text: action });
       await table.pause();
       assert.equal((await player.snapshot()).pauseReason, "Paused by the human");
       assert.equal(await table.step(), null);
@@ -1380,7 +1570,7 @@ linuxTest("TURN-RESOLUTION: manual pause and provider failure are not budget rec
       const failure = await player.snapshot();
       assert.equal(failure.floor, "paused");
       assert.equal(failure.pauseReason, temporaryProviderPause);
-      assert.deepEqual(failure.transcript, []);
+      assert.deepEqual(failure.transcript.map(({ text }) => text), [action]);
       assert.deepEqual((await store.pending()).map(({ id }) => id), [id]);
       assert.equal(await table.step(), null);
     }, settings);
@@ -1404,6 +1594,7 @@ linuxTest("BTR-01: a durable damage roll remains playable after a replacement se
         { count: 4, sides: 1000, label: "Debris", modifier: 0 },
       ],
     } satisfies Tool;
+    const action = "I strike the cabinet.";
     const observation = "The cabinet door breaks open.";
     const diceReceipt = z.object({
       id: z.string(),
@@ -1422,7 +1613,7 @@ linuxTest("BTR-01: a durable damage roll remains playable after a replacement se
     }
 
     const id = await play(root, cast.provider, async ({ table, store }) => {
-      const id = await request(table, "strike-cabinet", { kind: "perform_action", text: "I strike the cabinet." });
+      const id = await request(table, "strike-cabinet", { kind: "perform_action", text: action });
       await seedLegacyPause(store, "Exchange tool call budget reached", {
         owner: "gm", requestId: id, reads: [longSearch],
       });
@@ -1454,7 +1645,7 @@ linuxTest("BTR-01: a durable damage roll remains playable after a replacement se
       assert.equal(received.total, 12_001);
       assert.equal(draws, 12);
       assert.equal(table.humanView().floor, "paused");
-      assert.deepEqual((await player.snapshot()).transcript, []);
+      assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [action]);
       assert.deepEqual((await store.pending()).map((work) => work.id), [id]);
       const operations = await store.operations(id);
       assert.equal(operations.length, 1, "the roll must be in the real operation journal");
@@ -1481,7 +1672,7 @@ linuxTest("BTR-01: a durable damage roll remains playable after a replacement se
         if (snapshot.floor === "paused") return false;
         assert.ok(calls > 0);
         assert.equal(snapshot.floor, "human");
-        assert.deepEqual(snapshot.transcript.map(({ text }) => text), [observation]);
+        assert.deepEqual(snapshot.transcript.map(({ text }) => text), [action, observation]);
         assert.deepEqual(await store.pending(), []);
         return true;
       }, limits);
@@ -1579,6 +1770,7 @@ const narrowContext = 4_096;
 const reservedOutput = 512;
 const reflectionGlyphs = Array.from({ length: 480 }, (_, index) =>
   String.fromCodePoint(0x4e00 + index, 0x1f300 + index)).join("");
+const readInscription = "Read me the whole inscription.";
 const privateInscription = `🧭 At the start: a basil seal.\n${reflectionGlyphs}\n🔑 At the end: a cedar key.`;
 const laterObservation = "🕯 After you finish reading, the lantern goes out.";
 const caldrisSecret = "My private suspicions concern a silver spider.";
@@ -1596,7 +1788,7 @@ function checkReflectionInput(input: string, wireBytes: number) {
 }
 
 async function seedInscription({ table }: Game, cast: Cast) {
-  const id = await request(table, "read-inscription", { kind: "say", text: "Read me the whole inscription." });
+  const id = await request(table, "read-inscription", { kind: "say", text: readInscription });
   await cast.batch(table, "gm_turn", [
     { name: "adjudicate", request: id, observations: [
       { to: "kael", text: privateInscription }, { to: "kael", text: laterObservation },
@@ -1619,10 +1811,12 @@ for (const initialContext of [narrowContext, 8_192]) {
       const key = "revisit-inscription";
       const gmNotes = { kind: "gm-notes" } as const;
       async function interrupt({ table, player, store }: Game) {
-        const { transcript } = await player.snapshot();
+        const before = await player.snapshot();
         const notes = await store.readMarkdown(gmNotes, { role: "gm" });
-        assert.deepEqual(transcript.map(({ text }) => text), [privateInscription, laterObservation]);
+        assert.deepEqual(before.transcript.map(({ text }) => text), [readInscription, privateInscription, laterObservation]);
         const id = await request(table, key, intent);
+        const { transcript } = await player.snapshot();
+        assert.deepEqual(transcript.map(({ text }) => text), [readInscription, privateInscription, laterObservation, intent.text]);
         let gotFragment = false;
         let interrupted = false;
         await cast.turn(table, "gm", (tool, input, wireBytes) => {
@@ -1683,7 +1877,7 @@ for (const initialContext of [narrowContext, 8_192]) {
           ]);
         });
         const snapshot = await player.snapshot();
-        assert.deepEqual(snapshot.transcript.map(({ text }) => text), [privateInscription, laterObservation, outcome],
+        assert.deepEqual(snapshot.transcript.map(({ text }) => text), [readInscription, privateInscription, laterObservation, intent.text, outcome],
           `retry must adjudicate once, not pause: ${table.humanView().pauseReason ?? "no pause reason"}`);
         assert.ok(interrupted, "the first activation must reach an injected failure after a partial reflection");
         assert.ok(reflectedFragment && fragmentRequests >= 2, "the oversized single observation must reach reflection in bounded pieces");
@@ -1783,7 +1977,7 @@ linuxTest("downsized continuity refolds before retrying a whole textless Wait re
     });
     assert.ok(refolded, `the old continuity must be refolded: ${table.humanView().pauseReason ?? "no pause reason"}`);
     assert.ok(wholeWaitSeen, "a historical Wait must remain available after refolding, without trying to split nonexistent text");
-    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [...waitTranscript, observation]);
+    assert.deepEqual((await player.snapshot()).transcript.map(({ text }) => text), [...waitTranscript, current, observation]);
     assert.deepEqual(await store.pending(), []);
   });
 }), timeout);

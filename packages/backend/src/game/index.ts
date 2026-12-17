@@ -1,4 +1,4 @@
-import { PlayerCommandSchema, type PlayerCommand } from "@corvran/shared";
+import { PlayerCommandSchema, type PlayerCommand, type PlayerInputDelivery } from "@corvran/shared";
 import { z } from "zod";
 import { temporaryProviderPause } from "../activation-pause";
 import type { OpenCodeProvider } from "../agents/opencode";
@@ -8,7 +8,7 @@ import { diceRollRecord } from "../table/dice";
 import { resolutionPause, type BudgetLimit } from "../table/resolution";
 import { openCast, type SceneArtSelection } from "./cast";
 import { continuityAfterTurn, loadGame, publish, type GameRecord, type TurnProgress } from "./checkpoint";
-import { humanView, playerFeed } from "./player";
+import { acceptedInput, humanView, playerFeed } from "./player";
 
 export type OpenGameOptions = Omit<OpenTableOptions,
   "agents" | "runAgent" | "durableRoll" | "durableDiceRoll" | "turnResolution"> & {
@@ -154,20 +154,20 @@ export async function openGame(options: OpenGameOptions) {
   const live = saved ? await restoreTable(saved.state, runtime) : await openTable({
     ...runtime, participants: options.participants, system: options.system, world: options.world,
   });
-  committed = saved ?? await publish(store, {
+  committed = saved ?? (await publish(store, {
     adventureID, version: 1, state: live.inspect(), controls: [], cursor: 0, continuity: [],
-  });
+  })).record;
 
   const { introduction, references } = live.systemView(humanId);
-  const feed = playerFeed(store, () => committed, { introduction, references }, async (input) => {
+  const feed = await playerFeed(store, () => committed, { introduction, references }, async (input) => {
     const receipt = await submit(input);
     if (receipt.ok) start();
     return receipt;
   }, shutdown.signal);
-  async function save(next: GameRecord) {
-    const cursor = committed.cursor;
-    committed = await publish(store, next, committed);
-    if (cursor !== committed.cursor) feed.notify();
+  async function save(next: GameRecord, input?: PlayerInputDelivery) {
+    const { record, events } = await publish(store, next, committed, { input });
+    committed = record;
+    feed.published(events);
   }
 
   async function control(input: PlayerCommand, kind: "pause" | "resume"): Promise<Receipt> {
@@ -205,7 +205,10 @@ export async function openGame(options: OpenGameOptions) {
         && intent.kind !== "continue" && intent.kind !== "skip_narration"
         && cast && !cast.canReceive(live, humanId, intent)) return conflict;
       const result = live.submit(input);
-      if (result.ok) await save({ ...committed, state: live.inspect() });
+      if (result.ok) {
+        const speaker = humanView(committed.state).participant.name;
+        await save({ ...committed, state: live.inspect() }, acceptedInput(intent, result.id, speaker));
+      }
       return result;
     });
   }

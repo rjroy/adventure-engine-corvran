@@ -84,7 +84,7 @@ async function openAdventure(page, fixture, adventure) {
   return selection;
 }
 
-async function playTurn(page, fixture, adventure, selection) {
+async function playTurn(page, fixture, adventure, selection, beforeResult) {
   await responseMode(page).selectOption({ label: "Act" });
   await text(page, "Message").fill(action);
   const [response] = await Promise.all([
@@ -99,6 +99,7 @@ async function playTurn(page, fixture, adventure, selection) {
   assert.deepEqual(fixture.playerRequests.at(-1), {
     path: "/player/commands", adventure: adventure.id, selection, after: null,
   });
+  await beforeResult?.();
   await expect(page.getByRole("region", { name: /transcript/i }).getByText(actionResult, { exact: true })).toBeVisible();
 }
 
@@ -417,8 +418,16 @@ async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
   await closeTableMenu(page);
 
   const releaseIndex = fixture.holdLibraryIndex();
+  const releaseAction = fixture.holdActionResult();
   try {
-    await playTurn(page, fixture, adventure, selection);
+    await playTurn(page, fixture, adventure, selection, async () => {
+      const transcript = page.getByRole("region", { name: /transcript/i });
+      await expect(transcript.getByText(action, { exact: true })).toBeVisible();
+      await expect(transcript.getByText(actionResult, { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Checking artwork…", { exact: true }),
+        "A player action on its own must not invalidate the current artwork").toHaveCount(0);
+      releaseAction();
+    });
     const more = button(page, "More actions");
     await expect(more).toBeEnabled();
     await more.click();
@@ -429,6 +438,7 @@ async function redrawWhileSceneArtIsPending(page, origin, fixture, adventure) {
     assert.equal(await redraw.isDisabled(), true,
       "Redraw must already be disabled when a normal turn yields the floor, before artwork status arrives");
   } finally {
+    releaseAction();
     releaseIndex();
   }
 
@@ -447,7 +457,8 @@ async function redrawCurrentScene(page, fixture, adventure) {
   const message = text(page, "Message");
   const draft = "I ask the market keeper to read the waxed ledger.";
   const background = artworkImage(page, adventure);
-  const replies = page.getByRole("region", { name: /transcript/i }).getByText(redrawAnswer, { exact: true });
+  const transcript = page.getByRole("region", { name: /transcript/i });
+  const replies = transcript.getByText(redrawAnswer, { exact: true });
   const commandCount = () => fixture.playerRequests.filter(
     (request) => request.path === "/player/commands" && request.selection === selection,
   ).length;
@@ -469,6 +480,7 @@ async function redrawCurrentScene(page, fixture, adventure) {
     assert.equal(request.adventure, adventure.id);
     assert.equal(request.selection, selection);
     assert.equal(request.intent.kind, "ask_gm", "Redraw must ask the GM privately even in Act mode");
+    assert.equal(request.intent.source, "redraw");
     assert.match(request.intent.text, /\bredraw\b/i);
     assert.match(request.intent.text, /\bcurrent scene\b/i);
     assert.ok(!request.intent.text.includes(draft), "The composer draft must not go to the GM");
@@ -479,6 +491,7 @@ async function redrawCurrentScene(page, fixture, adventure) {
 
     fixture.acceptRedraw();
     await expect(replies).toHaveCount(attempt);
+    await expect(transcript).not.toContainText(request.intent.text);
     await expect(page.getByText("Artwork pending", { exact: true })).toBeVisible();
     await expect(button(page, "Submit")).toBeEnabled();
     await openTableMenu(page);

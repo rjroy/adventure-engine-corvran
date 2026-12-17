@@ -40,8 +40,8 @@ test.skipIf(process.platform !== "linux")("without a Narrator the same scene is 
         { name: "handoff" },
       ));
       await drain(game, script);
-      expect((await game.player.snapshot()).transcript.map(({ text }) => text)).toEqual([direct]);
-      expect(await replayedText(game)).toEqual([direct]);
+      expect((await game.player.snapshot()).transcript.map(({ text }) => text)).toEqual([enter, direct]);
+      expect(await replayedText(game)).toEqual([enter, direct]);
     } finally {
       await game.close();
     }
@@ -69,8 +69,9 @@ test.skipIf(process.platform !== "linux")("the Narrator clarifies a clue private
           narratorScope(grants, wire);
           assert.ok(context.includes(direct), "the narrator must see the committed human observation");
           assert.ok(grants.includes("ask_gm"), "the Narrator must be able to clarify a detail");
-          assert.deepEqual((await game.player.snapshot()).transcript, [], "do not expose the raw delivery in a snapshot");
-          assert.deepEqual(await replayedText(game), [], "wait for a complete account before publishing");
+          assert.deepEqual((await game.player.snapshot()).transcript.map(({ text }) => text), [enter],
+            "do not expose the raw delivery in a snapshot");
+          assert.deepEqual(await replayedText(game), [enter], "wait for a complete account before publishing");
           return { name: "ask_gm", input: { question } };
         },
         ({ context }) => {
@@ -81,15 +82,15 @@ test.skipIf(process.platform !== "linux")("the Narrator clarifies a clue private
         async ({ context, grants, wire }) => {
           narratorScope(grants, wire);
           assert.ok(context.includes(direct) && context.includes(clarification));
-          assert.deepEqual(await replayedText(game), [], "do not publish the clarification or a partial account");
+          assert.deepEqual(await replayedText(game), [enter], "do not publish the clarification or a partial account");
           return { name: "narrate", input: { text: account } };
         },
       );
       await drain(game, script);
       const snapshot = await game.player.snapshot();
       expect(snapshot.floor).toBe("human");
-      expect(snapshot.transcript.map(({ text }) => text)).toEqual([account]);
-      expect(await replayedText(game)).toEqual([account]);
+      expect(snapshot.transcript.map(({ text }) => text)).toEqual([enter, account]);
+      expect(await replayedText(game)).toEqual([enter, account]);
       expect(game.table.inspect().participants.find(({ participant }) => participant.id === "caldris")
         ?.inbox.map(({ text }) => text)).toEqual([otherObservation]);
 
@@ -124,7 +125,7 @@ test.skipIf(process.platform !== "linux")("the Narrator clarifies a clue private
       });
       await drain(game, script); // Any provider call beyond the direct GM answer fails this script.
       expect((await game.player.snapshot()).transcript.at(-1)).toMatchObject({ kind: "answer", text: factualAnswer });
-      expect(await replayedText(game)).toEqual([account, clockAccount, factualAnswer]);
+      expect(await replayedText(game)).toEqual([enter, account, examine, clockAccount, factualQuestion, factualAnswer]);
     } finally {
       await game.close();
     }
@@ -134,6 +135,7 @@ test.skipIf(process.platform !== "linux")("the Narrator clarifies a clue private
 test.skipIf(process.platform !== "linux")("reopening and retrying failed narration does not roll or adjudicate twice", async () => {
   await withFixture({ narrator: true, world: hiddenWorld, dice: true }, async (fixture) => {
     const { script } = fixture;
+    const action = "I try the stuck library door.";
     const stakes = "You may jam the library door.";
     const result = "The latch releases and the library door opens.";
     const final = "The latch yields with a click; the door swings inward.";
@@ -141,7 +143,7 @@ test.skipIf(process.platform !== "linux")("reopening and retrying failed narrati
     const game = await fixture.open();
     const { command, receipt, rolls } = await (async () => {
       try {
-        const attempt = await submit(game, "open-door", { kind: "perform_action", text: "I try the stuck library door." });
+        const attempt = await submit(game, "open-door", { kind: "perform_action", text: action });
         script.stage(() => gmTurn(
           { name: "offer_check", request: attempt.requestID, difficulty: 2, stakes },
           { name: "handoff" },
@@ -163,7 +165,7 @@ test.skipIf(process.platform !== "linux")("reopening and retrying failed narrati
             assert.equal(await game.store.readMarkdown({ kind: "world" }, { role: "gm" }), changedWorld);
             assert.ok(!(await game.store.pending()).some(({ id }) => id === accepted.requestID),
               "adjudication must be finished in storage before the Narrator starts");
-            assert.deepEqual(await replayedText(game), [stakes]);
+            assert.deepEqual(await replayedText(game), [action, stakes]);
             return new Response("private provider diagnostics", { status: 503 });
           },
         );
@@ -172,7 +174,7 @@ test.skipIf(process.platform !== "linux")("reopening and retrying failed narrati
         expect(paused.floor).toBe("paused");
         expect(paused.pauseReason).toBeTruthy();
         expect(JSON.stringify(paused)).not.toContain("private provider diagnostics");
-        expect(await replayedText(game)).toEqual([stakes]);
+        expect(await replayedText(game)).toEqual([action, stakes]);
         expect(fixture.draws()).toBe(1);
         const rolls = game.table.inspect().rolls;
         expect(rolls).toEqual([{ check: check.id, dice: [{ label: "fixture", value: 2 }] }]);
@@ -198,8 +200,8 @@ test.skipIf(process.platform !== "linux")("reopening and retrying failed narrati
       expect(fixture.draws()).toBe(1);
       expect(recovered.table.inspect().rolls).toEqual(rolls);
       expect(await recovered.store.readMarkdown({ kind: "world" }, { role: "gm" })).toBe(changedWorld);
-      expect((await recovered.player.snapshot()).transcript.map(({ text }) => text)).toEqual([stakes, final]);
-      expect(await replayedText(recovered)).toEqual([stakes, final]);
+      expect((await recovered.player.snapshot()).transcript.map(({ text }) => text)).toEqual([action, stakes, final]);
+      expect(await replayedText(recovered)).toEqual([action, stakes, final]);
     } finally {
       await recovered.close();
     }

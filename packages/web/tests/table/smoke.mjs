@@ -126,6 +126,8 @@ function fixtureProcess(socket, origin) {
     inspect: () => call("inspect"),
     answer: () => call("answer"),
     observe: () => call("observe"),
+    replayDelivery: (id) => call("replayDelivery", id),
+    finishAction: () => call("finishAction"),
     pause: (reason) => call("pause", reason),
     pauseForNarration: () => call("pauseForNarration"),
     detach: () => call("detach"),
@@ -183,6 +185,14 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
 
   const transcript = page.getByRole("region", { name: /transcript/i });
   const line = (text) => transcript.getByText(text, { exact: true });
+  async function expectPlayerEntry(text, label) {
+    await expect(line(text)).toHaveCount(1);
+    const entry = transcript.getByRole("listitem").filter({ has: page.getByText(text, { exact: true }) });
+    await expect(entry.getByText(label, { exact: true })).toBeVisible();
+    await expect(entry.getByText("Scene", { exact: true })).toHaveCount(0);
+    await expect(entry.locator("a, img")).toHaveCount(0);
+  }
+
   const message = composerMessage(page);
   const send = button(page, "Submit");
   const selector = modeSelector(page);
@@ -204,16 +214,18 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
     const { commands } = await fixture.inspect();
     const command = commands[count];
     assert.deepEqual(command, { key: receipt.key, expectedRevision: revision, intent });
-    assert.deepEqual(receipt, { version: 1, key: command.key, status: "accepted" });
+    const requestId = ["ask_gm", "say", "perform_action"].includes(intent.kind) ? `request-${command.key}` : undefined;
+    assert.deepEqual(receipt, { version: 1, key: command.key, status: "accepted", ...(requestId ? { requestId } : {}) });
     assert.ok(command.key && !keys.has(command.key), "Each new intent needs its own idempotency key");
     keys.add(command.key);
     assert.equal(commands.length, count + 1, "One gesture must submit exactly one command");
+    return receipt;
   }
   async function compose(mode, text, kind, keyboard = false) {
     await selector.selectOption({ label: mode });
     await expect(instructions).toHaveCount(0);
     await message.fill(text);
-    await submit(() => keyboard ? send.press("Enter") : send.click(), { kind, text });
+    return submit(() => keyboard ? send.press("Enter") : send.click(), { kind, text });
   }
   async function expectTurnBlocked() {
     // An empty composer is normally disabled too. Try a nonempty draft when
@@ -246,7 +258,8 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await openMenu(more);
   await expectMenuPosition(more, "above");
   await closeMenu(more);
-  await compose("Ask", scene.question, "ask_gm", true);
+  const ask = await compose("Ask", scene.question, "ask_gm", true);
+  await expectPlayerEntry(scene.question, "Ask GM · Private");
   await expect(line(scene.answer)).toHaveCount(0);
   assert.equal((await fixture.inspect()).letterTaken, false, "An accepted question must not take the letter");
 
@@ -258,6 +271,7 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   assert.equal(pending.pending, true);
   assert.equal(pending.floor, "table");
   await expect(line(scene.intro)).toHaveCount(1);
+  await expectPlayerEntry(scene.question, "Ask GM · Private");
   await expectTurnBlocked();
   await expectMoreActionsBlocked(page);
   await expect.poll(async () => (await fixture.inspect()).views.slice(beforeRefresh.length).some(
@@ -307,10 +321,22 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   await expect(line(scene.consequence)).toHaveCount(0);
   assert.equal((await fixture.inspect()).letterTaken, false, "Ask still has no action side effect after replay");
 
-  await compose("Say", scene.speech, "say");
+  const say = await compose("Say", scene.speech, "say");
+  await expectPlayerEntry(scene.speech, "Kael");
   await expect(line(scene.reply)).toBeVisible();
-  await compose("Act", scene.action, "perform_action");
+  // A newer cursor carrying the same delivery ID must advance the stream without
+  // appending a second speech entry. The following action exercises that cursor.
+  const snapshotReads = ({ requests }) => requests.filter((route) => route === "GET /player/snapshot").length;
+  const readsBeforeReplay = snapshotReads(await fixture.inspect());
+  const replayCursor = await fixture.replayDelivery(`intent-${say.key}`);
+  await expect.poll(() => frames.some(({ eventId, data }) =>
+    eventId === String(replayCursor) && JSON.parse(data).delivery?.id === `intent-${say.key}`,
+  )).toBe(true);
+  const act = await compose("Act", scene.action, "perform_action");
+  await expectPlayerEntry(scene.action, /^(?:Kael · )?Action$/);
+  await expectPlayerEntry(scene.speech, "Kael");
   await expect(line(scene.consequence)).toHaveCount(1);
+  assert.equal(snapshotReads(await fixture.inspect()), readsBeforeReplay, "A replay must not force a snapshot reload");
   assert.equal((await fixture.inspect()).letterTaken, true);
 
   const note = page.getByRole("textbox", { name: /journal|note/i });
@@ -321,6 +347,8 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
     }
   };
   await openJournal();
+  const journal = page.getByRole("complementary", { name: "Private journal" });
+  for (const text of [scene.question, scene.speech, scene.action]) await expect(journal).not.toContainText(text);
   await expect(page.getByText(scene.journal, { exact: true })).toBeVisible();
   await note.fill(scene.note);
   await submit(() => page.getByRole("button", { name: /^(save note|remember)$/i }).click(),
@@ -331,7 +359,16 @@ async function exerciseTable(page, fixture, firstPid, origin, socket) {
   const journalSnapshot = playerResponse("snapshot");
   await page.reload({ waitUntil: "domcontentloaded" });
   const refreshed = await readPlayerResponse(await journalSnapshot, 200);
-  assert.ok(refreshed.memory.includes(scene.note));
+  assert.deepEqual(refreshed.memory, [scene.journal, scene.note]);
+  const authored = [
+    { id: `intent-${ask.key}`, kind: "ask_gm", text: scene.question, request: ask.requestId, private: true },
+    { id: `intent-${say.key}`, kind: "say", text: scene.speech, request: say.requestId, speaker: "Kael" },
+    { id: `intent-${act.key}`, kind: "perform_action", text: scene.action, request: act.requestId },
+  ];
+  assert.deepEqual(refreshed.transcript.filter(({ kind }) => authored.some((entry) => entry.kind === kind)), authored);
+  await expectPlayerEntry(scene.question, "Ask GM · Private");
+  await expectPlayerEntry(scene.speech, "Kael");
+  await expectPlayerEntry(scene.action, /^(?:Kael · )?Action$/);
   await expect(line(scene.consequence)).toHaveCount(1);
   await openJournal();
   await expect(page.getByText(scene.note, { exact: true })).toBeVisible();
@@ -495,16 +532,26 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
 
   await modeSelector(page).selectOption({ label: "Act" });
   await composerMessage(page).fill(longScene.action);
+  await expect(oldest).toBeInViewport({ ratio: 0.9 });
   const [receipt] = await Promise.all([
     page.waitForResponse(`${origin}/api/player/commands`, { timeout: 15_000 }),
     button(page, "Submit").click(),
   ]);
-  await readPlayerResponse(receipt, 202);
+  const accepted = await readPlayerResponse(receipt, 202);
   assert.deepEqual(receipt.request().postDataJSON().intent, { kind: "perform_action", text: longScene.action });
+  await expect(composerMessage(page)).toHaveValue("");
+  await expect(line(longScene.action)).toBeAttached();
+  await expect(consequence).toHaveCount(0);
+  const resolving = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
+  assert.equal(resolving.transcript.at(-1).request, accepted.requestId);
+  await expect(oldest, "A matching player entry must not reveal the current turn before its result")
+    .toBeInViewport({ ratio: 0.9 });
+
+  await fixture.finishAction();
   await expect(line(scene.budgetPause)).toBeVisible();
 
   const committed = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
-  assert.equal(committed.cursor, 19);
+  assert.equal(committed.cursor, 21);
   assert.equal(committed.floor, "paused");
   assert.equal(committed.pending, true);
   assert.deepEqual(committed.transcript.at(-1), {
@@ -523,7 +570,7 @@ async function exerciseNarrativeVisibility(page, fixture, origin) {
     page.waitForResponse(snapshotUrl, { timeout: 15_000 }),
     page.reload({ waitUntil: "domcontentloaded" }),
   ]);
-  assert.equal((await readPlayerResponse(reopened, 200)).cursor, 19);
+  assert.equal((await readPlayerResponse(reopened, 200)).cursor, committed.cursor);
   await expectReadableInView(consequence, "Reopening the paused Table must show the latest observation");
   await openMenu(menu);
   await expect(resume).toBeEnabled();
@@ -616,8 +663,6 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   assert.equal(initial.floor, "human");
   assert.equal(initial.pending, false);
   await expect(entries).toHaveCount(initial.transcript.length);
-  const visibleHistory = await entries.allTextContents();
-
   await openMenu(menu);
   await expectMenuPosition(menu, "below");
   await expect(pause, "UI-01: playback controls belong to the Table menu in the header").toBeEnabled();
@@ -649,11 +694,15 @@ async function exercisePauseFromComposer(page, fixture, origin) {
   await expectReadableInView(page.getByText(scene.transientPause, { exact: true }),
     "UI-01: retry guidance must be readable without scrolling");
   await expectReadableInView(menu, "UI-01: the Table menu must be in view without scrolling");
-  await expect(entries).toHaveText(visibleHistory);
+  await expect(entries).toHaveCount(initial.transcript.length + 1);
+  await expect(entries.last()).toContainText(question);
 
   const paused = await readPlayerResponse(await page.request.get(snapshotUrl), 200);
   assert.equal(paused.floor, "paused");
-  assert.deepEqual(paused.transcript, initial.transcript);
+  assert.deepEqual(paused.transcript.slice(0, -1), initial.transcript);
+  assert.equal(paused.transcript.at(-1).kind, "ask_gm");
+  assert.equal(paused.transcript.at(-1).text, question);
+  assert.equal(paused.transcript.at(-1).private, true);
   await openMenu(menu);
   await expect(resume).toBeEnabled();
   await expectReadableInView(resume, "UI-01: Resume must be in view after opening the Table menu");

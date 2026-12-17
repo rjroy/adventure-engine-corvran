@@ -3,11 +3,11 @@ import { createServer } from "node:http";
 
 export const scene = {
   intro: "A letter lies on the table.",
-  question: "Could I take it?",
+  question: "Could I take **the letter**?",
   answer: "Yes. The letter is still on the table.",
-  speech: "Miriam, watch the door.",
+  speech: "Miriam, watch [the door](/door).",
   reply: "Miriam nods.",
-  action: "I take the letter.",
+  action: "I take the letter marked ![seal](/seal.png).",
   consequence: "You take the letter.",
   waited: "Miriam listens at the door while you wait.",
   continued: "Footsteps pass the door and fade.",
@@ -65,9 +65,10 @@ export const forbidden = ["hidden-caldris", ...journals.get("hidden-caldris"), g
 export async function startPlayerFixture(socketPath, origin, {
   restored, pauseAfterAct, pausedSave, longHistory = pauseAfterAct || pausedSave,
 } = {}) {
-  /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerEvent} PlayerEvent */
-  /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerCommand} PlayerCommand */
-  /** @typedef {import("../../../backend/tests/player-api/contract.ts").PlayerSnapshot} PlayerSnapshot */
+  /** @typedef {import("@corvran/shared").PlayerEvent} PlayerEvent */
+  /** @typedef {import("@corvran/shared").PlayerCommand} PlayerCommand */
+  /** @typedef {import("@corvran/shared").PlayerSnapshot} PlayerSnapshot */
+  /** @typedef {import("@corvran/shared").PlayerDelivery} PlayerDelivery */
   /** @type {PlayerSnapshot["transcript"]} */
   const history = longHistory
     ? longScene.history.map((text, index) => ({ id: `history-${index + 1}`, kind: "observation", text }))
@@ -93,6 +94,7 @@ export async function startPlayerFixture(socketPath, origin, {
   const commands = restored?.commands ?? [];
   const receipts = new Map(restored?.receipts);
   let letterTaken = restored?.letterTaken ?? false;
+  let pendingActionRequest;
   let repauseOnResume = false;
   let eventsUnavailable = false;
 
@@ -116,11 +118,15 @@ export async function startPlayerFixture(socketPath, origin, {
     });
   }
 
-  function deliver(id, kind, text, liveRequest) {
-    const delivery = { id, kind, text };
+  /** @param {PlayerDelivery} delivery */
+  function deliverEntry(delivery, liveRequest) {
     snapshot = { ...snapshot, transcript: [...snapshot.transcript, delivery] };
     publish({ kind: "delivery", delivery: liveRequest ? { ...delivery, request: liveRequest } : delivery });
     return snapshot.cursor;
+  }
+
+  function deliver(id, kind, text, liveRequest) {
+    return deliverEntry({ id, kind, text }, liveRequest);
   }
 
   function json(response, status, body) {
@@ -142,19 +148,15 @@ export async function startPlayerFixture(socketPath, origin, {
     if (expectedRevision !== snapshot.sceneRevision) {
       return error(response, 409, "command_conflict", "The scene has changed.");
     }
-    const requestId = pauseAfterAct && intent.kind === "perform_action" ? `request-${key}` : undefined;
+    const textIntent = intent.kind === "say" || intent.kind === "perform_action" || intent.kind === "ask_gm";
+    const requestId = textIntent ? `request-${key}` : undefined;
     const dispatch = {
       ask_gm: () => updateState({ floor: "table", pending: true }),
       say: () => deliver("reply", "observation", scene.reply),
       perform_action: () => {
         if (pauseAfterAct) {
-          deliver("stairwell", "observation", longScene.consequence, requestId);
-          updateState({
-            sceneRevision: snapshot.sceneRevision + 1,
-            floor: "paused",
-            pending: true,
-            pauseReason: scene.budgetPause,
-          });
+          pendingActionRequest = requestId;
+          updateState({ floor: "table", pending: true });
           return;
         }
         letterTaken = true;
@@ -197,6 +199,13 @@ export async function startPlayerFixture(socketPath, origin, {
     const receipt = { version: 1, key, status: "accepted", ...(requestId ? { requestId } : {}) };
     receipts.set(key, receipt);
     json(response, 202, receipt);
+    if (textIntent && !(intent.kind === "ask_gm" && intent.source === "redraw")) {
+      deliverEntry({
+        id: `intent-${key}`, kind: intent.kind, text: intent.text, request: requestId,
+        ...(intent.kind === "say" ? { speaker: snapshot.character.name } : {}),
+        ...(intent.kind === "ask_gm" ? { private: true } : {}),
+      });
+    }
     dispatch[intent.kind]();
   }
 
@@ -254,6 +263,23 @@ export async function startPlayerFixture(socketPath, origin, {
   return {
     inspect: () => ({ commands, requests, views, cursor: snapshot.cursor, letterTaken }),
     checkpoint: () => ({ snapshot, events, commands, receipts: [...receipts], letterTaken }),
+    replayDelivery(id) {
+      const delivery = snapshot.transcript.find((entry) => entry.id === id);
+      if (!delivery) throw new Error(`Cannot replay missing delivery ${id}`);
+      publish({ kind: "delivery", delivery });
+      return snapshot.cursor;
+    },
+    finishAction() {
+      if (!pendingActionRequest) throw new Error("No delayed action to finish");
+      deliver("stairwell", "observation", longScene.consequence, pendingActionRequest);
+      pendingActionRequest = undefined;
+      updateState({
+        sceneRevision: snapshot.sceneRevision + 1,
+        floor: "paused",
+        pending: true,
+        pauseReason: scene.budgetPause,
+      });
+    },
     answer: () => deliver("answer", "answer", scene.answer),
     observe: () => deliver("candle", "observation", longScene.passiveObservation),
     pause: (pauseReason) => updateState({ floor: "paused", pending: true, pauseReason }),

@@ -11,6 +11,8 @@ process.on("message", async ({ action, argument }) => {
       case "inspect":
       case "answer":
       case "observe":
+      case "replayDelivery":
+      case "finishAction":
       case "pause":
       case "pauseForNarration":
       case "detach":

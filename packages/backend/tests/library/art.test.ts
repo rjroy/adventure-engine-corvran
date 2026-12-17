@@ -564,6 +564,7 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
       path, snapshot, command, artStyle: selected.adventure.artStyle,
       async turn(key: string, calls: GmBatch, options: {
         kind?: "perform_action" | "ask_gm";
+        source?: "redraw";
         text?: string;
         followup?: readonly GmScript[];
         witness?: readonly WitnessScript[];
@@ -574,7 +575,10 @@ async function playingFixture(root: string, env: ReturnType<typeof fixtureEnviro
         const text = options.text ?? key;
         gmScript.push({ text, calls }, ...(options.followup ?? []));
         witnessScript.push(...(options.witness ?? []));
-        const input = { key, expectedRevision: before.sceneRevision, intent: { kind: options.kind ?? "perform_action", text } };
+        const intent = options.kind === "ask_gm"
+          ? { kind: options.kind, text, ...(options.source ? { source: options.source } : {}) }
+          : { kind: "perform_action", text } as const;
+        const input = { key, expectedRevision: before.sceneRevision, intent };
         const receipt = await command(input);
         assert.ok(receipt.requestId);
         const after = await eventually(async () => {
@@ -794,7 +798,7 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
       const initial = await optIn(table);
       const baseline = await calls(root);
       const player = await table.open();
-      const opts = { kind: "ask_gm", text: redrawQuestion } as const;
+      const opts = { kind: "ask_gm", text: redrawQuestion, source: "redraw" } as const;
       assert.ok(redrawBrief.length > 600 && redrawBrief.length <= 2400, "A redraw must exercise the dedicated brief allowance");
       const redraw: GmBatch = (request, input) => {
         assert.match(input, /\bupdate_scene_art\b/, "Enabled human questions must offer the GM the optional art action");
@@ -940,7 +944,7 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
         ],
       });
       assert.equal(after.floor, "human", after.pauseReason);
-      assert.deepEqual(after.transcript.slice(before.transcript.length).map(({ text }) => text), [publicObservation]);
+      assert.deepEqual(after.transcript.slice(before.transcript.length).map(({ text }) => text), ["Look toward Witness", publicObservation]);
       assert.deepEqual(await table.art(), initial);
       await assertAttempts(root, 1);
 
@@ -954,7 +958,7 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
       }, { kind: "ask_gm", text: redrawQuestion });
       assert.equal(human.after.floor, "human", human.after.pauseReason);
       assert.equal(human.after.sceneRevision, after.sceneRevision);
-      assert.deepEqual(human.after.transcript.slice(after.transcript.length).map(({ text }) => text), [redrawAnswer]);
+      assert.deepEqual(human.after.transcript.slice(after.transcript.length).map(({ text }) => text), [redrawQuestion, redrawAnswer]);
       await eventually(table.art, (art) => art.status === "ready" && art.version !== initial.version, "human redraw");
       await table.stop();
       const [, rendered] = await assertAttempts(root, 2);
@@ -984,7 +988,9 @@ if (import.meta.main && process.argv[2] === "--fake-codex") {
         assert.equal(after.sceneRevision, before.sceneRevision);
         if (mode === "rejected answer") {
           assert.equal(after.floor, "paused");
-          assert.deepEqual(after.transcript, before.transcript, "A rolled-back answer must not authorize artwork");
+          assert.deepEqual(after.transcript.slice(0, -1), before.transcript);
+          assert.deepEqual(after.transcript.slice(before.transcript.length).map(({ kind, text }) => ({ kind, text })),
+            [{ kind: "ask_gm", text: redrawQuestion }], "Only the accepted question survives a rolled-back answer");
         } else {
           assert.equal(after.floor, "human", after.pauseReason);
           assert.equal(after.transcript.at(-1)?.text, redrawAnswer);
