@@ -1,4 +1,4 @@
-import { test } from "bun:test";
+import { spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,14 +82,43 @@ async function atPlayerBoundary(player: Game["player"], after: number) {
   assert.fail("the Game pump never reached a player boundary");
 }
 
-function unfinished(proposal: Response, onCancel: () => void) {
+function unfinished(proposal: Response, onCancel: () => void, onStall?: () => void) {
   return new Response(new ReadableStream<Uint8Array>({
     async start(controller) {
       const bytes = await proposal.text();
       controller.enqueue(new TextEncoder().encode(bytes.slice(0, bytes.indexOf("data: [DONE]"))));
     },
+    pull: onStall,
     cancel: onCancel,
   }), { headers: proposal.headers });
+}
+
+async function withActivationDeadline(budgetMs: number, run: (expire: () => void) => Promise<void>) {
+  const schedule = globalThis.setTimeout;
+  let fire: (() => void) | undefined;
+  let expired = false;
+  // Leave worker and transport timers alone. Drive the Table's real timeout
+  // callback only after the provider starts to stall, not during worker boot.
+  using deadline = spyOn(globalThis, "setTimeout").mockImplementation(new Proxy(schedule, {
+    apply(target, _receiver, args: Parameters<typeof setTimeout>) {
+      const [callback, delay] = args;
+      const timer = target(...args);
+      if (delay === budgetMs && typeof callback === "function") {
+        fire = () => {
+          clearTimeout(timer);
+          Reflect.apply(callback, timer, args.slice(2));
+        };
+      }
+      return timer;
+    },
+  }));
+  await run(() => {
+    if (expired) return;
+    assert.ok(fire, "the Table must arm its deadline before the provider stalls");
+    expired = true;
+    fire();
+  });
+  assert.ok(expired, "the scripted stall must expire the Table deadline");
 }
 
 function turnContext(input: string) {
@@ -1258,14 +1287,22 @@ linuxTest("TURN-RESOLUTION: manual pause preserves an unfinished final activatio
 linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Resume without redrawing", () =>
   adventure(async (root) => {
     const cast = scriptedProvider();
-    const resolutionBudgetMs = 1_500;
+    const budgetMs = 20_001;
     const world = "A map lies just inside the cabinet.";
     const read = { name: "read_world" } as const;
+    const timedOutAttempts: number[] = [];
     let draws = 0;
-    const settings = {
+    const settings: FixtureOptions = {
       ...await diceSystem(root, () => { draws++; return 0.5; }),
-      world, elapsedBudgetMs: 2_500, resolutionBudgetMs,
+      world, elapsedBudgetMs: budgetMs, resolutionBudgetMs: budgetMs,
+      onActivation: ({ resolution }) => {
+        if (resolution?.outcome === "timed_out") timedOutAttempts.push(resolution.attempt);
+      },
     };
+    function timeoutGmTurn(table: GameTable, script: (tool: string, input: string, expire: () => void) => Response) {
+      return withActivationDeadline(budgetMs, (expire) =>
+        cast.turn(table, "gm", (tool, input) => script(tool, input, expire)));
+    }
     const source = z.object({
       request: z.object({ id: z.string() }),
       results: z.array(z.object({ call: z.object({ name: z.string() }), result: z.unknown() })),
@@ -1282,12 +1319,12 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
     const scene = "The cabinet opens and you see the map.";
     let attempts = 0;
     function nextAttempt(check: string, acceptance: string, roll: Roll) {
-      return (tool: string, input: string) => {
+      return (tool: string, input: string, expire: () => void) => {
         assert.equal(tool, "gm_turn");
-        resolutionGuidance(input, resolutionBudgetMs);
+        resolutionGuidance(input, budgetMs);
         assertCarriedResults(input, acceptance, roll);
         attempts++;
-        return unfinished(completion("gm_turn", [{ name: "roll_check", id: check }]), () => {});
+        return unfinished(completion("gm_turn", [{ name: "roll_check", id: check }]), () => {}, expire);
       };
     }
 
@@ -1298,14 +1335,14 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       assert.deepEqual(transcript.map(({ kind }) => kind), ["perform_action", "check_offer"],
         "the check offer belongs to the preceding player action; check acceptance is not a transcript entry");
       let calls = 0;
-      await cast.turn(table, "gm", (tool, input) => {
+      await timeoutGmTurn(table, (tool, input, expire) => {
         assert.equal(tool, "gm_turn");
         assert.equal(source.parse(turnContext(input)).request.id, acceptance);
         if (++calls === 1) return completion(tool, [read, { name: "roll_check", id: check }]);
         assert.equal(calls, 2);
         return unfinished(completion(tool, [{
           name: "adjudicate", request: acceptance, observations: [{ to: "kael", text: "Unfinished proposal" }],
-        }]), () => {});
+        }]), () => {}, expire);
       });
       const [roll] = table.inspect().rolls;
       assert.ok(roll);
@@ -1313,8 +1350,9 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       assert.equal(journal.length, 1);
       assert.equal(draws, 2);
       assert.equal((await player.snapshot()).floor, "table");
-      await cast.turn(table, "gm", nextAttempt(check, acceptance, roll));
+      await timeoutGmTurn(table, nextAttempt(check, acceptance, roll));
       assert.equal(attempts, 1);
+      assert.deepEqual(timedOutAttempts, [1]);
       assert.deepEqual((await player.snapshot()).transcript, transcript);
       assert.equal((await player.snapshot()).floor, "table", "one failed attempt must not require Resume");
       assert.equal((await playerCommand(player, "skip-original-action", { kind: "wait" })).status, "conflict");
@@ -1325,11 +1363,12 @@ linuxTest("TURN-RESOLUTION: three timeouts survive reopen and require manual Res
       assert.equal((await player.snapshot()).floor, "table");
       assert.deepEqual(await store.operations(saved.acceptance), saved.journal);
       const attempt = nextAttempt(saved.check, saved.acceptance, saved.roll);
-      await cast.turn(table, "gm", attempt);
+      await timeoutGmTurn(table, attempt);
       assert.equal(attempts, 2);
       assert.equal((await player.snapshot()).floor, "table");
-      await cast.turn(table, "gm", attempt);
+      await timeoutGmTurn(table, attempt);
       assert.equal(attempts, 3);
+      assert.deepEqual(timedOutAttempts, [1, 2, 3]);
       const paused = await player.snapshot();
       assert.equal(paused.floor, "paused");
       assert.match(paused.pauseReason ?? "", /\b(?:finish|resolve|complete|resolution)\b/i);
