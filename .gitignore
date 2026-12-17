@@ -38,6 +38,9 @@ adventures/*
 *.local.json
 *.local.md
 
+# lore local
+.lore/local/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
@@ -45,3 +48,4 @@ adventures/*
 .beads/proxieddb/
 /.lore/local/
 .slim/deepwork/
+
