@@ -1,6 +1,8 @@
 # Play the Table
 
-You need Linux, Bun, and Node.js 20.9+. To play or chat in Session Zero, keep OpenCode 2.5.1 running and signed in, with a tool-capable subscription model set as its default. No provider URL or API key is needed.
+You need Linux with glibc and an accessible `/proc`, Bun, and Node.js 20.9+. Use a host without `/etc/opencode` and a checkout without dotenv files.
+
+To play or chat in Session Zero, keep OpenCode 2.5.1 running and signed in, with a tool-capable subscription model set as its default. No provider URL or API key is needed.
 
 From the project directory:
 
@@ -64,7 +66,7 @@ Artwork is off by default. Before opting in, make sure the local Codex CLI (`cod
 
 Select **Generate scene artwork** when reviewing a new adventure, or enable it later in **Artwork settings** and select **Save artwork settings**. You can add an **Art style** note. The initial illustration and later artwork can use your ChatGPT subscription allowance.
 
-With artwork enabled, select **Redraw scene** beside the artwork status to ask the GM privately for a fresh illustration of the current scene. You can redraw on your turn when no check needs a response and no artwork is pending. Redrawing leaves your draft and selected mode unchanged and does not advance the story.
+With artwork enabled, open the **Table menu** and select **Redraw scene** to ask the GM privately for a fresh illustration of the current scene. You can redraw on your turn when no check needs a response and no artwork is pending. Redrawing leaves your draft and selected mode unchanged and does not advance the story.
 
 Use **Ask** instead if you want to give direction, such as “Could you redraw this room from the doorway?” The GM can write a separate visual brief. After the GM's answer appears, the Table sends Codex only that brief and the saved style, not your private message, the answer, or the transcript. Redraws work with a separate Narrator. A new request can redraw the same scene; replaying a turn does not.
 
