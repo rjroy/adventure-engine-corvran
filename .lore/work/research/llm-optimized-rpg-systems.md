@@ -506,5 +506,5 @@ EN World forum discussions consistently identify social encounters and NPC conve
 - [The Alexandrian: Blades Progress Clocks](https://thealexandrian.net/wordpress/40424/roleplaying-games/blades-in-the-dark-progress-clocks)
 
 ### Prior project research
-- `.lore/research/llm-integration-notes-daggerheart.md` - keyword constraint framework
-- `.lore/research/ttrpg-gm-reference-guide.md` - system-agnostic GM principles
+- `.lore/work/research/llm-integration-notes-daggerheart.md` - keyword constraint framework
+- `.lore/work/research/ttrpg-gm-reference-guide.md` - system-agnostic GM principles

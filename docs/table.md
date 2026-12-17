@@ -54,7 +54,15 @@ The bundled sample has no Narrator. To use one in a fresh custom adventure, add 
 {"id":"narrator","name":"Narrator","role":"narrator","controller":"agent"}
 ```
 
-Use a new `adventureID` and a separate empty `adventureRoot`. Do not change the roster of an existing save or edit the bundled example to change the default. For a direct, single-config daemon launch, set `TABLE_CONFIG_PATH` to the custom config and leave `TABLE_LIBRARY_ROOT` unset. `./play` uses the library profile described above.
+Use a new `adventureID` and a separate empty `adventureRoot`. Do not change the roster of an existing save or edit the bundled example to change the default.
+
+For a direct, single-config daemon launch (`bun run daemon`), leave `TABLE_LIBRARY_ROOT` unset and set:
+
+- `TABLE_CONFIG_PATH` to the custom config file.
+- `TABLE_SOCKET_PATH` to an absolute socket path in an existing private directory owned by the daemon user (mode `0700`).
+- `TABLE_BROWSER_ORIGIN` to the exact loopback origin of your web client, such as `http://127.0.0.1:3000`, without a trailing slash.
+
+`./play` uses the library profile described above instead.
 
 The Narrator formats observations meant for the human after the GM commits. It can ask the GM to clarify the committed scene; the GM can only answer or refuse. Factual answers and check offers still come directly from the GM. If narration fails, **Resume** retries it and **Use GM response** publishes the GM's original observations. Neither re-adjudicates the turn.
 
@@ -121,7 +129,7 @@ A version 1 package declares a stable `id`, optional `name` and `description` fo
 
 `create` checks the opening turn without calling a model. When the native model is unknown, creation does not require the OpenCode service. The offline preview keeps its 65,536-token context allowance; actual model limits apply only once a model is selected for play. If the preview does not fit, `create` returns `413` without publishing a save or clearing the draft.
 
-Successful library calls return HTTP `200`; errors use `{error: string}` with safe messages. Writes have an 85-second daemon deadline and 90-second proxy and browser deadlines. A timeout does not prove a write was rejected; check the library before retrying.
+Successful library calls normally return HTTP `200`. A conditional artwork request with a matching `If-None-Match` can return `304 Not Modified` with no body. Errors use `{error: string}` with safe messages. Writes have an 85-second daemon deadline and 90-second proxy and browser deadlines. A timeout does not prove a write was rejected; check the library before retrying.
 
 ## Player transport
 

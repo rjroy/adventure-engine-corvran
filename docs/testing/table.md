@@ -2,6 +2,8 @@
 
 Run from the repository root on Linux with glibc, an accessible `/proc`, and a writable OS temporary directory for test fixtures (`TMPDIR` if set, normally `/tmp` on Linux). If you set `TMPDIR`, use a short path so tests that put Unix sockets in their scratch directories can stay within Linux's 107-byte socket path limit. Install the locked workspace dependencies with `bun install --frozen-lockfile`; the OpenCode client, SDK, and plugin are pinned to 2.5.1. Tests that load the SDK in isolation need a host without `/etc/opencode`. See [startup tests](startup.md) for the `./setup` and `./play` checks and [Table internals](../table.md) for the library and wire contracts.
 
+The daemon and service-discovery fixtures use `/tmp/opencode` when available and fall back to `/tmp`, independently of `TMPDIR`. Make sure the selected directory is writable.
+
 ## Scripted Table and system packages
 
 ```sh
@@ -47,6 +49,8 @@ The [player API transport tests](../../packages/backend/tests/player-api/player-
 
 The [daemon launcher tests](../../packages/backend/tests/launcher/table-daemon.test.ts) make real HTTP requests over the daemon's private Unix socket. With `TABLE_OFFLINE=1` they test host and origin restrictions, socket permissions, second-launch rejection, and stale socket reclaim after `SIGKILL`. That mode uses a fresh temporary save per launch. A separate `CORVRAN_TEST_FIXTURE=1` case keeps a disposable save across a relaunch and checks that the private journal survives without a provider. Use the fixture flag only in tests under an isolated, disposable profile. The [missing service test](../../packages/backend/tests/launcher/opencode-service.test.ts) checks that a direct, single-config launch fails with OpenCode guidance, not a request for provider credentials, when no managed service is available.
 
+Three additional service-discovery tests require Bubblewrap at `/usr/bin/bwrap`. They check an unresponsive service, a non-loopback registration, and a redirect from the health endpoint. They skip when the binary is absent.
+
 ### Synthetic OpenCode login
 
 This is part of the launcher suite. To run it alone:
@@ -55,7 +59,7 @@ This is part of the launcher suite. To run it alone:
 bun test packages/backend/tests/launcher/opencode-login.test.ts
 ```
 
-The [login test](../../packages/backend/tests/launcher/opencode-login.test.ts) seeds synthetic OAuth credentials in a disposable OpenCode SDK database and publishes a test-owned loopback service for discovery. It exercises the daemon's normal login and default-model path through one real Table turn with a scripted response. It checks that the configured default and saved credential are used without leaking credential canaries. No real login, token exchange, or model call is made.
+The [login test](../../packages/backend/tests/launcher/opencode-login.test.ts) seeds synthetic OAuth credentials in a disposable OpenCode SDK database and publishes a test-owned loopback service for discovery. Scripted responses exercise gameplay with three model configurations: ample output with a separate input limit, limited output, and a tight shared context window. The limited-output case also covers Session Zero. The test checks that the daemon uses the configured default model and saved credential without leaking credential canaries. No real login, token exchange, or model call is made.
 
 The test needs working Bubblewrap at `/usr/bin/bwrap` with network and PID namespace support. It skips on non-Linux hosts, when that binary is absent, or when `/etc/opencode` exists. Let the test start its own sandbox and service; no manual flags or credentials are needed.
 
@@ -79,6 +83,8 @@ node packages/web/tests/library/smoke.mjs
 The [library smoke](../../packages/web/tests/library/smoke.mjs) runs Chromium against Next and a scripted library socket. It checks Continue and reload, mobile Session Zero and draft review in a fresh browser context, gameplay while artwork is pending, and fetching the ready image. It checks browser and proxy behavior, not daemon persistence or image generation.
 
 ### Browser against a scripted socket
+
+Unset `TABLE_PUBLIC_ORIGIN` and make sure web dotenv files do not define it. Otherwise Next can reject the smoke's loopback requests with `403` or `503`.
 
 ```sh
 node packages/web/tests/table/smoke.mjs

@@ -26,12 +26,18 @@ The harness creates a private directory under the OS temporary directory
 (`TMPDIR` if set, normally `/tmp` on Linux) for the checkout, `HOME`, XDG
 directories, and the child processes' `TMPDIR`. If you set `TMPDIR`, use a
 writable, short path so tests that put Unix sockets in their scratch directories
-can stay within Linux's 107-byte socket path limit. The harness sets
+can stay within Linux's 107-byte socket path limit. Play creates its socket
+directory under `/tmp` regardless of `TMPDIR`, so `/tmp` must also be writable.
+The harness sets
 `CORVRAN_TEST_FIXTURE=1` to save under `$XDG_DATA_HOME/corvran-table/library-fixture/`
 without a live model and `TABLE_NO_BROWSER=1` to skip opening a browser. Use
 the fixture flag only in tests under an isolated, disposable profile, never
-in your normal OpenCode or Table profile. Proxy-aware external connections
-are blocked and counted as smoke failures.
+in your normal OpenCode or Table profile.
+
+The harness blocks and counts requests that reach its deny proxy as smoke
+failures. Setup passes the proxy settings to dependency installation, but not
+to the build. Play does not pass them to its children. The smoke does not
+isolate all processes from the network.
 
 ## Play environment test
 
