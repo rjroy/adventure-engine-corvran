@@ -5,18 +5,14 @@ status: draft
 tags: [collaborative-storytelling, character-agency, perspective, memory, narration]
 related:
   - .lore/work/brainstorm/the-table.md
-  - .lore/work/intents/world-engine-perspective-agents.md
   - .lore/vision.md
-  - .lore/work/intents/adventure-file-structure.md
-  - .lore/work/intents/rpg-system-plugin.md
-  - .lore/work/retros/2026-05-pi-agent-migration.md
 ---
 
 # The Table: Independent Participants in a Shared Fiction
 
 **Miriam can suspect Kael is lying, tell nobody, and act on that suspicion weeks later. The GM can be as surprised as Kael.** Corvran should make that possible without requiring the GM to invent Miriam's suspicion, approve it, or remember it for her.
 
-This specification replaces [World Engine and Perspective Agents](world-engine-perspective-agents.md). It clarifies the original intent: give characters independent agency in a shared story. Limiting what they know is one means to that end. The earlier proposal gave the GM access to their private assessments and authority over their beliefs. Those responsibilities belong to the characters themselves.
+The goal is to give characters independent agency in a shared story. Limiting what they know is one means to that end. Each character owns their private assessments and beliefs.
 
 ## The people at the table
 

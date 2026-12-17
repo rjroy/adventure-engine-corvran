@@ -5,13 +5,9 @@ status: draft
 tags: [collaborative-storytelling, character-agency, perspective, memory, narration]
 related:
   - .lore/vision.md
-  - .lore/work/brainstorm/world-engine-perspective-agents.md
-  - .lore/work/intents/world-engine-perspective-agents.md
 ---
 
 # The Table: An Agent-Based Architecture for Collaborative Storytelling
-
-This is a clarification of Corvran's original intent. The earlier [brainstorm](world-engine-perspective-agents.md) and [specification](../intents/world-engine-perspective-agents.md) captured the problem of an omniscient GM, but missed part of what independent participation means.
 
 **Miriam should be able to surprise the GM.** She can misunderstand Kael, keep her suspicions to herself, and act on them three sessions later. The GM doesn't need to invent the misunderstanding, approve it, or even know it exists.
 

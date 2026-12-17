@@ -3,7 +3,7 @@ title: Adventure memory and agentic legacy import
 date: 2026-12-14
 status: draft
 tags: [memory, legacy-import, retrieval, privacy, compaction]
-related: [.lore/work/intents/the-table.md, .lore/work/intents/compaction-system.md]
+related: [.lore/work/intents/the-table.md]
 ---
 
 # Adventure memory and agentic legacy import
