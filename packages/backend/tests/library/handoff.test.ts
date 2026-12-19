@@ -142,7 +142,7 @@ function playerPath(route: "snapshot" | "commands", { adventure, selection }: Li
   return `/player/${route}?${new URLSearchParams({ adventure: adventure.id, selection })}`;
 }
 
-async function json<T>(response: Response, schema: z.ZodType<T, z.ZodTypeDef, unknown>, status = 200): Promise<T> {
+async function json<T>(response: Response, schema: z.ZodType<T>, status = 200): Promise<T> {
   const data = await response.text();
   assert.equal(response.status, status, data);
   const payload: unknown = JSON.parse(data);

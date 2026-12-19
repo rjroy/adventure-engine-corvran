@@ -58,7 +58,7 @@ export const PlayerStateSchema = z.object({
   pending: z.boolean(),
   pauseReason: z.string().optional(),
   canSkipNarration: z.boolean().optional(),
-  narrationId: z.string().uuid().optional(),
+  narrationId: z.guid().optional(),
   memory: z.array(z.string()).readonly(),
   // Only the unanswered check for this human, not the Table's check records.
   activeCheck: z.object({ id: z.string(), difficulty: z.number().finite().optional() }).optional(),

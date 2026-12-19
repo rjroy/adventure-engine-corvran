@@ -6,7 +6,7 @@ import { rolePrompt, roleResult } from "./role-protocol";
 export const pluginID = "corvran-role";
 export const nativeModel = /^[\w.:-]+(?:\/[\w.:-]+)+$/;
 export const nativeGenerationTimeoutMs = 3 * 60_000;
-const ticket = z.strictObject({ nonce: z.string().uuid() });
+const ticket = z.strictObject({ nonce: z.guid() });
 const usage = {
   tokens: z.number().int().positive().safe(),
   output: z.number().int().nonnegative().safe(),

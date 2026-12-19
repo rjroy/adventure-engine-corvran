@@ -7,13 +7,15 @@ import { LaunchError, type LaunchConfig } from "../launcher/config";
 import { lockAdventure } from "../storage/files";
 
 const summary = LibraryAdventureSchema.omit({ art: true });
+// Stored IDs retain the GUID format accepted by the original catalog schema.
+const storedID = z.guid();
 export type Summary = z.infer<typeof summary>;
 const catalog = z.object({
   version: z.literal(1),
   profileID: summary.shape.id.nullable(),
   adventures: z.array(summary),
   draft: LibraryDraftSchema.nullable(),
-  chatKeys: z.array(z.string().uuid()).max(100),
+  chatKeys: z.array(storedID).max(100),
 }).strict().refine(({ draft, chatKeys }) =>
   (draft?.revision ?? 0) === chatKeys.length && (draft?.messages.length ?? 0) === chatKeys.length * 2
   && new Set(chatKeys).size === chatKeys.length);
@@ -101,7 +103,7 @@ export async function openSaves(config: LaunchConfig) {
         if (entry.character !== seed.character || entry.system !== seed.system) {
           throw new LaunchError("The library config does not match the saved adventure");
         }
-      } else if (!z.string().uuid().safeParse(entry.id).success) {
+      } else if (!storedID.safeParse(entry.id).success) {
         throw new LaunchError("Missing library profile adventure");
       }
     }
@@ -134,7 +136,7 @@ export async function openSaves(config: LaunchConfig) {
     }
 
     async function publish(id: string, contents: Scenario, next: CatalogData, signal: AbortSignal) {
-      z.string().uuid().parse(id);
+      storedID.parse(id);
       signal.throwIfAborted();
       if (!checkPrivate(saves, true)) {
         await mkdir(saves, { mode: 0o700 });
@@ -185,7 +187,7 @@ export async function openSaves(config: LaunchConfig) {
         if (!checkPrivate(path, true)) throw new LaunchError("Missing library profile save");
         return { root: path, game: config.game };
       }
-      const path = join(saves, z.string().uuid().parse(entry.id));
+      const path = join(saves, storedID.parse(entry.id));
       if (!checkPrivate(saves, true) || !checkPrivate(path, true)) throw new LaunchError("Missing save");
       const contents = scenario.parse(await readJSON(join(path, "scenario.json")));
       return { root: path, game: newGame(entry, contents, config.game.packageDirectories) };
