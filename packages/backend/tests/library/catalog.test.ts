@@ -119,7 +119,7 @@ function assertPrivate(response: SocketResponse, extra: readonly string[] = [], 
 }
 
 function json<T>(
-  response: SocketResponse, schema: z.ZodType<T, z.ZodTypeDef, unknown>, expectedStatus = 200,
+  response: SocketResponse, schema: z.ZodType<T>, expectedStatus = 200,
 ): T {
   assert.equal(response.status, expectedStatus, response.body);
   const value: unknown = JSON.parse(response.body);

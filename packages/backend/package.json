@@ -8,7 +8,7 @@
     "@opencode/plugin": "2.5.1",
     "@opencode/sdk": "2.5.1",
     "hono": "^4.6.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "scripts": {
     "lint": "eslint src/"
@@ -19,6 +19,6 @@
     "eslint": "^9.17.0",
     "prettier": "^3.4.2",
     "typescript": "^5.7.0",
-    "typescript-eslint": "^8.18.2"
+    "typescript-eslint": "^8.76.0"
   }
 }

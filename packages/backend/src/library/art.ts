@@ -13,7 +13,7 @@ const stateSchema = z.object({
   enabled: z.boolean(),
   status: z.enum(["off", "idle", "pending", "ready", "failed"]),
   style: z.string().max(240),
-  illustration: z.object({ version: z.string().uuid(), digest }).nullable(),
+  illustration: z.object({ version: z.guid(), digest }).nullable(),
   lastScene: digest.nullable(),
 }).strict();
 type Saved = z.infer<typeof stateSchema>;
@@ -240,7 +240,7 @@ export function createArtwork(root: string) {
     },
 
     async image(id: string, version: string, ifNoneMatch: string | null = null): Promise<Response> {
-      if (!idPattern.test(id) || !z.string().uuid().safeParse(version).success) return unavailable();
+      if (!idPattern.test(id) || !z.guid().safeParse(version).success) return unavailable();
       const lane = getLane(id);
       return serial(lane, async () => {
         try {

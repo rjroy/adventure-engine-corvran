@@ -21,7 +21,7 @@ export const LibraryArtSchema = z.object({
 
 export const LibraryAdventureSchema = z.object({
   id: adventureId, title: label, system: id, character: z.string().min(1), artStyle,
-  lastPlayed: z.string().datetime().nullable(), art: LibraryArtSchema,
+  lastPlayed: z.union([z.iso.datetime(), z.iso.datetime({ precision: -1 })]).nullable(), art: LibraryArtSchema,
 }).strict();
 
 export const LibrarySystemSchema = z.object({
@@ -48,7 +48,7 @@ const description = z.string().trim().min(1).max(libraryDescriptionLimit);
 export const LibraryCommandSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("begin"), system: id }).strict(),
   z.object({
-    kind: z.literal("chat"), ...editing, message: z.string().trim().min(1).max(1600), key: z.string().uuid(),
+    kind: z.literal("chat"), ...editing, message: z.string().trim().min(1).max(1600), key: z.guid(),
   }).strict(),
   z.object({ kind: z.literal("discard"), ...editing }).strict(),
   z.object({
@@ -59,7 +59,7 @@ export const LibraryCommandSchema = z.discriminatedUnion("kind", [
 ]);
 
 export const LibraryOpenSchema = z.object({
-  adventure: LibraryAdventureSchema, selection: z.string().uuid(),
+  adventure: LibraryAdventureSchema, selection: z.guid(),
 }).strict();
 
 export type LibraryArt = z.infer<typeof LibraryArtSchema>;

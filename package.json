@@ -10,5 +10,39 @@
     "postinstall": "bun run --cwd packages/shared tsc --build .",
     "typecheck": "bun run --cwd packages/web next typegen && bun run --cwd packages/shared tsc --build ../..",
     "lint": "bun run --filter '@corvran/shared' lint && bun run --filter '@corvran/backend' lint && bun run --filter '@corvran/web' lint"
+  },
+  "overrides": {
+    "@npmcli/arborist": {
+      "minimatch": "11.0.18"
+    },
+    "@npmcli/map-workspaces": {
+      "glob": "14.0.9",
+      "minimatch": "11.0.18"
+    },
+    "@npmcli/package-json": {
+      "glob": "14.0.9"
+    },
+    "@opencode/simulation": {
+      "ws": "8.23.2"
+    },
+    "@opencode/util": {
+      "glob": "14.0.9",
+      "minimatch": "11.0.18"
+    },
+    "@tufjs/models": {
+      "minimatch": "11.0.18"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.18"
+    },
+    "cacache": {
+      "glob": "14.0.9"
+    },
+    "gitlab-ai-provider": {
+      "zod": "4.6.7"
+    },
+    "ignore-walk": {
+      "minimatch": "11.0.18"
+    }
   }
 }

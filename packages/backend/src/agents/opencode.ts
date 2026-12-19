@@ -71,7 +71,7 @@ const chatRequest = z.object({
       description: z.string(),
       parameters: z.object({
         type: z.literal("object"),
-        properties: z.record(z.object({ type: z.literal("string") })),
+        properties: z.record(z.string(), z.object({ type: z.literal("string") })),
         required: z.array(z.string()).optional(),
         additionalProperties: z.literal(false).optional(),
       }),
