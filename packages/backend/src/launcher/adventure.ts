@@ -14,7 +14,7 @@ function reportStorage(event: StorageEvent): void {
 export async function providerFor(
   config: LaunchConfig, root: string, system: string, signal: AbortSignal, purpose: ProviderPurpose = "gameplay",
 ) {
-  if (config.mode === "native") return openNativeProvider(root, system, signal, purpose);
+  if (config.mode === "native") return openNativeProvider(root, system, signal, purpose, config.model);
   if (config.mode === "test-provider") {
     if (system === "apocrypha" && (config.provider.contextTokens ?? 0) < 32768) {
       throw new LaunchError("Provider context must be at least 32768 tokens for Apocrypha");

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { OpenCodeProvider } from "../agents/opencode";
+import { nativeModel } from "../agents/role-rpc";
 import { participantId, participantInput } from "../table/protocol";
 
 export class LaunchError extends Error {}
@@ -177,6 +178,10 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
     throw new LaunchError("Choose only one Table test mode");
   }
   const mode = ephemeral ? "ephemeral" : fixture ? "fixture" : testProvider ? "test-provider" : "native";
+  const model = mode === "native" ? env.TABLE_MODEL : undefined;
+  if (model !== undefined && !nativeModel.test(model)) {
+    throw new LaunchError("TABLE_MODEL must be an OpenCode model ID in provider/model format.");
+  }
   const authority = env.TABLE_PLAYER_AUTHORITY ?? browser.host;
   const host = parseURL(`${browser.protocol}//${authority}`, "TABLE_PLAYER_AUTHORITY");
   if (authority !== host.host || !localHost.has(host.hostname)) {
@@ -203,6 +208,7 @@ export async function readConfig(env: NodeJS.ProcessEnv) {
   return {
     socketPath, browserOrigin, authority, root,
     library: readLibrary(env, path, root, fixture || testProvider),
+    ...(model === undefined ? {} : { model }),
     ...(mode === "test-provider" ? { mode, provider: readTestProvider(env, table.system) } as const : { mode } as const),
     game: {
       ...table,

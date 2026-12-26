@@ -2,12 +2,20 @@
 
 You need Linux with glibc and an accessible `/proc`, Bun, and Node.js 20.9+. Use a host without `/etc/opencode` and a checkout without dotenv files.
 
-To play or chat in Session Zero, keep OpenCode 2.5.1 running and signed in, with a tool-capable subscription model set as its default. No provider URL or API key is needed.
+To play or chat in Session Zero, keep OpenCode 2.5.1 running and signed in with an enabled, tool-capable subscription model. No provider URL or API key is needed.
 
 From the project directory:
 
 1. Run `./setup` and wait for `Ready`.
 2. Run `./play` to open the Adventure Library in your browser. If Play only prints an address, open it yourself.
+
+To override OpenCode's default model for one launch:
+
+```sh
+TABLE_MODEL=provider/model ./play
+```
+
+Replace `provider/model` with an enabled, tool-capable chat model's ID from the OpenCode subscription catalog. The selection applies to Session Zero and all gameplay agents for that launch without changing OpenCode settings. Leave `TABLE_MODEL` unset to use OpenCode's default. An invalid or unavailable explicit selection is an error; the Table does not fall back.
 
 ## Private access with Tailscale Serve
 

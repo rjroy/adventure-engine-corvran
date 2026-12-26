@@ -59,7 +59,7 @@ This is part of the launcher suite. To run it alone:
 bun test packages/backend/tests/launcher/opencode-login.test.ts
 ```
 
-The [login test](../../packages/backend/tests/launcher/opencode-login.test.ts) seeds synthetic OAuth credentials in a disposable OpenCode SDK database and publishes a test-owned loopback service for discovery. Scripted responses exercise gameplay with three model configurations: ample output with a separate input limit, limited output, and a tight shared context window. The limited-output case also covers Session Zero. The test checks that the daemon uses the configured default model and saved credential without leaking credential canaries. No real login, token exchange, or model call is made.
+The [login test](../../packages/backend/tests/launcher/opencode-login.test.ts) seeds synthetic OAuth credentials in a disposable OpenCode SDK database and publishes a test-owned loopback service for discovery. With scripted responses, it covers OpenCode default model lookup when `TABLE_MODEL` is unset and explicit model selection for gameplay and Session Zero. It also exercises gameplay with a separate input limit, limited output, and a tight shared context window, and checks that the daemon uses the saved credential without leaking credential canaries. No real login, token exchange, or model call is made.
 
 The test needs working Bubblewrap at `/usr/bin/bwrap` with network and PID namespace support. It skips on non-Linux hosts, when that binary is absent, or when `/etc/opencode` exists. Let the test start its own sandbox and service; no manual flags or credentials are needed.
 
