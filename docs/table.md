@@ -25,7 +25,9 @@ Only one daemon can own a library profile or Table socket or write an adventure 
 
 ### OpenCode service and privacy
 
-When you open an adventure or send a Session Zero message, the [launcher](../packages/backend/src/launcher/opencode-service.ts) discovers an already-running local OpenCode service for the current `HOME` and XDG profile. Corvran never starts, stops, or replaces it. If the service is unavailable, open OpenCode and sign in before retrying the action. Corvran accepts only a local loopback service and uses its default enabled chat model with tool support and an active OAuth subscription. Apocrypha needs at least 32,768 context tokens. No separate provider URL or API key is needed.
+When you open an adventure or send a Session Zero message, the [launcher](../packages/backend/src/launcher/opencode-service.ts) discovers an already-running local OpenCode service for the current `HOME` and XDG profile. Corvran never starts, stops, or replaces it. If the service is unavailable, open OpenCode and sign in before retrying the action. Corvran accepts only a local loopback service and requires an enabled chat model with tool support and an active OAuth subscription. Apocrypha needs at least 32,768 context tokens. No separate provider URL or API key is needed.
+
+The optional `TABLE_MODEL` environment variable selects one OpenCode subscription catalog ID (`provider/model`) for Session Zero and all gameplay agents for that launch. When unset, the Table uses OpenCode's default. An invalid or unavailable explicit selection fails without falling back. This does not change OpenCode settings.
 
 The role plugin runs in a temporary OpenCode Location outside the checkout and save. Corvran disables inherited plugins for Table roles. Use only an OpenCode service whose existing plugins you trust.
 
@@ -62,7 +64,7 @@ For a direct, single-config daemon launch (`bun run daemon`), leave `TABLE_LIBRA
 - `TABLE_SOCKET_PATH` to an absolute socket path in an existing private directory owned by the daemon user (mode `0700`).
 - `TABLE_BROWSER_ORIGIN` to the exact loopback origin of your web client, such as `http://127.0.0.1:3000`, without a trailing slash.
 
-`./play` uses the library profile described above instead.
+The direct daemon also accepts the optional `TABLE_MODEL` environment variable. `./play` uses the library profile described above instead.
 
 The Narrator formats observations meant for the human after the GM commits. It can ask the GM to clarify the committed scene; the GM can only answer or refuse. Factual answers and check offers still come directly from the GM. If narration fails, **Resume** retries it and **Use GM response** publishes the GM's original observations. Neither re-adjudicates the turn.
 

@@ -67,4 +67,4 @@ access and that the daemon itself rejects the Serve origin. It does not use
 your normal profile or contact Tailscale.
 
 See also the [synthetic OpenCode login test](table.md#synthetic-opencode-login)
-for the real daemon's service discovery and default model path.
+for the real daemon's service discovery and model selection.

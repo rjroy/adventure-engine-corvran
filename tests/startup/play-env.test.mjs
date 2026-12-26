@@ -54,7 +54,7 @@ async function prepareSandbox(tmp, webStderr = []) {
     function record(role) {
       const values = Object.fromEntries(${JSON.stringify([
         ...blocked, ...preserved, "TABLE_CONFIG_PATH", "TABLE_LIBRARY_ROOT",
-        "TABLE_BROWSER_ORIGIN", "TABLE_PUBLIC_ORIGIN", "TABLE_PLAYER_AUTHORITY",
+        "TABLE_BROWSER_ORIGIN", "TABLE_PUBLIC_ORIGIN", "TABLE_PLAYER_AUTHORITY", "TABLE_MODEL",
       ])}
         .map((name) => [name, process.env[name]]));
       const root = ${JSON.stringify(tmp)};
@@ -253,6 +253,15 @@ test("./play strips ambient secrets from the Bun probe, daemon, and web environm
     assert.ok(daemon.TABLE_CONFIG_PATH, "Daemon must receive the selected config");
     assert.equal(daemon.TABLE_LIBRARY_ROOT, dirname(daemon.TABLE_CONFIG_PATH));
   });
+});
+
+test("./play passes TABLE_MODEL to the daemon only", async () => {
+  const selection = "fixture-provider/fixture-model";
+  await withPlay(async ({ records: [probe, daemon, web] }) => {
+    assert.equal(daemon.values.TABLE_MODEL, selection);
+    assert.ok(!Object.hasOwn(probe.values, "TABLE_MODEL"), "Bun prerequisite probe must not receive TABLE_MODEL");
+    assert.ok(!Object.hasOwn(web.values, "TABLE_MODEL"), "Next must not receive TABLE_MODEL");
+  }, { overrides: { TABLE_MODEL: selection } });
 });
 
 test("./play keeps private web server stderr out of launcher output", async () => {

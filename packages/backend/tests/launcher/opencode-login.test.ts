@@ -20,6 +20,7 @@ const sandbox = "/usr/bin/bwrap";
 const providerID = "openai";
 const defaultModel = "gpt-6.2-sol";
 const alternateModel = "gpt-6.2-astra";
+const alternateSelection = `${providerID}/${alternateModel}`;
 const adventureID = "native-login-test";
 const system = "d20";
 const systemPackage = join(checkout, "plugins", "d20-system");
@@ -32,27 +33,53 @@ type BudgetCase = {
   answerParagraphs: number;
   ample?: boolean;
   sessionZero?: boolean;
+  selection?: string;
+  reject?: "malformed" | "unavailable";
 };
+const ampleLimits = { context: 32_768, input: 8_192, output: 8_192 };
+const lowOutputLimits = { context: 32_768, output: 900 };
+const lowOutputCase = {
+  title: "native login completes gameplay and Session Zero on a low-output default model",
+  limit: lowOutputLimits,
+  answerTokens: 700,
+  answerParagraphs: 15,
+  sessionZero: true,
+} satisfies BudgetCase;
 const budgetCases = new Map<string, BudgetCase>([
   ["ample", {
     title: "native login allows ample gameplay output with an independent input ceiling",
-    limit: { context: 32_768, input: 8_192, output: 8_192 },
+    limit: ampleLimits,
     answerTokens: 2_600,
     answerParagraphs: 55,
     ample: true,
   }],
-  ["limited-output", {
-    title: "native login completes gameplay and Session Zero on a low-output model",
-    limit: { context: 32_768, output: 900 },
-    answerTokens: 700,
-    answerParagraphs: 15,
-    sessionZero: true,
+  ["limited-output", lowOutputCase],
+  ["explicit-model", {
+    ...lowOutputCase,
+    title: "native login uses TABLE_MODEL and its lower output limit for gameplay and Session Zero",
+    selection: alternateSelection,
   }],
   ["shared-context", {
     title: "native login leaves room for gameplay input when the context window is tight",
     limit: { context: 5_600, output: 8_192 },
     answerTokens: 32,
     answerParagraphs: 0,
+  }],
+  ["malformed-model", {
+    title: "native login rejects a malformed TABLE_MODEL instead of using the default",
+    limit: ampleLimits,
+    answerTokens: 32,
+    answerParagraphs: 0,
+    selection: "missing-provider",
+    reject: "malformed",
+  }],
+  ["unavailable-model", {
+    title: "native login rejects an unavailable TABLE_MODEL even if another provider offers the same model ID",
+    limit: ampleLimits,
+    answerTokens: 32,
+    answerParagraphs: 0,
+    selection: `fixture-unavailable/${alternateModel}`,
+    reject: "unavailable",
   }],
 ]);
 // These URLs are matched by the injected transport, never fetched.
@@ -94,12 +121,19 @@ function safeOutput(output: string): string {
   return containsCredential(output) ? "[output withheld: contains a synthetic secret]" : output;
 }
 
+function assertSelectionDiagnostic(output: string, selection: string | undefined, reject: BudgetCase["reject"]) {
+  assert.ok(output.includes("TABLE_MODEL") || (selection !== undefined && output.includes(selection)),
+    `Expected a diagnostic identifying the requested setting or model:\n${output}`);
+  if (reject === "malformed") assert.match(output, /provider\/model/i, "Expected the model selection format");
+}
+
 function completion(
+  model: string,
   call: { name: "gm_turn" | "session_zero"; input: object } | undefined,
   outputTokens: number,
 ) {
   const finishReason = call ? "tool_calls" : "length";
-  const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model: defaultModel };
+  const envelope = { id: "fixture", object: "chat.completion.chunk", created: 0, model };
   const delta = call ? {
     role: "assistant",
     tool_calls: [{
@@ -119,13 +153,15 @@ function completion(
   });
 }
 
-async function startHost(limit: BudgetCase["limit"], fetch: NonNullable<OpenCode.CreateOptions["fetch"]>) {
+async function startHost(
+  defaultLimit: BudgetCase["limit"], alternateLimit: BudgetCase["limit"],
+  fetch: NonNullable<OpenCode.CreateOptions["fetch"]>,
+) {
   const { OpenCode } = await import("@opencode/sdk");
   const model = {
     type: "chat",
     package: "@ai-sdk/openai-compatible",
     capabilities: { tools: true, input: ["text"], output: ["text"] },
-    limit,
   };
   return OpenCode.create({
     app: { version: "2.5.1" },
@@ -140,8 +176,8 @@ async function startHost(limit: BudgetCase["limit"], fetch: NonNullable<OpenCode
           [providerID]: {
             settings: { baseURL: providerBase, transport: "http" },
             models: {
-              [alternateModel]: { ...model, name: "Another Model" },
-              [defaultModel]: { ...model, name: "Default Model" },
+              [alternateModel]: { ...model, name: "Another Model", limit: alternateLimit },
+              [defaultModel]: { ...model, name: "Default Model", limit: defaultLimit },
             },
           },
         },
@@ -262,13 +298,15 @@ async function signInFixture(host: OpenCode.Interface) {
     "The fixture must have an active synthetic OAuth connection");
 }
 
-async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZero }: BudgetCase) {
+async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZero, selection, reject }: BudgetCase) {
   const answer = gameplayAnswer(answerParagraphs);
   const pendingAnswer = Promise.withResolvers<string>();
+  const override = selection === alternateSelection;
+  const expectedModel = override ? alternateModel : defaultModel;
   let gameplayOutputBudget: number | undefined;
   let setupOutputBudget: number | undefined;
   let unexpectedTransport = false;
-  await using host = await startHost(limit, async (input, init) => {
+  await using host = await startHost(override ? ampleLimits : limit, lowOutputLimits, async (input, init) => {
     const request = new Request(input, init);
     // Built-ins discover local providers at startup. Report them unavailable
     // without opening a connection or overriding the role Location's plugins.
@@ -294,7 +332,8 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       max_tokens?: number;
       max_completion_tokens?: number;
     };
-    assert.ok(model === defaultModel, "SDK did not use the configured default model");
+    assert.ok(!reject, "A rejected model selection must not generate a completion");
+    assert.equal(model, expectedModel, `SDK did not use ${selection ?? "the configured default model"}`);
     const budget = max_tokens ?? max_completion_tokens;
     assert.ok(typeof budget === "number" && Number.isSafeInteger(budget) && budget > 0,
       "Provider request did not set a positive output budget");
@@ -311,14 +350,14 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       assert.ok(body.includes(setupMessage), "Expected the player's Session Zero message");
       setupOutputBudget = budget;
       // A capped model cannot complete this tool call below its scripted cost.
-      if (budget < setupOutputTokens) return completion(undefined, budget);
-      return completion({ name: "session_zero", input: proposal }, setupOutputTokens);
+      if (budget < setupOutputTokens) return completion(model, undefined, budget);
+      return completion(model, { name: "session_zero", input: proposal }, setupOutputTokens);
     }
     assert.deepEqual(grants, ["gm_turn"]);
     assert.ok(body.includes(question), "Expected the GM's question");
     gameplayOutputBudget = budget;
-    if (budget < answerTokens) return completion(undefined, budget);
-    return completion({
+    if (budget < answerTokens) return completion(model, undefined, budget);
+    return completion(model, {
       name: "gm_turn",
       input: { calls: JSON.stringify([{ name: "answer", request: await pendingAnswer.promise, text: answer }]) },
     }, answerTokens);
@@ -335,7 +374,8 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
     }), { mode: 0o600 });
 
     const daemon = Bun.spawn([process.execPath, "--no-install", "--no-env-file", tableEntry], {
-      env: fixtureEnvironment(process.cwd()), stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      env: { ...fixtureEnvironment(process.cwd()), ...(selection === undefined ? {} : { TABLE_MODEL: selection }) },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
       signal: AbortSignal.timeout(60_000), killSignal: "SIGKILL",
     });
     const logs = Promise.all([new Response(daemon.stdout).text(), new Response(daemon.stderr).text()])
@@ -344,28 +384,41 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
       const deadline = performance.now() + 12_000;
       while (!existsSync(join(process.cwd(), "table.sock"))) {
         if (daemon.exitCode !== null || daemon.signalCode !== null) {
+          if (reject === "malformed") {
+            assert.equal(daemon.signalCode, null, "Daemon did not reject malformed TABLE_MODEL on its own");
+            assert.notEqual(daemon.exitCode, 0, "Daemon accepted malformed TABLE_MODEL");
+            assertSelectionDiagnostic(safeOutput(await logs), selection, reject);
+            return;
+          }
           throw new Error(`Table exited before serving players:\n${safeOutput(await logs)}`);
         }
         assert.ok(performance.now() < deadline, "Timed out waiting for Table startup");
         await Bun.sleep(25);
       }
-      const opened = LibraryOpenSchema.parse(await readTable(await tableRequest("/library", {
+      const openResponse = await tableRequest("/library", {
         kind: "open", id: adventureID,
-      }, 25_000), 200));
-      const selection = new URLSearchParams({ adventure: opened.adventure.id, selection: opened.selection });
-      const snapshotPath = `/player/snapshot?${selection}`;
+      }, 25_000);
+      if (reject) {
+        await readTable(openResponse, 503, `Expected Table to reject TABLE_MODEL=${selection} rather than open with the default`);
+        daemon.kill("SIGTERM");
+        assertSelectionDiagnostic(safeOutput(await logs), selection, reject);
+        return;
+      }
+      const opened = LibraryOpenSchema.parse(await readTable(openResponse, 200));
+      const adventureSelection = new URLSearchParams({ adventure: opened.adventure.id, selection: opened.selection });
+      const snapshotPath = `/player/snapshot?${adventureSelection}`;
       const before = PlayerSnapshotSchema.parse(await readTable(await tableRequest(snapshotPath), 200));
       assert.equal(before.floor, "human");
       if (limit.input !== undefined) {
         // The request fits the shared context but cannot reach the model intact.
         const oversized = { kind: "ask_gm", text: `${question} ${"canal ".repeat(1_500).trim()}` } as const;
-        await readTable(await tableRequest(`/player/commands?${selection}`, {
+        await readTable(await tableRequest(`/player/commands?${adventureSelection}`, {
           key: crypto.randomUUID(), expectedRevision: before.sceneRevision, intent: oversized,
         }), 409, "An oversized mandatory input should be rejected before the GM turn");
         assert.equal(gameplayOutputBudget, undefined, "A rejected command should not reach the model");
       }
       const key = crypto.randomUUID();
-      const receipt = PlayerReceiptSchema.parse(await readTable(await tableRequest(`/player/commands?${selection}`, {
+      const receipt = PlayerReceiptSchema.parse(await readTable(await tableRequest(`/player/commands?${adventureSelection}`, {
         key, expectedRevision: before.sceneRevision, intent: { kind: "ask_gm", text: question },
       }), 202));
       assert.equal(receipt.key, key);
@@ -420,8 +473,8 @@ async function runTable({ limit, answerTokens, answerParagraphs, ample, sessionZ
     assert.equal(daemon.exitCode, 0, safeOutput(await logs));
   } finally {
     await server.stop(true);
+    assert.ok(!unexpectedTransport, "OpenCode attempted an unexpected outbound request (including auth refresh)");
   }
-  assert.ok(!unexpectedTransport, "OpenCode attempted an unexpected outbound request (including auth refresh)");
 }
 
 function fixtureEnvironment(cwd: string) {

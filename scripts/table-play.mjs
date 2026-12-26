@@ -221,6 +221,7 @@ await run("play", async () => {
       ...tableEnv,
       TABLE_CONFIG_PATH: config,
       TABLE_LIBRARY_ROOT: dirname(config),
+      ...selectedEnv("TABLE_MODEL"),
       ...(!fixture ? selectedEnv("CODEX_HOME") : {}),
       ...(fixture ? { CORVRAN_TEST_FIXTURE: "1" } : {}),
     };
